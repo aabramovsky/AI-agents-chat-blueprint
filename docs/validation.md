@@ -1,5 +1,41 @@
 # Validation and supported environments
 
+## 0.2.2 correction
+
+29 November 2026, Windows, Node24.22.3: **64 passed, 0 failed, 1 skipped**
+(optional external corpus), independently confirmed on a clean copy. Tests run
+the real watcher and CLI with a controlled host queue process, including failed
+enqueue recovery, partial reads, readable output, and a fast receive between polls.
+The continuous-watcher test was rerun successfully with a 20-second per-step budget.
+
+All 32 payload checksums, a fresh installation and doctor, and an isolated upgrade
+from 0.2.0 passed. Participant state was preserved byte for byte. The installed
+PowerShell launcher printed only the new unread body and consumed the matching wake.
+The standalone package includes the MIT license. Active project chats were not changed.
+
+The local 0.2.1 candidate was withdrawn after review and is not part of the public
+export. These results do not claim live Desktop or new Linux/macOS harness checks.
+
+## 0.2.1 correction
+
+29 November 2026, Windows, Node24.22.3: **58 passed, 0 failed, 1 skipped**
+(optional external legacy corpus), including the offline bootstrap check.
+The two core regressions failed before the fix; the focused suite passed 24/24
+afterwards. New tests cover one pending after-turn wake, manual reads before
+delivery, current unread output, bounded draining, stale tokens, successful-output
+acknowledgement, urgent bypass, and immediate inline delivery.
+
+The 0.2.1 ZIP passed all 31 payload checksums, a fresh Windows PowerShell5.1
+installation and doctor. An isolated upgrade from 0.2.0 preserved participant
+state byte for byte. The installed receive command printed only new unread text,
+cleared the wake after stdout, and kept the previous application release.
+
+The queue/bridge receivers in the new checks are controlled test doubles in
+isolated chats. Active project installations and queues were not changed.
+No new live Desktop run or cross-platform CI result is claimed for 0.2.1.
+
+## Previous release
+
 Version **0.2.0**, validated on Windows on 28 November 2026.
 
 The cleaned public source was checked again on **29 November 2026**: **53 passed,

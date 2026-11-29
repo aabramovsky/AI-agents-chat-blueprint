@@ -124,6 +124,44 @@ test('T8: total cap per session and chain is not reset by anything but a new cha
   } finally { cleanup(dir); }
 });
 
+test('overflow does not recreate the same batch or bypass its announcement cap', () => {
+  const { dir, ctx } = chat({ batchMessages: 3, reminderIntervalSeconds: 0 });
+  try {
+    for (let i = 0; i < 5; i++) ask(ctx, `backlog ${i}`);
+    const first = notify(ctx, { me: 'bob', session: 'sb' });
+    for (let i = 1; i < 3; i++) {
+      const next = notify(ctx, { me: 'bob', session: 'sb' });
+      assert.equal(next.token, first.token, 'unchanged content reuses the batch');
+      assert.equal(next.reminder, i);
+    }
+    assert.equal(notify(ctx, { me: 'bob', session: 'sb' }).reason, 'batch-limit');
+    assert.equal(ctx.state.batches('bob').length, 1);
+    read(ctx, { me: 'bob', token: first.token }).commit();
+    assert.equal(notify(ctx, { me: 'bob', session: 'sb' }).count, 2, 'the tail remains available');
+  } finally { cleanup(dir); }
+});
+
+test('notification reads skip already-read bodies; explicit replay remains available', () => {
+  const { dir, ctx } = chat();
+  try {
+    const first = ask(ctx, 'already processed body');
+    ask(ctx, 'still unread body');
+    const notice = notify(ctx, { me: 'bob', session: 'sb' });
+    read(ctx, { me: 'bob', id: first.id }).commit();
+    const partial = read(ctx, { me: 'bob', token: notice.token, unreadOnly: true });
+    assert.equal(partial.printed, 1);
+    assert.doesNotMatch(partial.text, /already processed body/);
+    assert.match(partial.text, /still unread body/);
+    assert.equal(statusOf(ctx, 'bob').unread, 1, 'preparing output does not acknowledge it');
+    partial.commit();
+    const stale = read(ctx, { me: 'bob', token: notice.token, unreadOnly: true });
+    assert.equal(stale.printed, 0);
+    assert.doesNotMatch(stale.text, /already processed body|still unread body/);
+    assert.equal(read(ctx, { me: 'bob', token: notice.token }).printed, 2);
+    assert.match(notice.text, /--unread-only/);
+  } finally { cleanup(dir); }
+});
+
 test('section 6.4: what calls for action is decided by header fields only', () => {
   const { dir, ctx } = chat();
   try {
@@ -158,9 +196,64 @@ test('an urgent message is never hidden behind a backlog of information', () => 
     assert.deepEqual(mid.messages.map(m => m.id), [urgent.id]);
     assert.equal(mid.urgent, 1);
     assert.notEqual(mid.token, regular.token);
+    const mixed = notify(ctx, { me: 'bob', session: 'sb', boundary: 'idle' });
+    assert.equal(mixed.notify, true);
+    const batches = ctx.state.batches('bob').length;
+    assert.equal(notify(ctx, { me: 'bob', session: 'sb', boundary: 'tool' }).notify, false);
+    assert.equal(notify(ctx, { me: 'bob', session: 'sb', boundary: 'idle' }).notify, false);
+    assert.equal(ctx.state.batches('bob').length, batches, 'alternating boundaries must not recreate the same unread messages');
     read(ctx, { me: 'bob', token: mid.token }).commit();
     assert.equal(notify(ctx, { me: 'bob', session: 'sb', boundary: 'tool' }).notify, false);
     assert.equal(statusOf(ctx, 'bob').unread, 7, 'the rest is still waiting for its turn');
+  } finally { cleanup(dir); }
+});
+
+test('an urgent message is not hidden behind a backlog of requests; alternating boundaries settle', () => {
+  const { dir, ctx } = chat({ batchMessages: 3 });
+  try {
+    for (let i = 1; i <= 4; i++) ask(ctx, `запрос ${i}`);
+    assert.equal(notify(ctx, { me: 'bob', session: 'sb', boundary: 'idle' }).count, 3);
+    const urgent = ask(ctx, 'срочно: остановись', { urgent: true });
+    const atTool = notify(ctx, { me: 'bob', session: 'sb', boundary: 'tool' });
+    assert.deepEqual(atTool.messages.map(m => m.id), [urgent.id]);
+    const atIdle = notify(ctx, { me: 'bob', session: 'sb', boundary: 'idle' });
+    assert.equal(atIdle.notify, true);
+    assert.equal(atIdle.count, 3);
+    assert.equal(atIdle.messages[0].id, urgent.id, 'the urgent message leads the batch although it arrived last');
+    const batches = ctx.state.batches('bob').length;
+    for (let round = 1; round <= 3; round++) {
+      for (const boundary of ['tool', 'idle']) {
+        assert.equal(notify(ctx, { me: 'bob', session: 'sb', boundary }).notify, false, `${boundary} boundary, round ${round}`);
+      }
+    }
+    assert.equal(ctx.state.batches('bob').length, batches, 'nothing was read and nothing arrived: no new batch');
+    assert.equal(inbox(ctx, { me: 'bob', session: 'sb', peek: true }).messages[0].id, urgent.id);
+  } finally { cleanup(dir); }
+});
+
+test('an arrival beyond a full batch is announced once, even after the reminder cap', () => {
+  const { dir, ctx } = chat({ batchMessages: 3, reminderIntervalSeconds: 0 });
+  const next = (boundary = 'stop') => notify(ctx, { me: 'bob', session: 'sb', boundary });
+  try {
+    for (let i = 1; i <= 3; i++) ask(ctx, `запрос ${i}`);
+    const first = next();
+    next(); next();
+    assert.equal(next().reason, 'batch-limit');
+    ask(ctx, 'запрос 4');                                         // does not fit into the batch of three
+    const fresh = next();
+    assert.equal(fresh.notify, true, 'the participant has not been told about it');
+    assert.notEqual(fresh.token, first.token);
+    assert.deepEqual([fresh.count, fresh.more], [3, 1]);
+    assert.equal(next().token, fresh.token, 'an unchanged backlog is only reminded of');
+    assert.equal(next().token, fresh.token);
+    assert.equal(next().reason, 'batch-limit');
+    send(ctx, { me: 'alice', to: ['bob'], thread: 'log', type: 'note', body: 'сведение' });
+    assert.equal(next().reason, 'batch-limit', 'information beyond the batch is not a reason to announce');
+    ask(ctx, 'запрос 5');
+    assert.equal(next('tool').reason, 'nothing-urgent', 'a tool boundary announces urgent messages only');
+    const again = next();
+    assert.equal(again.notify, true);
+    assert.deepEqual([again.count, again.more], [3, 3]);
   } finally { cleanup(dir); }
 });
 

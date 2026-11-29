@@ -5,7 +5,8 @@ export class QueueError extends Error {
   constructor(message, outcome) { super(message); this.outcome = outcome; }
 }
 // Uses the CLI shipped with the active Desktop, not an arbitrary `codex` on PATH.
-// Exit 0 means queued, not read by the model. Never retry an ambiguous send.
+// A receipt means queued, not read by the model. The caller decides whether an
+// ambiguous signal can be retried; message bodies are never retried ambiguously.
 export function enqueue(binding, text, { timeout = 20000, spawnProcess = spawn } = {}) {
   return new Promise((resolve, reject) => {
     if (!binding.cli) return reject(new QueueError('No bundled CLI binding; reconnect from Codex Desktop', 'not_sent'));

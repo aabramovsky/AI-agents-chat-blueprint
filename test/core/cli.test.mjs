@@ -50,6 +50,12 @@ test('T14: the command line end to end in a path with spaces and Cyrillic', () =
     assert.equal(after.unread, 0);
     assert.equal(after.owed_by_me, 1);
 
+    const stale = run(root, ['read', notice.json.token, '--as', 'bob', '--unread-only', '--json']);
+    assert.equal(stale.status, 0);
+    assert.equal(stale.json.printed, 0);
+    assert.deepEqual(stale.json.messages, []);
+    assert.match(run(root, ['read', notice.json.token, '--as', 'bob']).stdout, /Проверь, пожалуйста, ветку\./);
+
 
     assert.match(reading.stdout, new RegExp(`reply ${sent.json.id.slice(-15, -3)} --as bob --body`), 'the output shows how to answer');
     const answer = run(root, ['reply', sent.json.id.slice(-15, -3), '--as', 'bob', '--body', 'Ветка проверена.', '--json']);

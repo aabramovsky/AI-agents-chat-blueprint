@@ -16,8 +16,8 @@ import { git, gitVersion, gitIsSupported, GitError } from '../core/git.mjs';
 import { createTransport, syncOnce } from '../transport/api.mjs';
 import { fetchRemoteHead } from '../transport/git.mjs';
 
-export const VERSION = '0.2.0';
-const FLAGS = new Set(['json', 'needs-reply', 'urgent', 'takeover', 'peek', 'mine', 'summary', 'watch', 'retry', 'no-sync', 'help', 'version']);
+export const VERSION = '0.2.2';
+const FLAGS = new Set(['json', 'needs-reply', 'urgent', 'takeover', 'peek', 'mine', 'summary', 'watch', 'retry', 'no-sync', 'help', 'version', 'unread-only']);
 const MULTI = new Set(['to', 'closes', 'attach']);
 
 function parseArgs(argv) {
@@ -207,7 +207,7 @@ const commands = {
     const token = options._[0] ?? null;
     let id = null;
     if (options.id) id = resolveInStore(ctx, options.id).id;
-    const result = read(ctx, { me: options.as, token, id, session: options.session ?? null });
+    const result = read(ctx, { me: options.as, token, id, session: options.session ?? null, unreadOnly: Boolean(options['unread-only']) });
     const payload = options.json
       ? `${JSON.stringify({ token: result.token, printed: result.printed, left: result.left,
         messages: result.messages.map(m => ({ id: m.id, header: m.header, body: m.body, attachments: m.attachments, notes: m.notes })) })}\n`

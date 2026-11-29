@@ -37,11 +37,13 @@ function notesFor(message, snap) {
 
 /**
  * Choose the messages of a new batch. Messages in `first` (those the notification is about) go in before
- * the rest, so an urgent message is never hidden behind a backlog of information. With `only`, nothing else is added.
+ * the rest, and the urgent ones among them before the others: an urgent message is hidden neither behind
+ * a backlog of information nor behind a backlog of requests. With `only`, nothing else is added.
  */
 function pickBatch(unread, limits, first = [], only = false) {
   const priority = new Set(first.map(m => m.id));
-  const ordered = [...unread.filter(m => priority.has(m.id)), ...(only ? [] : unread.filter(m => !priority.has(m.id)))];
+  const rank = m => (!priority.has(m.id) ? 2 : m.fields.urgent ? 0 : 1);
+  const ordered = (only ? [0, 1] : [0, 1, 2]).flatMap(level => unread.filter(m => rank(m) === level));
   const picked = [];
   let bytes = 0;
   for (const m of ordered) {
@@ -128,6 +130,9 @@ function rememberQuiet(ctx, me, boundary, reason, signalBefore) {
   });
 }
 
+/** How many unread messages calling for action lie outside a batch. Kept in the batch at each announcement. */
+const actionTail = (unread, me, snap, ids) => unread.filter(m => !ids.has(m.id) && requiresAction(m, me, snap.index)).length;
+
 /** Would a notification be due now? Pure: changes nothing. Used by `wait` and by `notify`. */
 function evaluate(ctx, me, sid, boundary, chain, participantState, snap) {
   const unread = unreadOf(ctx, snap, me, participantState);
@@ -146,9 +151,21 @@ function evaluate(ctx, me, sid, boundary, chain, participantState, snap) {
   const unreadIds = new Set(unread.map(m => m.id));
   const current = openBatch(ctx, me, sid, unreadIds);
   if (current && current.announcements > 0) {
-    const inBatch = new Set(current.ids.map(x => x.id));
-    // Something this notification is about is not in the open batch: it gets a batch of its own, at once.
-    if (wanted.some(m => !inBatch.has(m.id))) return { due: true, unread, wanted, current: null, retire: current };
+    const selected = pickBatch(unread, ctx.limits, wanted, boundary === 'tool');
+    const currentIds = new Set(current.ids.map(m => m.id));
+    const wantedIds = new Set(wanted.map(m => m.id));
+    // A backlog beyond the size limit is not a new batch. Otherwise each poll would
+    // expire the old token, pick the same first messages and reset the reminder cap.
+    if (selected.some(m => wantedIds.has(m.id) && !currentIds.has(m.id))) {
+      return { due: true, unread, wanted, current: null, retire: current };
+    }
+    // Something arrived beyond a full batch: more calls for action there than the participant was told
+    // at the last announcement. One number is compared, so a message leaving the backlog at the same
+    // moment can mask an arrival; a later reminder, if one is left, carries the new count. Urgent arrivals
+    // do not depend on this: they enter the selection above. A tool boundary announces urgent messages only.
+    if (boundary !== 'tool' && Number.isInteger(current.tail) && actionTail(unread, me, snap, currentIds) > current.tail) {
+      return { due: true, unread, wanted, current: null, retire: current };
+    }
     if (current.announcements >= ctx.limits.announcements) return { due: false, reason: 'batch-limit', unread };
     // The same batch is not announced again right away, however often the caller asks.
     const sinceLast = now - Date.parse(current.announcedAt ?? current.offeredAt ?? 0);
@@ -187,7 +204,8 @@ export function notify(ctx, { me, session = null, boundary = 'stop', chain = nul
   // At a tool boundary only the urgent messages are delivered; otherwise what calls for action comes first.
   let batch = decision.current ?? createBatch(ctx, me, sid, pickBatch(decision.unread, ctx.limits, decision.wanted, boundary === 'tool'));
   const announcedAt = new Date().toISOString();
-  batch = { ...batch, announcements: batch.announcements + 1, offeredAt: batch.offeredAt ?? announcedAt, announcedAt };
+  batch = { ...batch, announcements: batch.announcements + 1, offeredAt: batch.offeredAt ?? announcedAt, announcedAt,
+    tail: actionTail(decision.unread, me, snap, new Set(batch.ids.map(x => x.id))) };
 
   // Inline form: the whole batch or nothing. Here the batch is only prepared; the caller marks it as read with
   // markInline() after the text was handed over successfully (printed, queued, returned to the harness).
@@ -219,7 +237,7 @@ export function notify(ctx, { me, session = null, boundary = 'stop', chain = nul
 }
 
 function noticeText(ctx, me, batch, result) {
-  const command = `${launcherOf(ctx)} read ${batch.token} --as ${me}`;
+  const command = `${launcherOf(ctx)} read ${batch.token} --as ${me} --unread-only`;
   const head = `[agents-chat] Участнику ${me} пришли сообщения агентского чата: ${result.count}`
     + `${result.more ? ` (ещё в очереди — ${result.more})` : ''}.`
     + `${batch.announcements > 1 ? ` Напоминание ${batch.announcements - 1}: они ещё не прочитаны.` : ''}\n`
@@ -242,7 +260,7 @@ function noticeText(ctx, me, batch, result) {
  * `read`: return the messages of a batch for printing. The caller prints `text` and then calls
  * `commit()`; only a successful print marks the messages as read. A batch may be read again at any time.
  */
-export function read(ctx, { me, token = null, id = null, session = null } = {}) {
+export function read(ctx, { me, token = null, id = null, session = null, unreadOnly = false, continuation = null } = {}) {
   const participantState = requireParticipant(ctx, me, session);
   const snap = snapshot(ctx);
   let batch = null;
@@ -257,8 +275,13 @@ export function read(ctx, { me, token = null, id = null, session = null } = {}) 
 
   const alreadyRead = participantState.read ?? {};
   const pending = wanted.filter(x => !alreadyRead[x]);
-  const order = pending.length ? pending : wanted;          // a fully read batch is printed again as is
-  const rendered = render(ctx, me, snap, order, { token, maxBytes: ctx.limits.readOutputBytes });
+  const currentUnread = unreadOnly ? new Set(unreadOf(ctx, snap, me, participantState).map(m => m.id)) : null;
+  const order = unreadOnly ? wanted.filter(id => currentUnread.has(id)) : pending.length ? pending : wanted;
+  if (!order.length) return { token, printed: 0, left: 0, messages: [],
+    text: '[agents-chat] Новых непрочитанных сообщений в этой пачке нет. Повторное чтение и ответ на это уведомление не нужны.\n',
+    commit: () => {} };
+  const rendered = render(ctx, me, snap, order, { token, maxBytes: ctx.limits.readOutputBytes,
+    continuation: continuation ?? `${launcherOf(ctx)} read ${token} --as ${me}${unreadOnly ? ' --unread-only' : ''}` });
   const sid = session ?? participantState.session?.sid ?? 'manual';
   const commit = () => markRead(ctx, me, rendered.printed, { token, session: sid });
   return { token, printed: rendered.printed.length, left: rendered.left, messages: rendered.printed, text: rendered.text, commit };
@@ -268,7 +291,7 @@ export function read(ctx, { me, token = null, id = null, session = null } = {}) 
  * Full text of messages for the agent: provenance, headers, bodies, and the ready reply command.
  * Stops before exceeding `maxBytes` of bodies (the first message is always included).
  */
-function render(ctx, me, snap, order, { token = null, maxBytes = Infinity, heading = null } = {}) {
+function render(ctx, me, snap, order, { token = null, maxBytes = Infinity, heading = null, continuation = null } = {}) {
   const printed = [];
   let bytes = 0;
   for (const messageId of order) {
@@ -293,7 +316,7 @@ function render(ctx, me, snap, order, { token = null, maxBytes = Infinity, headi
     for (const note of m.notes) lines.push(`(${note})`);
     lines.push('', m.body.replace(/\n+$/, ''));
   });
-  if (left) lines.push('', `[agents-chat] Не выведено сообщений: ${left}. Повтори: ${launcherOf(ctx)} read ${token} --as ${me}`);
+  if (left) lines.push('', `[agents-chat] Не выведено сообщений: ${left}. Повтори: ${continuation ?? `${launcherOf(ctx)} read ${token} --as ${me}`}`);
   // One line of syntax saves the agent several attempts and keeps the answer linked to the request.
   const awaiting = printed.filter(m => m.fields.needsReply && m.fields.from !== me);
   if (awaiting.length) {

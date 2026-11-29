@@ -10,11 +10,12 @@ import { send, checkConnection } from './codex-bridge.mjs';
 import { currentSession, bindings, launchCommand, installProjectInstructions, waitCommand, hookInstallCommand } from './recovery.mjs';
 import { openChat } from '../core/chat.mjs';
 import { notify, markInline } from '../core/delivery.mjs';
+import { pendingWake, prepareWake, receiveWake, receiveCommand } from './codex-wake.mjs';
 
 function parse(argv) {
   const options = { command: argv.shift() };
   const flags = new Set(['--takeover', '--start', '--once', '--json', '--isolated-env']);
-  const fields = new Set(['--chat', '--as', '--harness', '--session', '--mode', '--project', '--interval', '--role-file', '--role']);
+  const fields = new Set(['--chat', '--as', '--harness', '--session', '--mode', '--project', '--interval', '--role-file', '--role', '--wake']);
   for (let i = 0; i < argv.length; i++) {
     if (flags.has(argv[i])) options[argv[i].slice(2)] = true;
     else if (fields.has(argv[i]) && argv[i + 1]) options[argv[i++].slice(2)] = argv[i];
@@ -26,6 +27,13 @@ function parse(argv) {
 }
 const alive = pid => { try { process.kill(pid, 0); return true; } catch { return false; } };
 const digest = value => createHash('sha256').update(value).digest('hex');
+const wakeRetryDelay = attempts => Math.min(300000, 30000 * 2 ** Math.min(4, Math.max(0, attempts - 1)));
+
+export async function dispatch(root, id, binding, notice, dependencies) {
+  if (binding.mode === 'immediate' || (notice.urgent > 0 && binding.pipe)) return deliver(root, id, binding, notice, dependencies);
+  const wake = prepareWake(root, id, binding);
+  return deliver(root, id, binding, { token: wake.token, text: wake.text, inline: false, wake: true }, dependencies);
+}
 
 export async function deliver(root, id, binding, notice, { queue = enqueue, immediate = send,
   acknowledgeInline = (token, session) => markInline(openChat(root), { me: id, token, session }) } = {}) {
@@ -42,20 +50,26 @@ export async function deliver(root, id, binding, notice, { queue = enqueue, imme
     }
     return current;
   };
-  if (record && ['accepted', 'unknown', 'rejected', 'cancelled'].includes(record.state)) return settle(record);
-  if (record?.state === 'sending') { record.state = 'unknown'; record.error = 'Previous attempt interrupted'; save(file, record); return record; }
+  if (record && (['accepted', 'cancelled'].includes(record.state) || (!record.wake && ['unknown', 'rejected'].includes(record.state)))) return settle(record);
+  if (record?.state === 'sending' || (record?.wake && ['unknown', 'rejected'].includes(record.state))) {
+    if (record.state === 'sending') record.error = 'Previous attempt interrupted';
+    record.state = record.wake ? 'pending' : 'unknown';
+    if (record.wake) record.nextAttempt = new Date(Date.now() + wakeRetryDelay(record.attempts)).toISOString();
+    save(file, record); return record;
+  }
   if (record?.nextAttempt && Date.parse(record.nextAttempt) > Date.now()) return record;
-  record ??= { token: notice.token, generation: binding.generation, session: binding.session, route, text: notice.text, inline: Boolean(notice.inline), attempts: 0, state: 'pending' };
+  record ??= { token: notice.token, generation: binding.generation, session: binding.session, route, text: notice.text, inline: Boolean(notice.inline), wake: Boolean(notice.wake), attempts: 0, state: 'pending' };
   record.state = 'sending'; record.attempts++; record.started = new Date().toISOString(); save(file, record);
   try {
     if (binding.harness !== 'codex') throw Object.assign(new Error('Automatic watcher delivery is supported for Codex only; Claude uses hooks/background wait'), { outcome: 'not_sent' });
     record.result = record.route === 'immediate' ? await immediate(binding, record.text) : await queue(binding, record.text);
-    record.state = 'accepted'; delete record.error;
+    record.state = 'accepted'; delete record.error; delete record.nextAttempt;
   } catch (error) {
     const outcome = error.outcome ?? error.delivery ?? 'unknown';
-    record.state = outcome === 'not_sent' ? 'pending' : outcome === 'rejected' ? 'rejected' : 'unknown';
+    record.state = record.wake || outcome === 'not_sent' ? 'pending' : outcome === 'rejected' ? 'rejected' : 'unknown';
+    record.outcome = outcome;
     record.error = String(error.message).slice(0, 1000);
-    if (record.state === 'pending') record.nextAttempt = new Date(Date.now() + 30000).toISOString();
+    if (record.state === 'pending') record.nextAttempt = new Date(Date.now() + (record.wake ? wakeRetryDelay(record.attempts) : 30000)).toISOString();
   }
   record.finished = new Date().toISOString(); save(file, record);
   return settle(record);
@@ -101,8 +115,11 @@ export async function connect(options, { env = process.env, bridgeCheck = checkC
     ...(options['role-file'] ? ['--role-file', resolve(options['role-file'])] : []), ...(options.takeover ? ['--takeover'] : [])]);
   save(join(dir, 'binding.json'), binding);
   const instructions = binding.project ? installProjectInstructions(root, id, binding.project) : null;
+  const wake = binding.harness === 'codex' ? pendingWake(root, id, binding) : null;
   return { participant: id, harness: binding.harness, session, mode, generation: binding.generation,
     context: joined, instructions,
+    ...(binding.harness === 'codex' ? { pendingWake: wake?.token ?? null, unread: joined.unread,
+      ...(wake ? { receive: receiveCommand(root, id, wake.token) } : {}) } : {}),
     ...(binding.harness === 'claude' ? { nextStep: hookInstallCommand(root, id, binding.project),
       wait: waitCommand(root, id, session), note: 'Install hooks for this participant, then leave one native background wait task if none is running.' } : {}),
     ownerInstruction: `Ты участник агентского чата ${root} под именем ${id}. Читай входящие по уведомлениям, отвечай через команды чата в рамках своей роли и моего поручения. Отправляй законченные результаты этапов, не поток промежуточных действий.`,
@@ -166,7 +183,7 @@ async function watch(options) {
   let stop = false;
   process.once('SIGTERM', () => { stop = true; }); process.once('SIGINT', () => { stop = true; });
   let lastSync = 0;
-  let syncing = false, lastCheck = 0, lastSignal = null, lastOutboxCheck = 0;
+  let syncing = false, lastCheck = 0, lastSignal = null, lastOutboxCheck = 0, lastWake = null;
   try {
     do {
       const binding = load(join(dir, 'binding.json'));
@@ -185,17 +202,29 @@ async function watch(options) {
           lastOutboxCheck = Date.now();
           if (existsSync(outbox)) for (const name of readdirSync(outbox).filter(x => x.endsWith('.json'))) {
             const old = load(join(outbox, name));
-            if (old.generation !== binding.generation || !['pending', 'sending'].includes(old.state)) continue;
+            if (old.generation !== binding.generation || !(['pending', 'sending'].includes(old.state) || (old.wake && ['unknown', 'rejected'].includes(old.state)))) continue;
+            if (old.wake && pendingWake(root, id, binding)?.token !== old.token) {
+              save(join(outbox, name), { ...old, state: 'cancelled' }); continue;
+            }
             await deliver(root, id, binding, { token: old.token, text: old.text, inline: old.inline, urgent: old.route === 'immediate' ? 1 : 0 });
           }
         }
         let signal = null;
         try { signal = statSync(join(root, '.local', 'state', 'store.signal')).mtimeMs; } catch { /* checked by core on first/periodic run */ }
-        if (signal !== lastSignal || Date.now() - lastCheck >= 30000) {
+        const wakeToken = pendingWake(root, id, binding)?.token ?? null;
+        if (signal !== lastSignal || wakeToken !== lastWake || Date.now() - lastCheck >= 30000) {
+          lastWake = wakeToken;
           lastSignal = signal; lastCheck = Date.now();
           for (const boundary of ['tool', 'idle']) {
-            const notice = notify(openChat(root), { me: id, session: binding.session, boundary, inlineChars: 3000 });
-            if (notice.notify) await deliver(root, id, binding, notice);
+            if (boundary === 'idle' && binding.mode === 'after-turn' && pendingWake(root, id, binding)) continue;
+            const inlineChars = binding.mode === 'immediate' || (boundary === 'tool' && binding.pipe) ? 3000 : 0;
+            const notice = notify(openChat(root), { me: id, session: binding.session, boundary, inlineChars });
+            if (notice.notify) {
+              const sent = await dispatch(root, id, binding, notice);
+              // Receive may consume the signal before the next poll. Remember
+              // what we sent, not just the pre-send state, to notice that change.
+              if (sent.wake) lastWake = sent.token;
+            }
           }
         }
       } catch (error) { log(root, id, error.message); }
@@ -213,13 +242,16 @@ export async function main(argv) {
     case 'connect': return connect(options);
     case 'start': return start(root, id);
     case 'watch': return watch(options);
+    case 'receive': return receiveWake(root, id, options.wake);
     case 'status': {
       const binding = load(join(dir, 'binding.json'));
       const outbox = join(dir, 'outbox');
       const records = existsSync(outbox) ? readdirSync(outbox).filter(n => n.endsWith('.json')).map(n => load(join(outbox, n))) : [];
+      const wake = binding ? pendingWake(root, id, binding) : null;
       return { binding: binding ? { harness: binding.harness, session: binding.session, mode: binding.mode, enabled: binding.enabled,
         urgent: binding.harness === 'codex' ? binding.pipe ? 'immediate' : 'queued' : 'tool-boundary' } : null,
-        watcher: load(join(dir, 'watcher.json')), attempts: records.map(({ token, state, route, attempts, error }) => ({ token, state, route, attempts, error })) };
+        pendingWake: wake?.token ?? null, ...(wake ? { receive: receiveCommand(root, id, wake.token) } : {}),
+        watcher: load(join(dir, 'watcher.json')), attempts: records.map(({ token, state, route, attempts, nextAttempt, error }) => ({ token, state, route, attempts, nextAttempt, error })) };
     }
     case 'disconnect': {
       const file = join(dir, 'binding.json'), binding = load(file);
@@ -233,7 +265,7 @@ export async function main(argv) {
       const event = JSON.parse(readFileSync(0, 'utf8'));
       return hook(root, id, event);
     }
-    default: throw new Error('Adapter commands: connect, resume, start, watch, status, disconnect, install-hooks, uninstall-hooks, install-instructions, hook');
+    default: throw new Error('Adapter commands: connect, resume, start, watch, receive, status, disconnect, install-hooks, uninstall-hooks, install-instructions, hook');
   }
 }
 if (process.argv[1] && resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {
@@ -241,7 +273,9 @@ if (process.argv[1] && resolve(process.argv[1]) === fileURLToPath(import.meta.ur
   try {
     const result = await main(process.argv.slice(2));
     if (result !== null) {
-      await new Promise((resolve, reject) => process.stdout.write(JSON.stringify(result) + '\n', error => error ? reject(error) : resolve()));
+      const plainReceive = process.argv[2] === 'receive' && !process.argv.slice(3).includes('--json');
+      const output = plainReceive ? result.text + (result.text.endsWith('\n') ? '' : '\n') : JSON.stringify(result) + '\n';
+      await new Promise((resolve, reject) => process.stdout.write(output, error => error ? reject(error) : resolve()));
       result.afterWrite?.();
     }
   }

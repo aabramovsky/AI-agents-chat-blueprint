@@ -46,13 +46,28 @@ conversation aid, not proof that a task has or has not been completed.
 
 ## Delivery and cost
 
-A short batch is included in full when its bodies, headers, and reply hints fit in
+A short batch in Claude and Codex immediate is included in full when its bodies, headers, and reply hints fit in
 3000 characters. A larger batch carries a bounded list and a read command. There
 are no partially included bodies.
 
 Preparation alone does not mark a short batch as read. The adapter records local
-handover after the queue/bridge accepts it or a hook/CLI successfully writes it to
+handover after the bridge accepts it or a hook/CLI successfully writes it to
 stdout. That does not prove the model saw the entire context or acted on it.
+
+Codex after-turn keeps one durable wake-up per participant and binding generation.
+It contains `adapter receive --as <id> --wake <token>`, not message bodies. New
+arrivals coalesce while it is pending. Receive reads current unread messages,
+consumes the matching wake after successful stdout even if there is a tail, and
+marks the printed messages. The watcher can signal the remaining backlog; the
+agent can also continue with tokenless receive. Manual/tokenless reads do not
+release a still-queued wake; stale signals return a small no-op.
+Urgent bridge delivery bypasses this wait. There is no host-queue cancellation.
+Explicit `read` still supports replay; notification read commands use `--unread-only`.
+
+Unconfirmed or rejected wake-up sends retry the same token with a delay from
+30 seconds to 5 minutes. Accepted signals never retry just because they are old.
+Connect/resume exposes a pending token, unread count, and its receive command.
+Receive defaults to readable text; `--json` selects structured output.
 
 Codex uses one local watcher process per connected participant. Empty polling does
 not call a model. Claude uses its hooks plus one native background wait task for
