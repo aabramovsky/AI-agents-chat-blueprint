@@ -1,0 +1,95 @@
+name: tests
+
+# Started by hand for now. Linux with a current Git and macOS have not passed
+# these checks yet; add push and pull_request triggers once all three systems do.
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  source-tests:
+    name: Source tests (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [windows-latest, ubuntu-latest, macos-latest]
+    steps:
+      - uses: actions/checkout@v6
+      - uses: actions/setup-node@v6
+        with:
+          node-version: 24
+      - name: Tool versions
+        run: |
+          node --version
+          git --version
+      - name: Test suite
+        run: node scripts/test.mjs
+        env:
+          ACHAT_TEST_TMP: ${{ runner.temp }}
+
+  package-install:
+    name: Install from the release archive (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [windows-latest, ubuntu-latest, macos-latest]
+    steps:
+      - uses: actions/checkout@v6
+
+      # The installer brings its own pinned runtime, so no Node is set up here.
+      # Paths contain spaces on purpose.
+      - name: Install, self-check and one exchange (Windows PowerShell 5.1)
+        if: runner.os == 'Windows'
+        shell: powershell
+        run: |
+          $ErrorActionPreference = 'Stop'
+          function Assert-Step([string]$What) { if ($LASTEXITCODE -ne 0) { throw "$What failed with exit code $LASTEXITCODE" } }
+          $receipt = Get-ChildItem docs\releases\*\artifact.json | Select-Object -Last 1 | Get-Content -Raw | ConvertFrom-Json
+          if ((Get-FileHash $receipt.archive -Algorithm SHA256).Hash.ToLowerInvariant() -ne $receipt.sha256) { throw 'Archive checksum mismatch' }
+          $work = Join-Path $env:RUNNER_TEMP 'achat check'
+          Expand-Archive $receipt.archive -DestinationPath (Join-Path $work 'package')
+          $package = (Get-ChildItem (Join-Path $work 'package') -Directory | Select-Object -First 1).FullName
+          $chat = Join-Path $work 'my project\agents_chat'
+          powershell -NoProfile -ExecutionPolicy Bypass -File (Join-Path $package 'install.ps1') -Target $chat
+          Assert-Step 'install.ps1'
+          $launcher = Join-Path $chat 'chat.ps1'
+          & $launcher init;   Assert-Step 'init'
+          & $launcher doctor; Assert-Step 'doctor'
+          & $launcher join --as alice --session ci-alice --role 'Coordinator'; Assert-Step 'join alice'
+          & $launcher join --as bob --session ci-bob --role 'Worker';         Assert-Step 'join bob'
+          & $launcher send --as alice --to bob --thread ci/check --type question --needs-reply --body 'ping from alice'
+          Assert-Step 'send'
+          $notice = (& $launcher notify --as bob --session ci-bob --inline-chars 3000) -join "`n"
+          Assert-Step 'notify'
+          if ($notice -notmatch 'ping from alice') { throw 'The short message was not delivered inline' }
+
+      - name: Install, self-check and one exchange (Linux, macOS)
+        if: runner.os != 'Windows'
+        shell: sh
+        run: |
+          set -eu
+          receipt=$(ls docs/releases/*/artifact.json | tail -n 1)
+          field() { sed -n "s/^ *\"$1\": \"\([^\"]*\)\",*\$/\1/p" "$receipt"; }
+          archive=$(field archive)
+          expected=$(field sha256)
+          [ -n "$archive" ] && [ -n "$expected" ] || { echo 'Receipt fields not found' >&2; exit 1; }
+          if command -v sha256sum >/dev/null 2>&1; then actual=$(sha256sum "$archive" | cut -d ' ' -f1)
+          else actual=$(shasum -a 256 "$archive" | cut -d ' ' -f1); fi
+          [ "$actual" = "$expected" ] || { echo 'Archive checksum mismatch' >&2; exit 1; }
+          work="$RUNNER_TEMP/achat check"
+          mkdir -p "$work/package"
+          unzip -q "$archive" -d "$work/package"
+          package=$(ls -d "$work"/package/agents-chat-*)
+          chat="$work/my project/agents_chat"
+          git --version
+          sh "$package/install.sh" --target "$chat"
+          "$chat/chat.sh" init
+          "$chat/chat.sh" doctor
+          "$chat/chat.sh" join --as alice --session ci-alice --role 'Coordinator'
+          "$chat/chat.sh" join --as bob --session ci-bob --role 'Worker'
+          "$chat/chat.sh" send --as alice --to bob --thread ci/check --type question --needs-reply --body 'ping from alice'
+          "$chat/chat.sh" notify --as bob --session ci-bob --inline-chars 3000 | grep -q 'ping from alice'

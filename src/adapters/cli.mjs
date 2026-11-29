@@ -1,0 +1,249 @@
+import { readFileSync, readdirSync, openSync, closeSync, existsSync, unlinkSync, statSync } from 'node:fs';
+import { join, resolve } from 'node:path';
+import { fileURLToPath } from 'node:url';
+import { spawn, spawnSync } from 'node:child_process';
+import { randomUUID, createHash } from 'node:crypto';
+import { agentId, local, load, save, core, coreBackground, log, cleanEnv } from './common.mjs';
+import { hook, installHooks, uninstallHooks } from './hooks.mjs';
+import { enqueue } from './codex-queue.mjs';
+import { send, checkConnection } from './codex-bridge.mjs';
+import { currentSession, bindings, launchCommand, installProjectInstructions, waitCommand, hookInstallCommand } from './recovery.mjs';
+import { openChat } from '../core/chat.mjs';
+import { notify, markInline } from '../core/delivery.mjs';
+
+function parse(argv) {
+  const options = { command: argv.shift() };
+  const flags = new Set(['--takeover', '--start', '--once', '--json', '--isolated-env']);
+  const fields = new Set(['--chat', '--as', '--harness', '--session', '--mode', '--project', '--interval', '--role-file', '--role']);
+  for (let i = 0; i < argv.length; i++) {
+    if (flags.has(argv[i])) options[argv[i].slice(2)] = true;
+    else if (fields.has(argv[i]) && argv[i + 1]) options[argv[i++].slice(2)] = argv[i];
+    else throw new Error(`Unknown adapter argument: ${argv[i]}`);
+  }
+  options.chat = resolve(options.chat ?? process.env.ACHAT_HOME ?? '.');
+  if (options.command !== 'resume' || options.as) options.as = agentId(options.as);
+  return options;
+}
+const alive = pid => { try { process.kill(pid, 0); return true; } catch { return false; } };
+const digest = value => createHash('sha256').update(value).digest('hex');
+
+export async function deliver(root, id, binding, notice, { queue = enqueue, immediate = send,
+  acknowledgeInline = (token, session) => markInline(openChat(root), { me: id, token, session }) } = {}) {
+  const dir = join(local(root, id), 'outbox');
+  const route = binding.mode === 'immediate' || (notice.urgent > 0 && binding.pipe) ? 'immediate' : 'after-turn';
+  const key = digest(`${binding.generation}:${notice.token}`);
+  const file = join(dir, `${key}.json`);
+  let record = load(file);
+  const settle = current => {
+    if (current.state === 'accepted' && current.inline && !current.inlineMarked) {
+      try { acknowledgeInline(current.token, current.session); current.inlineMarked = true; delete current.markError; }
+      catch (error) { current.markError = String(error.message).slice(0, 500); log(root, id, current.markError); }
+      save(file, current);
+    }
+    return current;
+  };
+  if (record && ['accepted', 'unknown', 'rejected', 'cancelled'].includes(record.state)) return settle(record);
+  if (record?.state === 'sending') { record.state = 'unknown'; record.error = 'Previous attempt interrupted'; save(file, record); return record; }
+  if (record?.nextAttempt && Date.parse(record.nextAttempt) > Date.now()) return record;
+  record ??= { token: notice.token, generation: binding.generation, session: binding.session, route, text: notice.text, inline: Boolean(notice.inline), attempts: 0, state: 'pending' };
+  record.state = 'sending'; record.attempts++; record.started = new Date().toISOString(); save(file, record);
+  try {
+    if (binding.harness !== 'codex') throw Object.assign(new Error('Automatic watcher delivery is supported for Codex only; Claude uses hooks/background wait'), { outcome: 'not_sent' });
+    record.result = record.route === 'immediate' ? await immediate(binding, record.text) : await queue(binding, record.text);
+    record.state = 'accepted'; delete record.error;
+  } catch (error) {
+    const outcome = error.outcome ?? error.delivery ?? 'unknown';
+    record.state = outcome === 'not_sent' ? 'pending' : outcome === 'rejected' ? 'rejected' : 'unknown';
+    record.error = String(error.message).slice(0, 1000);
+    if (record.state === 'pending') record.nextAttempt = new Date(Date.now() + 30000).toISOString();
+  }
+  record.finished = new Date().toISOString(); save(file, record);
+  return settle(record);
+}
+
+export async function connect(options, { env = process.env, bridgeCheck = checkConnection, queueCheck = null, startWatcher = start } = {}) {
+  const root = options.chat, id = options.as, dir = local(root, id);
+  if (options.role !== undefined && options['role-file']) throw new Error('Choose --role or --role-file, not both');
+  if (!['codex', 'claude'].includes(options.harness)) throw new Error('--harness codex|claude required');
+  const session = options.session ?? currentSession(options.harness, env).session;
+  if (!session || session.length > 200) throw new Error('Specify the current harness session with --session');
+  const previous = load(join(dir, 'binding.json'));
+  const mode = options.mode ?? previous?.mode ?? 'after-turn';
+  if (options.harness === 'claude' && options.start) throw new Error('Claude uses hooks or one native background wait task, not a Codex watcher');
+  if (!['after-turn', 'immediate'].includes(mode)) throw new Error('--mode after-turn|immediate required');
+  if (previous?.enabled && !previous.endedAt && previous.session !== session && !options.takeover) throw new Error('A different session is bound; choose a new participant or use explicit --takeover to continue its role');
+  const binding = { harness: options.harness, session, mode, enabled: true,
+    project: options.project ? resolve(options.project) : previous?.project ?? null,
+    generation: previous?.session === session ? previous.generation : randomUUID() };
+  if (options.harness === 'codex') {
+    binding.threadId = session; binding.callerThreadId = env.CODEX_THREAD_ID;
+    binding.pipe = env.CODEX_APP_TOOLS_PIPE_PATH;
+    binding.cli = env.CODEX_APP_RUNTIME_CLI_PATH;
+    binding.codexHome = env.CODEX_HOME;
+    if (!binding.callerThreadId) throw new Error('Run connect from the target Codex Desktop chat');
+    if (session !== binding.callerThreadId) throw new Error('Connect from the session that will receive messages');
+    if (binding.pipe) {
+      try { await bridgeCheck(binding.pipe); }
+      catch (error) { if (mode === 'immediate') throw error; binding.pipe = null; }
+    }
+    if (mode === 'immediate' && !binding.pipe) throw new Error('Immediate mode needs a working Desktop bridge; choose after-turn when queue is available');
+    if (mode === 'after-turn') {
+      if (!binding.cli) throw new Error('Bundled CLI unavailable; explicitly select immediate mode or reconnect in a supported Desktop');
+      if (queueCheck) await queueCheck(binding.cli);
+      else {
+        const help = spawnSync(binding.cli, ['queue', '--help'], { encoding: 'utf8', env: cleanEnv(), windowsHide: true, timeout: 10000 });
+        if (help.status !== 0 || !help.stdout.includes('--thread')) throw new Error('Bundled CLI queue unavailable; no automatic fallback to immediate');
+      }
+    }
+  }
+  const joined = core(root, ['join', '--as', id, '--session', session, '--harness', options.harness,
+    ...(options.role !== undefined ? ['--role', options.role] : []),
+    ...(options['role-file'] ? ['--role-file', resolve(options['role-file'])] : []), ...(options.takeover ? ['--takeover'] : [])]);
+  save(join(dir, 'binding.json'), binding);
+  const instructions = binding.project ? installProjectInstructions(root, id, binding.project) : null;
+  return { participant: id, harness: binding.harness, session, mode, generation: binding.generation,
+    context: joined, instructions,
+    ...(binding.harness === 'claude' ? { nextStep: hookInstallCommand(root, id, binding.project),
+      wait: waitCommand(root, id, session), note: 'Install hooks for this participant, then leave one native background wait task if none is running.' } : {}),
+    ownerInstruction: `Ты участник агентского чата ${root} под именем ${id}. Читай входящие по уведомлениям, отвечай через команды чата в рамках своей роли и моего поручения. Отправляй законченные результаты этапов, не поток промежуточных действий.`,
+    urgent: binding.harness === 'codex' ? binding.pipe ? 'immediate' : 'queued' : 'tool-boundary', watcher: options.start ? startWatcher(root, id) : null };
+}
+
+export async function resume(options, dependencies = {}) {
+  const env = dependencies.env ?? process.env;
+  const identity = currentSession(options.harness, env);
+  const session = options.session ?? identity.session;
+  const candidates = bindings(options.chat).filter(item => !identity.harness || item.binding.harness === identity.harness);
+  let chosen = options.as ? candidates.find(item => item.id === options.as) : null;
+  if (!options.as && session) {
+    const matches = candidates.filter(item => item.binding.session === session);
+    if (matches.length === 1) chosen = matches[0];
+  }
+  if (!chosen) return { resumed: false, reason: options.as ? 'no-binding' : 'no-unique-session-binding',
+    available: candidates.slice(0, 20).map(({ id, binding }) => ({ id, harness: binding.harness, enabled: binding.enabled, ended: Boolean(binding.endedAt) })),
+    hint: `New participant: ${launchCommand(options.chat)} adapter connect --as <new-id> --harness ${identity.harness ?? '<codex|claude>'} --role "<assigned role>" --project <project>${identity.harness === 'codex' ? ' --start' : ''}. Codex needs --start; Claude needs install-hooks from nextStep and one background wait. To continue an existing role, specify resume --as <id>.` };
+  if (!chosen.binding.enabled) return { resumed: false, participant: chosen.id, reason: 'disabled', hint: 'The subscription was disconnected; use explicit connect to enable it.' };
+  if (!session) throw new Error('Current session is unknown; specify --session from your harness');
+  const result = await connect({ ...options, as: chosen.id, harness: chosen.binding.harness, session,
+    mode: options.mode ?? chosen.binding.mode, start: chosen.binding.harness === 'codex' }, dependencies);
+  if (chosen.binding.harness === 'claude') {
+    delete result.nextStep; // Resume preserves an explicit uninstall; connect is the setup flow.
+    const record = load(join(local(options.chat, chosen.id), 'hooks-installation.json'));
+    if (record?.entries?.length) result.hooks = installHooks(options.chat, chosen.id, resolve(record.configFile, '../..'), { isolatedEnv: record.isolatedEnv ?? false });
+    result.wait = waitCommand(options.chat, chosen.id, session);
+    result.note = 'Leave one native background wait task if none is running; it is needed to wake an idle Claude session.';
+  }
+  return { resumed: true, ...result };
+}
+
+function start(root, id) {
+  const dir = local(root, id), record = load(join(dir, 'watcher.json'));
+  if (record && !record.stopped && alive(record.pid)) return { pid: record.pid, alreadyRunning: true };
+  const output = openSync(join(dir, 'watcher.log'), 'a');
+  try {
+    const child = spawn(process.execPath, [fileURLToPath(import.meta.url), 'watch', '--chat', root, '--as', id], {
+      detached: true, windowsHide: true, stdio: ['ignore', output, output], env: cleanEnv(), cwd: root,
+    });
+    child.unref();
+    return { pid: child.pid, started: true };
+  } finally { closeSync(output); }
+}
+
+async function watch(options) {
+  const root = options.chat, id = options.as, dir = local(root, id);
+  const lockFile = join(dir, 'watcher.lock');
+  if (existsSync(lockFile)) {
+    const prior = load(lockFile);
+    if (!prior?.pid || alive(prior.pid)) throw new Error('Watcher is already running or lock needs inspection');
+    unlinkSync(lockFile);
+  }
+  const lock = openSync(lockFile, 'wx');
+  const worker = { pid: process.pid, started: new Date().toISOString() };
+  // Write through the owned handle, so another process never mistakes a live
+  // worker for stale; an empty/incomplete lock is conservatively not removed.
+  const { writeFileSync } = await import('node:fs'); writeFileSync(lock, JSON.stringify(worker));
+  save(join(dir, 'watcher.json'), worker);
+  let stop = false;
+  process.once('SIGTERM', () => { stop = true; }); process.once('SIGINT', () => { stop = true; });
+  let lastSync = 0;
+  let syncing = false, lastCheck = 0, lastSignal = null, lastOutboxCheck = 0;
+  try {
+    do {
+      const binding = load(join(dir, 'binding.json'));
+      if (!binding?.enabled) break;
+      try {
+        if (!syncing && Date.now() - lastSync > 15000) {
+          lastSync = Date.now();
+          if (load(join(root, '.local', 'config.json'), {}).transport) {
+            syncing = true;
+            coreBackground(root, ['sync']).finally(() => { syncing = false; });
+          }
+        }
+        // Retry known-not-sent attempts independently of core reminder limits.
+        const outbox = join(dir, 'outbox');
+        if (Date.now() - lastOutboxCheck >= 30000) {
+          lastOutboxCheck = Date.now();
+          if (existsSync(outbox)) for (const name of readdirSync(outbox).filter(x => x.endsWith('.json'))) {
+            const old = load(join(outbox, name));
+            if (old.generation !== binding.generation || !['pending', 'sending'].includes(old.state)) continue;
+            await deliver(root, id, binding, { token: old.token, text: old.text, inline: old.inline, urgent: old.route === 'immediate' ? 1 : 0 });
+          }
+        }
+        let signal = null;
+        try { signal = statSync(join(root, '.local', 'state', 'store.signal')).mtimeMs; } catch { /* checked by core on first/periodic run */ }
+        if (signal !== lastSignal || Date.now() - lastCheck >= 30000) {
+          lastSignal = signal; lastCheck = Date.now();
+          for (const boundary of ['tool', 'idle']) {
+            const notice = notify(openChat(root), { me: id, session: binding.session, boundary, inlineChars: 3000 });
+            if (notice.notify) await deliver(root, id, binding, notice);
+          }
+        }
+      } catch (error) { log(root, id, error.message); }
+      if (!options.once && !stop) await new Promise(r => setTimeout(r, Math.max(500, Number(options.interval ?? 1500))));
+    } while (!options.once && !stop);
+  } finally { closeSync(lock); unlinkSync(lockFile); save(join(dir, 'watcher.json'), { ...worker, stopped: new Date().toISOString() }); }
+  return { stopped: true };
+}
+
+export async function main(argv) {
+  const options = parse([...argv]);
+  if (options.command === 'resume') return resume(options);
+  const root = options.chat, id = options.as, dir = local(root, id);
+  switch (options.command) {
+    case 'connect': return connect(options);
+    case 'start': return start(root, id);
+    case 'watch': return watch(options);
+    case 'status': {
+      const binding = load(join(dir, 'binding.json'));
+      const outbox = join(dir, 'outbox');
+      const records = existsSync(outbox) ? readdirSync(outbox).filter(n => n.endsWith('.json')).map(n => load(join(outbox, n))) : [];
+      return { binding: binding ? { harness: binding.harness, session: binding.session, mode: binding.mode, enabled: binding.enabled,
+        urgent: binding.harness === 'codex' ? binding.pipe ? 'immediate' : 'queued' : 'tool-boundary' } : null,
+        watcher: load(join(dir, 'watcher.json')), attempts: records.map(({ token, state, route, attempts, error }) => ({ token, state, route, attempts, error })) };
+    }
+    case 'disconnect': {
+      const file = join(dir, 'binding.json'), binding = load(file);
+      if (binding) save(file, { ...binding, enabled: false });
+      return { disabled: true, note: 'Watcher exits after its current operation. Already queued messages cannot be retracted.' };
+    }
+    case 'install-hooks': return installHooks(root, id, options.project ?? process.cwd(), { isolatedEnv: Boolean(options['isolated-env']) });
+    case 'install-instructions': return installProjectInstructions(root, id, options.project ?? process.cwd());
+    case 'uninstall-hooks': return uninstallHooks(root, id);
+    case 'hook': {
+      const event = JSON.parse(readFileSync(0, 'utf8'));
+      return hook(root, id, event);
+    }
+    default: throw new Error('Adapter commands: connect, resume, start, watch, status, disconnect, install-hooks, uninstall-hooks, install-instructions, hook');
+  }
+}
+if (process.argv[1] && resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {
+  const isHook = process.argv[2] === 'hook';
+  try {
+    const result = await main(process.argv.slice(2));
+    if (result !== null) {
+      await new Promise((resolve, reject) => process.stdout.write(JSON.stringify(result) + '\n', error => error ? reject(error) : resolve()));
+      result.afterWrite?.();
+    }
+  }
+  catch (error) { if (!isHook) { console.error(JSON.stringify({ error: error.message })); process.exitCode = 1; } }
+}
