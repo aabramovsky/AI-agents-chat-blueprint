@@ -16,7 +16,7 @@ The standalone package includes the MIT license. Active project chats were not c
 The local 0.2.1 candidate was withdrawn after review and is not part of the public
 export. These results do not claim live Desktop or new Linux/macOS harness checks.
 
-## 0.2.1 correction
+## Local 0.2.1 candidate — withdrawn, never published
 
 29 November 2026, Windows, Node24.22.3: **58 passed, 0 failed, 1 skipped**
 (optional external legacy corpus), including the offline bootstrap check.

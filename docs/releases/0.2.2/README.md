@@ -12,6 +12,10 @@
 - Receive prints readable text by default; JSON requires `--json`.
 - Connect/resume exposes the pending wake, unread count, and recovery command.
 - Claude and Codex immediate retain inline short messages.
+- An unchanged full batch no longer creates repeated notifications. A new arrival
+  beyond that batch is announced once; urgent messages take priority in selection.
+- Read commands in notifications use `--unread-only`, so bodies already read
+  elsewhere are skipped. These core corrections also apply to Claude.
 
 See [installation](../../../INSTALL.md), [user guide](../../user-guide.md), and
 [validation](../../validation.md). Restart the watcher after upgrading. Old host
