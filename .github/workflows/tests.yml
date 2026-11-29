@@ -1,8 +1,10 @@
 name: tests
 
-# Started by hand for now. Linux with a current Git and macOS have not passed
-# these checks yet; add push and pull_request triggers once all three systems do.
+# Runs on every push to main and on pull requests; can also be started by hand.
 on:
+  push:
+    branches: [main]
+  pull_request:
   workflow_dispatch:
 
 permissions:

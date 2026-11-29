@@ -21,7 +21,8 @@ installs into a path containing spaces, runs init and doctor, joins two particip
 and checks inline delivery of a message. Source tests include Git synchronization
 through a local remote. No private corpus or offline runtime archive is supplied to
 these jobs, so their optional tests are skipped. The Ubuntu source job reported
-Node24.22.3 and Git2.56.1. The workflow remains manually triggered.
+Node24.22.3 and Git2.56.1. After this first successful run, automatic checks were
+enabled for pushes to `main` and pull requests; manual dispatch remains available.
 
 These headless checks do not exercise live Codex Desktop or Claude sessions on
 Linux/macOS, or communication between two physical machines.

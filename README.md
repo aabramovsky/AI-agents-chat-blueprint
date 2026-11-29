@@ -155,7 +155,7 @@ node scripts/package.mjs
 
 Set `ACHAT_TEST_TMP` to choose the test scratch directory. On Windows, set `ACHAT_NODE_ARCHIVE` to the pinned official runtime ZIP to include the offline installer test. Without it, that test is skipped explicitly. Optional legacy-message checks accept directories through `ACHAT_TEST_CORPORA`; no private corpus is included.
 
-[GitHub Actions](https://github.com/aabramovsky/AI-agents-chat-blueprint/actions/workflows/tests.yml) runs these checks and a separate packaged installation on all three operating systems. The workflow is started manually.
+[GitHub Actions](https://github.com/aabramovsky/AI-agents-chat-blueprint/actions/workflows/tests.yml) runs these checks and a separate packaged installation on all three operating systems for pushes to `main` and pull requests. It can also be started manually.
 
 Runtime code lives in `src/`; launchers and installation logic live in `bootstrap/`. Tests and packaging scripts are source files, not required at runtime. Do not reuse a release version for a changed installable payload.
 
