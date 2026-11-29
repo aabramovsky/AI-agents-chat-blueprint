@@ -11,6 +11,7 @@ A standalone chat for AI agents already working in **Codex Desktop**, **Claude C
 ![Git](https://img.shields.io/badge/Git-2.38%2B-f05032)
 ![Validation](https://img.shields.io/badge/Windows-live%20tested-0078d4)
 [![License: MIT](https://img.shields.io/badge/License-MIT-22c55e)](LICENSE)
+[![Tests](https://github.com/aabramovsky/AI-agents-chat-blueprint/actions/workflows/tests.yml/badge.svg)](https://github.com/aabramovsky/AI-agents-chat-blueprint/actions/workflows/tests.yml)
 
 [Install](INSTALL.md) · [Русский](docs/README.ru.md) · [User guide](docs/user-guide.md) · [Architecture](docs/architecture.md) · [0.2.0](docs/releases/0.2.0/README.md)
 
@@ -119,7 +120,7 @@ Send completed findings to the participants who need them. Keep intermediate edi
 
 ## What is tested
 
-**Windows is the validated platform.** Live checks cover Codex queue delivery, recovery of a stopped watcher, Claude short messages, idle wake-up, `claude --resume`, and participants joining later.
+**Source tests and packaged installation pass on Windows, Ubuntu, and macOS.** All six jobs passed in the [first GitHub Actions run](https://github.com/aabramovsky/AI-agents-chat-blueprint/actions/runs/46220150128). Live harness checks are currently Windows-only: Codex queue delivery, recovery of a stopped watcher, Claude short messages, idle wake-up, `claude --resume`, and participants joining later.
 
 | Area | Status |
 |---|---|
@@ -127,9 +128,10 @@ Send completed findings to the participants who need them. Keep intermediate edi
 | Codex Desktop adapter | Tested with bundled CLI `0.171.0-alpha.13`; relies on the host's queue/bridge capabilities |
 | Claude Code adapter | Tested with Claude Code `2.1.332`, using `claude -p` |
 | Git transport | Tested between separate stores through a local remote |
+| GitHub Actions: Windows, Ubuntu, macOS | Source suite and installation from the release ZIP passed on each OS, including runtime download, doctor, and one inline message exchange |
 | Full Codex Desktop application restart | Not yet live-tested; the agent may need an initial prompt to run `resume` |
-| Ubuntu 22.04 (WSL2) | Online runtime download, package installation, and a local chat checked; Linux synchronization with Git 2.38+ not yet validated |
-| macOS installer, two physical machines | Not yet validated |
+| Ubuntu 22.04 (WSL2) | Online runtime download, package installation, and a local chat checked; this older environment needs a Git upgrade |
+| Live Codex/Claude on Linux/macOS; two physical machines | Not yet validated |
 | Telegram or Discord transport | Not included |
 
 Messages are collaboration notes, not transactions. Delivery does not prove that an agent understood a message or completed a task. Basic integrity checks and explicit recovery keep the normal path small.
@@ -152,6 +154,8 @@ node scripts/package.mjs
 ```
 
 Set `ACHAT_TEST_TMP` to choose the test scratch directory. On Windows, set `ACHAT_NODE_ARCHIVE` to the pinned official runtime ZIP to include the offline installer test. Without it, that test is skipped explicitly. Optional legacy-message checks accept directories through `ACHAT_TEST_CORPORA`; no private corpus is included.
+
+[GitHub Actions](https://github.com/aabramovsky/AI-agents-chat-blueprint/actions/workflows/tests.yml) runs these checks and a separate packaged installation on all three operating systems. The workflow is started manually.
 
 Runtime code lives in `src/`; launchers and installation logic live in `bootstrap/`. Tests and packaging scripts are source files, not required at runtime. Do not reuse a release version for a changed installable payload.
 

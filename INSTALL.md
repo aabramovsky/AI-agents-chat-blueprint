@@ -53,7 +53,7 @@ sh package/agents-chat-0.2.0/install.sh --target '/path/to/project/agents_chat'
 '/path/to/project/agents_chat/chat.sh' init
 ```
 
-Ubuntu 22.04 under WSL2 passed package installation with online Node download and local chat commands. That environment had Git2.34.1: upgrade to >=2.38 before using sync. Linux synchronization with a supported Git, macOS, and two physical machines are not yet validated. Offline syntax: `--runtime-archive <official-node-tar.gz>`.
+The source suite and package installation passed on Windows, Ubuntu, and macOS in [GitHub Actions](https://github.com/aabramovsky/AI-agents-chat-blueprint/actions/runs/46220150128). This includes runtime download, doctor, and an inline message exchange. Live Codex/Claude sessions on Linux/macOS and two physical machines have not yet been validated. An older Ubuntu 22.04 WSL environment had Git2.34.1: upgrade to >=2.38 before using sync. Offline syntax: `--runtime-archive <official-node-tar.gz>`.
 
 If the owner supplied a remote **for the chat**, use `init --remote <URL>` on the first initialization. It is a dedicated chat-data repository, separate from the project's code repository. Without a remote, create a local chat. Install tools separately on each machine; only chat data is synchronized.
 

@@ -7,6 +7,25 @@ The cleaned public source was checked again on **29 November 2026**: **53 passed
 the Windows offline installer test was included. Installation from the public
 package into a fresh project folder also passed `doctor`.
 
+On **29 November 2026**, all six jobs in the [first public GitHub Actions run](https://github.com/aabramovsky/AI-agents-chat-blueprint/actions/runs/46220150128)
+passed against commit `5c6700fd644c1216a62f02e858d0ed3716e83786`:
+
+| Runner | Source suite | Install the unchanged 0.2.0 ZIP |
+|---|---|---|
+| `windows-latest` | Passed | Passed using Windows PowerShell 5.1 |
+| `ubuntu-latest` | Passed | Passed |
+| `macos-latest` | Passed | Passed |
+
+Each installation job verifies the archive checksum, downloads the pinned runtime,
+installs into a path containing spaces, runs init and doctor, joins two participants,
+and checks inline delivery of a message. Source tests include Git synchronization
+through a local remote. No private corpus or offline runtime archive is supplied to
+these jobs, so their optional tests are skipped. The Ubuntu source job reported
+Node24.22.3 and Git2.56.1. The workflow remains manually triggered.
+
+These headless checks do not exercise live Codex Desktop or Claude sessions on
+Linux/macOS, or communication between two physical machines.
+
 | Check | Result and scope |
 |---|---|
 | Historical development suite before public cleanup | 56/56 passed on 28 November; included three local corpus cases. The public suite now has one optional environment-configured corpus test and contains no private corpus |
@@ -49,6 +68,6 @@ documentation links, and absence of private history or local session state.
 - Changes to stale CLI/bridge paths were covered with a controlled test environment;
   the live recovery experiment already had matching paths.
 - Claude's interactive terminal was not tested; the live checks used `claude -p`.
-- Linux synchronization with Git >=2.38, macOS, and two physical machines have not passed live acceptance. The limited Ubuntu local-installation check above is not a full Linux support claim.
+- Live Codex/Claude sessions on Linux/macOS and communication between two physical machines have not passed acceptance. The cross-platform CI checks cover source behavior and packaged installation; the harness checks remain Windows-only.
 - Queue acceptance or successful stdout output is not proof of task completion.
 - No exactly-once delivery or external chat-service transport is claimed.
