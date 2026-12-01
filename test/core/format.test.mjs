@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 import { existsSync, readdirSync, readFileSync } from 'node:fs';
 import path from 'node:path';
 import { parseMessage, buildMessage, validateNew } from '../../src/core/format.mjs';
-import { makeId, parseId, resolveRef, threadMatches, isValidThread, isValidNewId, RefError } from '../../src/core/ids.mjs';
+import { makeId, parseId, resolveRef, threadMatches, isValidThread, isValidNewId, RefError, normalizeThread, threadProblem } from '../../src/core/ids.mjs';
 
 test('T1: version 3 round trip', () => {
   const fields = { createdAt: '2026-11-28T17:30:00+03:00', from: 'fable', to: ['codex', 'tester'], thread: 'square/review',
@@ -75,7 +75,42 @@ test('T13: thread prefixes match whole segments', () => {
   assert.equal(threadMatches('square2/tests', 'square'), false);
   assert.equal(isValidThread('square/review'), true);
   assert.equal(isValidThread('square//review'), false);
-  assert.equal(isValidThread('Square'), false);
+  assert.equal(isValidThread('Square'), true, 'uppercase topics are now canonicalized on send');
+});
+
+test('Unicode topics have a canonical spelling and whole-segment queries', () => {
+  for (const [input, expected] of [
+    ['Команда/Перекличка', 'команда/перекличка'], ['Roll-Call', 'roll-call'],
+    ['Ревью-API', 'ревью-api'], ['Йога/Проверка'.normalize('NFD'), 'йога/проверка'],
+    ['ｍｅｔａ/ＲＵＬＥＳ', 'meta/rules'], ['Тема-①²', 'тема-12'],
+    ['हिन्दी/ไทย', 'हिन्दी/ไทย'], ['İ', 'i\u0307'],
+  ]) {
+    assert.equal(isValidThread(input), true, input);
+    assert.equal(normalizeThread(input), expected);
+    assert.equal(normalizeThread(expected), expected, 'canonicalization is idempotent');
+  }
+  assert.equal(threadMatches('КОМАНДА/Перекличка', 'команда'), true);
+  assert.equal(threadMatches('Йога/вопрос', 'ЙОГА'.normalize('NFD')), true);
+  assert.equal(threadMatches('ｍｅｔａ/rules', 'META'), true);
+  assert.equal(threadMatches('команда2/перекличка', 'КОМАНДА'), false);
+  assert.equal(threadMatches('команда/перекличка', 'ком'), false);
+  assert.equal(isValidThread('𐐀'.repeat(120)), true, 'count code points, not UTF-16 units');
+  assert.equal(isValidThread('𐐀'.repeat(121)), false);
+  assert.equal(isValidThread('ﬃ'.repeat(41)), false, 'check length after compatibility expansion');
+});
+
+test('topic validation rejects invisible and path/shell/header punctuation with useful diagnostics', () => {
+  for (const invalid of [null, 5, '', '/тема', 'тема/', 'тема//ответ', '../тема', 'тема\\ответ',
+    'тема с пробелом', 'тема_ответ', '\u0301тема', '-тема', 'тема\nfrom: bob', 'тема\u0000',
+    'тема\u202e', 'тема\u034f', 'тема\ufe0f', 'тема\u200d', 'тема\u2060', 'тема\u00ad',
+    'код–ревью', 'тема;ls', '$(cmd)', 'тема:ответ', '½', '〇', 'ᛮ', '😊']) {
+    assert.equal(isValidThread(invalid), false, JSON.stringify(invalid));
+  }
+  assert.match(threadProblem('код–ревью'), /U\+2013/);
+  assert.match(threadProblem('тема\ufe0f'), /invisible character U\+FE0F/);
+  assert.match(threadProblem('\u0301тема'), /U\+0301.*start/);
+  const raw = buildMessage({ from: 'alice', to: ['bob'], thread: 'КОМАНДА/Перекличка', type: 'note' }, 'Привет');
+  assert.equal(parseMessage(raw).fields.thread, 'КОМАНДА/Перекличка', 'reading preserves original fields');
 });
 
 // Message directories of earlier chats serve as a regression corpus. They are named

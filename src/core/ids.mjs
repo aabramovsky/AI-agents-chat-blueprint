@@ -8,7 +8,9 @@ export const ATTACHMENT_NAME_RE = /^[A-Za-z0-9][A-Za-z0-9._-]{0,99}$/;
 const ID_V3_RE = /^(\d{8})-(\d{6})_([a-z0-9][a-z0-9-]{0,31})_([a-z0-9][a-z0-9-]{0,47})_([0-9a-f]{12})\.md$/;
 // Earlier chats: optional 8-hex suffix, looser author and slug.
 const ID_LEGACY_RE = /^(\d{8})-(\d{6})_([^_/\\]+)_([^/\\]+?)(?:_([0-9a-f]{8}))?\.md$/;
-const SEGMENT_RE = /^[a-z0-9][a-z0-9-]*$/;
+const THREAD_START_RE = /^[\p{L}\p{Nd}]$/u;
+const THREAD_CONTINUE_RE = /^[\p{L}\p{Nd}\p{M}-]$/u;
+const INVISIBLE_RE = /\p{Default_Ignorable_Code_Point}/u;
 
 export class RefError extends Error {
   constructor(message, kind, candidates = []) { super(message); this.kind = kind; this.candidates = candidates; }
@@ -64,15 +66,40 @@ export function resolveRef(ref, ids) {
   throw new RefError(`message not found: ${value}`, 'not-found');
 }
 
-export function isValidThread(thread) {
-  return typeof thread === 'string' && thread.length > 0 && thread.length <= 120
-    && thread.split('/').every(segment => SEGMENT_RE.test(segment));
+/** Stable, locale-independent spelling. Never rewrite stored message bytes. */
+export function normalizeThread(thread) {
+  return typeof thread === 'string' ? thread.normalize('NFKC').toLowerCase().normalize('NFKC') : thread;
 }
+
+/** Validate the input before and after canonicalization; return a diagnostic or null. */
+export function threadProblem(thread) {
+  if (typeof thread !== 'string' || !thread.length) return 'a nonempty topic is required';
+  const code = char => `U+${char.codePointAt(0).toString(16).toUpperCase().padStart(4, '0')}`;
+  const invisible = thread.match(INVISIBLE_RE)?.[0];
+  if (invisible) return `invisible character ${code(invisible)} is not allowed`;
+  const canonical = normalizeThread(thread);
+  if ([...canonical].length > 120) return 'topic exceeds 120 Unicode code points after normalization';
+  for (const segment of canonical.split('/')) {
+    if (!segment.length) return 'empty topic segment (U+002F separates nonempty segments)';
+    let first = true;
+    for (const char of segment) {
+      if (!(first ? THREAD_START_RE : THREAD_CONTINUE_RE).test(char)) {
+        return `invalid character ${code(char)}${first ? ' at the start of a segment' : ''}`;
+      }
+      first = false;
+    }
+  }
+  return null;
+}
+
+export const isValidThread = thread => threadProblem(thread) === null;
 
 /** Whole-segment prefix match: "square" covers "square/tests" but not "square2/tests". */
 export function threadMatches(thread, prefix) {
   if (!prefix) return true;
-  return thread === prefix || String(thread).startsWith(`${prefix}/`);
+  const value = normalizeThread(thread), query = normalizeThread(prefix);
+  return typeof value === 'string' && typeof query === 'string'
+    && (value === query || value.startsWith(`${query}/`));
 }
 
 export const attachmentDir = id => id.replace(/\.md$/, '');

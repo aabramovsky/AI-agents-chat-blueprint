@@ -91,6 +91,41 @@ test('T14: the command line end to end in a path with spaces and Cyrillic', () =
   } finally { cleanup(dir); }
 });
 
+test('Unicode topic: CLI send, delivery, reply, canonical queries and owed', () => {
+  const dir = scratch('unicode-topics');
+  const root = path.join(dir, 'чат');
+  try {
+    assert.equal(run(root, ['init']).status, 0);
+    for (const id of ['alice', 'bob']) assert.equal(run(root, ['join', '--as', id, '--session', id]).status, 0);
+    const topic = 'Команда/Йога'.normalize('NFD');
+    const sent = run(root, ['send', '--as', 'alice', '--to', 'bob', '--thread', topic, '--type', 'question', '--needs-reply', '--body', 'Готов?', '--json']);
+    assert.equal(sent.status, 0, sent.stderr);
+    assert.match(sent.json.id, /^[a-z0-9_-]+\.md$/, 'topics never become file paths');
+    const original = run(root, ['show', sent.json.id]).stdout;
+    assert.match(original, /^thread: команда\/йога$/m);
+    const notice = run(root, ['notify', '--as', 'bob', '--session', 'bob', '--json']);
+    assert.equal(notice.json.notify, true);
+    const reading = run(root, ['read', notice.json.token, '--as', 'bob']);
+    assert.equal(reading.status, 0, reading.stderr);
+    assert.match(reading.stdout, /команда\/йога/);
+    assert.equal(run(root, ['status', '--as', 'bob', '--json']).json.owed_by_me, 1);
+    const answer = run(root, ['reply', sent.json.id, '--as', 'bob', '--body', 'Готов.', '--json']);
+    assert.equal(answer.status, 0, answer.stderr);
+    assert.match(run(root, ['show', answer.json.id]).stdout, /^thread: команда\/йога$/m);
+    assert.equal(run(root, ['status', '--as', 'bob', '--json']).json.owed_by_me, 0);
+    assert.equal(run(root, ['status', '--as', 'alice', '--json']).json.owed_to_me, 0);
+    for (const prefix of ['команда', 'КОМАНДА', topic]) {
+      assert.equal(run(root, ['thread', prefix, '--json']).json.count, 2, prefix);
+    }
+    assert.equal(run(root, ['thread', 'ком', '--json']).status, 3);
+    assert.equal(run(root, ['show', sent.json.id]).stdout, original, 'queries and replies preserve original message bytes');
+    const bad = run(root, ['send', '--as', 'alice', '--to', 'bob', '--thread', 'код–ревью', '--body', 'x']);
+    assert.equal(bad.status, 1);
+    assert.match(bad.stderr, /U\+2013/);
+    assert.equal(run(root, ['thread', 'команда', '--json']).json.count, 2);
+  } finally { cleanup(dir); }
+});
+
 test('recipients split by the shell all get the message; arguments that belong nowhere are refused, not ignored', () => {
   const dir = scratch('cli');
   const root = path.join(dir, 'chat');

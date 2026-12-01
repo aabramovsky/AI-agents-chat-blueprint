@@ -6,7 +6,7 @@ import path from 'node:path';
 import { Store, StoreError, sha256 } from './store.mjs';
 import { State } from './state.mjs';
 import { buildMessage, validateNew, parseMessage, localTimestamp } from './format.mjs';
-import { makeId, resolveRef, slugify, isValidNewId, parseId, PARTICIPANT_RE, RefError } from './ids.mjs';
+import { makeId, resolveRef, slugify, isValidNewId, parseId, PARTICIPANT_RE, RefError, normalizeThread } from './ids.mjs';
 import { buildIndex, owedBy, owedTo, isAddressedTo, requiresAction, currentSummaries, roster, withdrawnByAuthor,
   PARTICIPANTS_THREAD, RULES_THREAD } from './views.mjs';
 
@@ -254,6 +254,7 @@ export function send(ctx, options) {
   const errors = validateNew(fields, body, { roster: rosterIds });
   if (fields.supersedes && snap.index.byId.get(fields.supersedes)?.fields.from !== me) errors.push('supersedes: only your own message can be replaced');
   if (errors.length) throw new ChatError(errors.join('\n'), EXIT.USAGE, 'invalid', errors);
+  fields.thread = normalizeThread(fields.thread);
 
   if (givenId) {
     const stored = snap.index.byId.get(givenId);

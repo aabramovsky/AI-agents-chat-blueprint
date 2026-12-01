@@ -16,7 +16,7 @@ import { git, gitVersion, gitIsSupported, GitError } from '../core/git.mjs';
 import { createTransport, syncOnce } from '../transport/api.mjs';
 import { fetchRemoteHead } from '../transport/git.mjs';
 
-export const VERSION = '0.3.5';
+export const VERSION = JSON.parse(readFileSync(new URL('../../package.json', import.meta.url), 'utf8')).version;
 const FLAGS = new Set(['json', 'needs-reply', 'urgent', 'takeover', 'peek', 'mine', 'summary', 'watch', 'retry', 'no-sync', 'help', 'version', 'unread-only']);
 const MULTI = new Set(['to', 'closes', 'attach']);
 // How many arguments without a name a command takes. Anything beyond that is an error, never ignored:
@@ -353,6 +353,7 @@ const HELP = `agents-chat ${VERSION}
 Ответить на сообщение: reply <id> --as <id> --body "текст" (или --body-file <путь>).
 Новое сообщение: send --as <id> --to 'id1,id2' --thread <тема> --type question|answer|review-request|review|note|status|summary [--needs-reply] --body "текст".
 Несколько адресатов: одно значение в кавычках через запятую, либо --to id1 --to id2, либо all — всем участникам.
+Темы: команда/перекличка — буквы любых языков, цифры и дефис, без пробелов; регистр приводится к строчному (Unicode NFKC), максимум 120 кодовых точек.
 Общие параметры: --chat <путь> (или ACHAT_HOME), --as <id>, --json.
 Подробности: docs/specification.md, раздел 10.`;
 

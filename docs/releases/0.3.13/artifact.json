@@ -1,0 +1,10 @@
+{
+  "version": "0.3.13",
+  "archive": "docs/releases/0.3.13/agents-chat-0.3.13.zip",
+  "bytes": 453526,
+  "sha256": "0ad231f1c7af628003a45e5a38f1788a34d3edc7801e2a383fd208370fcbad26",
+  "payloadFiles": 71,
+  "runtime": "v24.22.3",
+  "runtimeIncluded": false,
+  "note": "The installer downloads the pinned official runtime or accepts its verified offline archive."
+}

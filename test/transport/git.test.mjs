@@ -2,7 +2,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { renameSync } from 'node:fs';
 import path from 'node:path';
-import { initChat, openChat, join, send, statusOf } from '../../src/core/chat.mjs';
+import { initChat, openChat, join, send, reply, statusOf } from '../../src/core/chat.mjs';
 import { notify, read } from '../../src/core/delivery.mjs';
 import { createTransport, syncOnce, importRecord } from '../../src/transport/api.mjs';
 import { fetchRemoteHead } from '../../src/transport/git.mjs';
@@ -38,7 +38,7 @@ test('T4: two installations exchange messages through a shared remote', async ()
     assert.equal((await syncOnce(ubuntu)).state, 'ok');           // both cards exist on both sides after a merge
     await syncOnce(windows);
 
-    const task = send(windows, { me: 'coordinator', to: ['linux'], thread: 'fix-123/verify', type: 'question', needsReply: true,
+    const task = send(windows, { me: 'coordinator', to: ['linux'], thread: 'Команда/Проверка-123', type: 'question', needsReply: true,
       body: 'Обнови репозиторий, возьми ветку fix-123, собери и прогони тесты. Доложи.' });
     assert.equal((await syncOnce(windows)).published, 1);
     const taken = await syncOnce(ubuntu);
@@ -47,11 +47,14 @@ test('T4: two installations exchange messages through a shared remote', async ()
     assert.equal(notice.notify, true);
     const reading = read(ubuntu, { me: 'linux', token: notice.token });
     assert.match(reading.text, /fix-123/);
+    assert.match(reading.text, /команда\/проверка-123/);
+    assert.match(git(ubuntu.store.gitDir, ['show', '-s', '--format=%s', task.commit]).stdout, /команда\/проверка-123/);
     reading.commit();
 
-    send(ubuntu, { me: 'linux', to: ['coordinator'], thread: 'fix-123/verify', type: 'answer', replyTo: task.id, body: 'Собрано, 212 тестов прошли.' });
+    const answer = reply(ubuntu, { me: 'linux', ref: task.id, body: 'Собрано, 212 тестов прошли.' });
     await syncOnce(ubuntu);
     await syncOnce(windows);
+    assert.match(windows.store.readMessageBytes(answer.id).toString('utf8'), /^thread: команда\/проверка-123$/m);
     assert.equal(notify(windows, { me: 'coordinator', session: 'w1' }).action, 1);
     assert.equal(statusOf(windows, 'coordinator').owed_to_me, 0, 'the request is answered');
     assert.equal(statusOf(windows, 'coordinator').transport.state, 'ok');

@@ -1,6 +1,6 @@
 // Message format: tolerant reading of versions 1-3, strict writing of version 3
 // (specification, section 3). Parsing never throws on any input.
-import { PARTICIPANT_RE, ATTACHMENT_NAME_RE, isValidThread } from './ids.mjs';
+import { PARTICIPANT_RE, ATTACHMENT_NAME_RE, threadProblem } from './ids.mjs';
 
 export const SCHEMA_VERSION = 3;
 export const MAX_MESSAGE_BYTES = 262144;
@@ -138,7 +138,8 @@ export function validateNew(fields, body, { roster } = {}) {
     else if (roster && !roster.includes(id)) errors.push(`to: unknown participant "${id}" (known: ${roster.join(', ') || 'none'})`);
   }
   if (new Set(to).size !== to.length) errors.push('to: a recipient is listed twice');
-  if (!isValidThread(fields.thread)) errors.push(`thread: invalid thread path "${fields.thread ?? ''}"`);
+  const topicError = threadProblem(fields.thread);
+  if (topicError) errors.push(`thread: ${topicError}; use letters/digits, combining marks after the first character, hyphens and / (e.g. команда/перекличка)`);
   if (fields.type === 'status' && !STATUSES.includes(fields.status)) errors.push(`status: must be one of ${STATUSES.join(', ')}`);
   if (fields.type !== 'status' && fields.status) errors.push('status: only allowed with type status');
   if (fields.type === 'participant' && !PARTICIPANT_RE.test(fields.participant ?? '')) errors.push('participant: a valid participant id is required for a card');

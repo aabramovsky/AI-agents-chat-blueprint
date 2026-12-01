@@ -1,5 +1,29 @@
 # Validation and supported environments
 
+## 0.3.13 Unicode topics
+
+1 December 2026, Windows x64 / Node24.22.3: **141 passed, 0 failed, 1 skipped**
+(optional external corpus), 142 tests. The focused run passed 16 checks with the
+same optional skip. Coverage includes Cyrillic send/read/reply/owed, canonical
+queries, segment boundaries, Unicode Git commit subjects and replies between two
+local installations, invisible characters, punctuation and canonical length limits.
+
+The actual 0.3.11 archive reader accepted a new Unicode topic; its writer rejected
+a reply, confirming the documented requirement to update all participants.
+The intermediate 0.3.12 ZIP passed manifest checks, a fresh offline Windows install, doctor,
+an inline message and a Cyrillic topic query through the PowerShell launcher.
+The public export has 129 files; file allowlist, documentation links and old archive
+checksums passed. These local checks do not establish operation on the unavailable
+machine that prompted the report. Cross-platform CI results are recorded by GitHub.
+The final 0.3.13 delta also reads the CLI version from the package manifest; all
+three CLI integration tests passed again. Its complete suite was not repeated locally.
+The final archive also passed manifest, clean-install, doctor, actual `--version`
+and Cyrillic launcher checks. The upgrade preserved three native sessions, message
+blobs, journal prefixes and permission choices. Independent review approved the
+Unicode implementation and final version-reading delta. Its additional numerical
+character regression passed (eight format tests and one optional skip). An actual
+0.3.11 writer could close a Unicode request using `send --reply-to` in an ASCII topic.
+
 ## 0.3.11 review corrections
 
 1 December 2026, Windows x64, Node24.22.3: **137 passed, 0 failed, 1 skipped**
