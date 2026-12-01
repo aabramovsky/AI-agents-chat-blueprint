@@ -47,9 +47,11 @@ test('attachments persist in journal and provider input; queued missing referenc
   const s = await setup(t);
   const project = s.manager.saveProject({ name: 'Files', paths: s.folders });
   const chat = await s.manager.createChat({ projectId: project.id, name: 'Files', agents: team({ prompt: '' }) });
-  const store = s.manager.attachments(chat.id);
+  const store = s.manager.attachments(chat.id, 'lead');
   const file = await store.add({ name: 'notes.txt', bytes: Buffer.from('retained') });
   await s.manager.startChat(chat.id);
+  assert.deepEqual(s.manager.agentRuntime(chat.id, 'lead').session.options.addDirs, [s.folders[1]], 'attachments must not become writable project roots');
+  assert.throws(() => s.manager.sendInput(chat.id, 'worker', { attachments: [file.id] }), /другому участнику/);
   s.manager.sendInput(chat.id, 'lead', { attachments: [file.id] });
   await s.idle(chat.id, 'lead');
   assert.ok(s.texts(chat.id, 'lead').at(-1).includes(JSON.stringify(file.path)));

@@ -5,7 +5,7 @@ import { fileURLToPath } from 'node:url';
 import path from 'node:path';
 import { claudeDriver } from '../../src/editor/providers/claude.mjs';
 import { codexDriver } from '../../src/editor/providers/codex.mjs';
-import { canonicalPermission, validPermission } from '../../src/editor/permissions.mjs';
+import { canonicalPermission, validPermission, permissionOptions } from '../../src/editor/permissions.mjs';
 import { scratch, cleanup } from '../core/helpers.mjs';
 
 const until = async check => {
@@ -26,6 +26,7 @@ function start(t, provider, permissions, env = {}) {
 }
 
 test('permission aliases preserve the strict legacy Codex mode and reject provider-specific values', () => {
+  assert.ok(permissionOptions('codex').some(option => option.value === 'ask' && !option.legacy && !option.disabled));
   assert.equal(canonicalPermission('codex', 'ask'), 'ask');
   assert.equal(canonicalPermission('codex', 'edits'), 'manual');
   assert.equal(canonicalPermission('claude', 'ask'), 'manual');

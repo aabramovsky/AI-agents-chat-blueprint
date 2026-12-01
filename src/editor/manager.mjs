@@ -102,7 +102,11 @@ class Manager {
 
   changed(chatId = null) { this.events.emit('state', { chatId }); }
 
-  attachments(chatId) { this.chat(chatId); return new AttachmentStore(this.storage.chatDir(chatId)); }
+  attachments(chatId, agentId = null) {
+    const chat = this.chat(chatId);
+    if (agentId !== null) this.agent(chat, agentId);
+    return new AttachmentStore(this.storage.chatDir(chatId), agentId);
+  }
 
   record(chatId, agentId, type, data) {
     const stored = this.storage.journal(chatId, agentId).append(type, data);
@@ -304,9 +308,8 @@ class Manager {
     const joining = link.join(agent.id, { role: ChatLink.role(agent, driver.label), harness: `editor:${agent.provider}` }).then(() => null, error => error);
     let session = null;
     try {
-      mkdirSync(this.attachments(chat.id).root, { recursive: true });
       session = driver.open({
-        executable: provider.executable, cwd, addDirs: [...project.paths.filter(dir => dir !== cwd), this.attachments(chat.id).root], model: agent.model, effort: agent.effort,
+        executable: provider.executable, cwd, addDirs: project.paths.filter(dir => dir !== cwd), model: agent.model, effort: agent.effort,
         permissions: agent.permissions, instructions: link.instructions({ project, chat, agent }), resume,
         env: providerEnv(this.env, { ACHAT_HOME: chat.store }), dataDir: this.storage.providerDir(driver.id),
       }, (type, data) => this.onDriver(chat, agent, session, type, data));
@@ -414,7 +417,7 @@ class Manager {
   dispatch(chatId, agentId, { inputId, source, text, attachments = [] }) {
     const live = this.agentRuntime(chatId, agentId);
     const before = live.state;
-    if (attachments.length) attachments = this.attachments(chatId).resolve(attachments.map(file => file.id));
+    if (attachments.length) attachments = this.attachments(chatId, agentId).resolve(attachments.map(file => file.id));
     const delivery = live.state === 'idle' ? 'turn' : 'steer';
     if (delivery === 'turn') live.state = 'busy';
     this.record(chatId, agentId, 'input', { inputId, source, text, delivery, ...(attachments.length ? { attachments } : {}) });
@@ -557,7 +560,7 @@ class Manager {
   /** Text from the owner. `whenBusy`: steer (into the current turn), queue (after it), interrupt (stop it, then send). */
   sendInput(chatId, agentId, { text = '', attachments: ids = [], whenBusy = 'steer' } = {}) {
     const live = this.liveAgent(chatId, agentId);
-    const attachments = this.attachments(chatId).resolve(ids);
+    const attachments = this.attachments(chatId, agentId).resolve(ids);
     if (typeof text !== 'string' || (!text.trim() && !attachments.length)) fail('invalid', 'the input text is empty');
     if (!WHEN_BUSY.includes(whenBusy)) fail('invalid', `whenBusy must be one of ${WHEN_BUSY.join(', ')}`);
     const input = { inputId: newId('in'), source: 'owner', text, attachments };

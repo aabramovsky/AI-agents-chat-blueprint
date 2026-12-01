@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { writeFileSync, readFileSync, unlinkSync, openSync, ftruncateSync, closeSync, readdirSync } from 'node:fs';
+import { writeFileSync, readFileSync, unlinkSync, openSync, ftruncateSync, closeSync, readdirSync, mkdirSync } from 'node:fs';
 import path from 'node:path';
 import { AttachmentStore, COPY_LIMIT, IMAGE_LIMIT } from '../../src/editor/attachments.mjs';
 import { claudeInput, codexInput } from '../../src/editor/providers/inputs.mjs';
@@ -19,9 +19,54 @@ test('attachments: small files become independent copies; large files remain ref
   const bigPath = path.join(dir, 'large.bin'), fd = openSync(bigPath, 'w'); ftruncateSync(fd, COPY_LIMIT + 1); closeSync(fd);
   const big = await store.add({ path: bigPath });
   assert.equal(big.mode, 'reference'); assert.equal(big.path, bigPath);
-  assert.deepEqual(readdirSync(path.join(store.root, big.id)), ['attachment.json']);
+  assert.ok(readdirSync(store.records).includes(`${big.id}.json`));
   unlinkSync(bigPath); assert.throws(() => store.resolve([big.id]), /недоступен/);
   assert.throws(() => new AttachmentStore(path.join(dir, 'other-chat')).get(small.id), /не найдено/);
+});
+
+test('attachments: recipient binding, metadata substitution and same-size copy edits are rejected', async t => {
+  const { dir, store } = setup(t);
+  const alice = new AttachmentStore(dir, 'alice'), bob = new AttachmentStore(dir, 'bob');
+  const file = await alice.add({ name: 'notes.txt', bytes: Buffer.from('owner') });
+  assert.throws(() => bob.resolve([file.id]), /другому участнику/);
+  // Reproduce the old attack: payload-side attachment.json is not authoritative anymore.
+  writeFileSync(path.join(path.dirname(file.path), 'attachment.json'), JSON.stringify({ ...file, mode: 'reference', path: '/foreign/file' }));
+  assert.equal(new AttachmentStore(dir, 'alice').resolve([file.id])[0].path, file.path);
+  const recordPath = path.join(store.records, `${file.id}.json`);
+  const saved = readFileSync(recordPath), record = JSON.parse(saved);
+  record.attachment.mode = 'reference'; record.attachment.path = '/foreign/file';
+  writeFileSync(recordPath, JSON.stringify(record));
+  assert.throws(() => alice.resolve([file.id]), /Запись вложения изменилась/);
+  writeFileSync(recordPath, saved);
+  writeFileSync(file.path, 'agent');
+  assert.throws(() => alice.resolve([file.id]), /Копия вложения изменилась/);
+});
+
+test('attachments: legacy history remains previewable but is not trusted for new sends', async t => {
+  const { store } = setup(t), id = '12345678-1234-4123-8123-123456789abc';
+  const folder = path.join(store.root, id); mkdirSync(folder, { recursive: true });
+  const file = path.join(folder, 'old.png'); writeFileSync(file, png);
+  writeFileSync(path.join(folder, 'attachment.json'), JSON.stringify({ id, name: 'old.png', path: file, size: png.length, mode: 'image' }));
+  assert.equal(store.preview(id).mime, 'image/png');
+  assert.throws(() => store.resolve([id]), /прежней версии/);
+  assert.throws(() => new AttachmentStore(path.dirname(store.root), 'alice').resolve([id]), /прежней версии/);
+});
+
+test('attachments: bounded dimensions for every supported raster type and unambiguous filenames', async t => {
+  const { store } = setup(t);
+  const gif = Buffer.from('474946383961ffffffff', 'hex');
+  const jpeg = Buffer.from('ffd8ffc00008087530753000', 'hex');
+  const webp = Buffer.alloc(30); webp.write('RIFF'); webp.writeUInt32LE(22, 4); webp.write('WEBPVP8X', 8);
+  webp.writeUInt32LE(10, 16); webp.writeUIntLE(29999, 24, 3); webp.writeUIntLE(29999, 27, 3);
+  for (const bytes of [gif, jpeg, webp]) {
+    const file = await store.add({ bytes, name: 'photo\u202egnp.exe' });
+    assert.equal(file.mode, 'copy'); assert.equal(file.name.includes('\u202e'), false);
+    assert.throws(() => store.preview(file.id), /Предпросмотр/);
+  }
+  gif.writeUInt16LE(1, 6); gif.writeUInt16LE(1, 8);
+  jpeg.writeUInt16BE(1, 7); jpeg.writeUInt16BE(1, 9);
+  webp.writeUIntLE(0, 24, 3); webp.writeUIntLE(0, 27, 3);
+  for (const bytes of [gif, jpeg, webp]) assert.equal((await store.add({ bytes })).mode, 'image');
 });
 
 test('attachments: names, metadata collisions, empty files, unsupported content and size boundaries', async t => {

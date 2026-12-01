@@ -1,6 +1,6 @@
 import { parseLinks } from "./links.js";
 import { revealInDesktop, readClipboardInDesktop, filePathsInDesktop } from "./desktop.js";
-import { AttachmentDrafts, attachmentCaption, previewUrl } from "./attachments.js";
+import { AttachmentDrafts, attachmentCaption, previewUrl, setAttachmentKey } from "./attachments.js";
 import { canonicalPermission, permissionOptions } from "./permission-modes.js";
 
 const $ = (selector) => document.querySelector(selector);
@@ -38,7 +38,7 @@ function el(tag, attrs = {}, ...children) {
     if (v == null) continue;
     if (k === "class") n.className = v;
     else if (k === "text") n.textContent = v;
-    else if (k.startsWith("on")) n.addEventListener(k.slice(2), v);
+    else if (k.startsWith("on")) n[k] = v;
     else if (k === "value") n.value = v;
     else if (k === "checked" || k === "disabled") n[k] = v;
     else n.setAttribute(k, v);
@@ -146,9 +146,9 @@ function permissionControl(c, a) {
   select.value = displayed;
   const status = changing ? "Применяем…" : !live ? "Сохранится для следующего запуска"
     : p.pending ? `Сейчас: ${label(p.effective)}. Выбранный режим — со следующего хода.`
-    : !p.effective ? "Ожидаем подтверждение режима от агента"
+    : !p.effective ? "Ожидаем режим от провайдера"
     : selected !== p.effective ? `Фактически: ${label(p.effective)}. Запрошено: ${label(selected)}.`
-    : "Режим подтверждён агентом";
+    : `Провайдер сообщил режим: ${label(p.effective)}`;
   const unavailable = options.filter(option => option.disabled).map(option => `${option.label}: ${option.reason}`).join("\n");
   return el("div", { class: "permissions-bar" },
     el("label", { for: "agent-permissions" }, "Разрешения", select),
@@ -447,6 +447,42 @@ function topbar(parts, actions = []) {
     el("div", { class: "topbar-actions" }, actions),
   );
 }
+// Keep native form controls mounted through SSE refreshes: selection popups and
+// the browser's textarea undo stack belong to the existing DOM nodes.
+function retainComposer(main, next) {
+  const oldSession = main.querySelector('.session'), newSession = next.querySelector('.session');
+  const oldArea = oldSession?.querySelector('.composer-area'), newArea = newSession?.querySelector('.composer-area');
+  if (!oldArea || !newArea) return false;
+  const oldInput = oldArea.querySelector('textarea'), newInput = newArea.querySelector('textarea');
+  for (const name of ['disabled', 'readOnly', 'placeholder', 'oninput', 'onkeydown', 'onpaste']) oldInput[name] = newInput[name];
+  if (oldInput.value !== newInput.value) oldInput.value = newInput.value;
+  newArea.bindInput(oldInput);
+  const oldBar = oldArea.querySelector('.permissions-bar'), newBar = newArea.querySelector('.permissions-bar');
+  const oldSelect = oldBar.querySelector('select'), newSelect = newBar.querySelector('select');
+  oldSelect.disabled = newSelect.disabled;
+  oldSelect.onchange = newSelect.onchange;
+  if (document.activeElement !== oldSelect) {
+    const selectedValue = newSelect.value;
+    oldSelect.replaceChildren(...newSelect.childNodes); oldSelect.value = selectedValue;
+  } else oldSelect.onblur = () => { oldSelect.onblur = null; refresh().catch(() => {}); };
+  for (const child of [...oldBar.children]) if (child.tagName !== 'LABEL') child.remove();
+  for (const child of [...newBar.children]) if (child.tagName !== 'LABEL') oldBar.append(child);
+  const oldForm = oldArea.querySelector('.composer'), newForm = newArea.querySelector('.composer');
+  for (const child of [...oldForm.children]) if (child !== oldInput) child.remove();
+  for (const child of [...newForm.children]) {
+    if (child === newInput) continue;
+    if (child.classList.contains('attachment-list')) oldForm.insertBefore(child, oldInput);
+    else oldForm.append(child);
+  }
+  oldArea.querySelector('.composer-hint').replaceWith(newArea.querySelector('.composer-hint'));
+  newSession.bindSession(oldSession);
+  for (const event of ['ondrop', 'ondragover', 'ondragleave']) oldSession[event] = newSession[event];
+  for (const child of [...oldSession.children]) if (child !== oldArea) child.remove();
+  for (const child of [...newSession.children]) if (child !== newArea) oldSession.insertBefore(child, oldArea);
+  for (const child of [...main.children]) if (child !== oldSession) child.remove();
+  for (const child of [...next.children]) if (child !== newSession) main.insertBefore(child, oldSession);
+  return true;
+}
 function renderMain() {
   const main = $("#main");
   const expanded = new Set(
@@ -467,21 +503,24 @@ function renderMain() {
           oldLog.scrollHeight - oldLog.clientHeight - oldLog.scrollTop < 90,
       }
     : null;
-  main.replaceChildren();
+  const next = el('div');
   if (!connected)
-    main.append(
+    next.append(
       el(
         "div",
         { class: "offline-banner" },
         "Связь с редактором прервана. Пробуем подключиться снова…",
       ),
     );
-  if (chat()) renderChat(main);
-  else if (project()) renderProject(main);
-  else renderHome(main);
+  if (chat()) renderChat(next);
+  else if (project()) renderProject(next);
+  else renderHome(next);
+  const key = chat() ? `${selectedChat}/${currentAgent()?.id}` : '';
+  if (!key || main.dataset.composerKey !== key || !retainComposer(main, next)) main.replaceChildren(...next.childNodes);
+  main.dataset.composerKey = key;
   for (const node of main.querySelectorAll("details[data-item]"))
     if (expanded.has(node.dataset.item)) node.open = true;
-  if (isComposer && $("#message-input")) {
+  if (isComposer && $("#message-input") && document.activeElement !== $("#message-input")) {
     $("#message-input").focus();
     $("#message-input").setSelectionRange(...selection);
   }
@@ -719,7 +758,7 @@ function renderChat(main) {
     ),
   );
   const s = agentState(a, c);
-  const session = el("section", {
+  let session = el("section", {
     class: "session",
     role: "tabpanel",
     "aria-label": `Сессия ${a.name}`,
@@ -790,6 +829,8 @@ function renderChat(main) {
       if (data.paths?.length) await attachmentDrafts.add(key, c.id, data.paths);
       else if (data.text) {
         const current = drafts.get(key) || "";
+        if (current === before && textarea.isConnected && document.activeElement === textarea &&
+            document.execCommand('insertText', false, data.text)) return;
         drafts.set(key, current === before ? before.slice(0, start) + data.text + before.slice(end) : current + data.text);
         redraw();
         if (`${selectedChat}/${currentAgent()?.id}` === key) {
@@ -800,7 +841,7 @@ function renderChat(main) {
       }
     } catch (error) { showToast(error.message, true); }
   }
-  const textarea = el("textarea", {
+  let textarea = el("textarea", {
     id: "message-input",
     placeholder: `Сообщение для ${a.name}…`,
     "aria-label": `Сообщение для ${a.name}`,
@@ -816,7 +857,7 @@ function renderChat(main) {
     onpaste: e => {
       if (!canInput) return;
       if (nativeAttachments) { e.preventDefault(); pasteNative(); }
-      else if (e.clipboardData?.files.length) { e.preventDefault(); addFiles(e.clipboardData.files); }
+      else if (!e.clipboardData?.getData('text/plain') && e.clipboardData?.files.length) { e.preventDefault(); addFiles(e.clipboardData.files); }
     },
   });
   async function send() {
@@ -860,7 +901,7 @@ function renderChat(main) {
           {},
           ["busy", "running"].includes(s.status)
             ? "Уточнение для текущей работы агента"
-            : canInput
+            : sending.has(key) ? "Отправляем…" : canInput
               ? "Только этому агенту"
               : "Запустите чат, чтобы продолжить",
         ),
@@ -896,14 +937,17 @@ function renderChat(main) {
       ),
     ),
   );
-  textarea.disabled = !canInput;
-  session.addEventListener("dragover", e => {
+  textarea.disabled = !["idle", "busy", "waiting-approval"].includes(s.status);
+  textarea.readOnly = sending.has(key);
+  session.ondragover = e => {
     if (e.dataTransfer?.types.includes("Files")) { e.preventDefault(); e.dataTransfer.dropEffect = canInput ? "copy" : "none"; session.classList.add("file-dragover"); }
-  });
-  session.addEventListener("dragleave", e => { if (!session.contains(e.relatedTarget)) session.classList.remove("file-dragover"); });
-  session.addEventListener("drop", e => {
+  };
+  session.ondragleave = e => { if (!session.contains(e.relatedTarget)) session.classList.remove("file-dragover"); };
+  session.ondrop = e => {
     if (e.dataTransfer?.types.includes("Files")) { e.preventDefault(); session.classList.remove("file-dragover"); addFiles(e.dataTransfer.files); }
-  });
+  };
+  composer.bindInput = node => { textarea = node; };
+  session.bindSession = node => { session = node; };
   session.append(composer);
   main.append(session);
 }
@@ -1762,9 +1806,11 @@ async function boot() {
   try {
     const key = new URLSearchParams(location.hash.slice(1)).get("key");
     if (key) {
-      await api("/api/auth", "POST", { key });
+      const auth = await api("/api/auth", "POST", { key });
+      sessionStorage.setItem('attachment-key', auth.attachmentKey || '');
       history.replaceState(null, "", location.pathname);
     }
+    setAttachmentKey(sessionStorage.getItem('attachment-key'));
     try {
       const selection = JSON.parse(sessionStorage.getItem("selection"));
       if (selection) {

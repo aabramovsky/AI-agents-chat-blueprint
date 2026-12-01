@@ -20,7 +20,7 @@ async function setup(t, options = {}) {
   const manager = {
     events: new EventEmitter(),
     calls: [],
-    attachments: chat => new AttachmentStore(join(home, chat)),
+    attachments: (chat, agent = null) => new AttachmentStore(join(home, chat), agent),
     snapshot: () => ({
       schema: 1,
       projects: [{ id: "project-one", paths: [home] }],
@@ -71,14 +71,15 @@ async function setup(t, options = {}) {
   const auth = await request("/api/auth", "POST", { key });
   assert.equal(auth.status, 200);
   const cookie = auth.headers.get("set-cookie").split(";")[0];
+  const { attachmentKey } = await auth.json();
   const api = (path, method = "GET", body, headers = {}) =>
-    request(path, method, body, { cookie, ...headers });
-  return { home, manager, host, log, request, api, key, cookie };
+    request(path, method, body, { cookie, 'x-attachment-key': attachmentKey, ...headers });
+  return { home, manager, host, log, request, api, key, cookie, attachmentKey };
 }
 
 test("HTTP: authenticated attachment upload, raster preview, isolation and HTML kept as a file", async t => {
   const x = await setup(t), endpoint = '/api/chats/chat-one/attachments';
-  const upload = (name, bytes, cookie = x.cookie, extra = {}) => fetch(x.host.origin + endpoint, {
+  const upload = (name, bytes, cookie = x.cookie, extra = {}) => fetch(x.host.origin + endpoint + '?agent=a', {
     method: 'POST', headers: { cookie, 'content-type': 'application/octet-stream', 'x-attachment-name': encodeURIComponent(name), ...extra }, body: bytes,
   });
   assert.equal((await upload('x', 'x', '')).status, 401);
@@ -94,7 +95,11 @@ test("HTTP: authenticated attachment upload, raster preview, isolation and HTML 
   assert.equal((await x.api(`/api/chats/chat-two/attachments/${attachment.id}/preview`)).status, 404);
   const html = (await (await upload('page.html', '<script>alert(1)</script>')).json()).attachment;
   assert.equal(html.mode, 'copy'); assert.equal((await x.api(`${endpoint}/${html.id}/preview`)).status, 400);
-  assert.equal((await x.api(endpoint, 'POST', { path: '../relative' })).status, 400);
+  assert.equal((await x.api(endpoint + '?agent=a', 'POST', { path: '../relative' })).status, 400);
+  assert.equal((await x.request(endpoint + '?agent=a', 'POST', { path: 'C:/any-file' }, { cookie: x.cookie })).status, 403);
+  const fromPath = await x.api(endpoint + '?agent=a', 'POST', { path: attachment.path });
+  assert.equal(fromPath.status, 200);
+  assert.equal((await fromPath.json()).attachment.agentId, 'a');
 });
 
 test("HTTP: one-use window key, HttpOnly cookie, cross-origin and host boundary", async (t) => {

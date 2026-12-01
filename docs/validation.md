@@ -1,5 +1,33 @@
 # Validation and supported environments
 
+## 0.3.11 review corrections
+
+1 December 2026, Windows x64, Node24.22.3: **137 passed, 0 failed, 1 skipped**
+(optional external corpus), including offline installation. After a final native
+cleanup-method refactor, the actual Windows shell test passed again; the added
+assertion that attachments do not widen provider roots also passed.
+
+Regression checks cover signed metadata substitution, same-size payload changes,
+recipient mismatch, old-history preview versus new sends, raster dimension bounds,
+path upload with a stolen cookie alone, source launcher dependencies, mixed
+clipboard priority and deletion of only owned temporary screenshots.
+
+An isolated browser UI with a fake provider and repeated state events preserved
+an expanded permission selector and textarea undo; text and attachment-only sends
+succeeded. These UI tests do not establish new live provider or OS sandbox guarantees.
+The 0.3.11 delta passed eight focused tests, including a regression in the actual
+WebView2 engine (when installed). The full suite was not repeated for this delta.
+The 0.3.11 UI correction also retains the selected value when option nodes move
+between selectors; repeated state refreshes are checked with the control unfocused.
+A clean archive install, doctor and inline exchange passed; upgrading preserved
+existing message blobs, journals and all three native provider session IDs.
+Independent review confirmed the corrections and closed the final 0.3.11 review.
+The reviewer ran the new WebView2 test three times and verified that reverting
+four relevant fixes makes it fail. The tree fixture does not test renderChat's
+choice of readOnly itself; a live UI send checked that integration. The window
+keeps keyboard focus after a Ctrl+Enter send. Public-source launcher and WebView2
+regression checks also passed directly from the exported tree (2/2).
+
 ## 0.3.9 desktop editor
 
 The cleaned public 0.3.9 export was checked again on 1 December 2026:

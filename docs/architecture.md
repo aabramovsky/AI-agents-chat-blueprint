@@ -118,7 +118,10 @@ The Windows shell embeds WebView2 with its own profile and disabled Windows SSO.
 Its native bridge handles clipboard file paths and images, drag/drop, file reveal
 and system-browser links. The backend validates paths and stores small attachments
 per chat; larger inputs retain original paths. Supported small raster images
-become provider image inputs. Original filenames and attachment contents are data,
+become provider image inputs. Attachment records are signed, stored separately from payloads and bound to a
+recipient. Copy hashes are checked before sending. Attachment directories are
+not added to provider writable roots. This does not isolate processes with full
+filesystem access from host keys or other files. Original filenames and attachment contents are data,
 not new owner instructions.
 
 Editor data is separate from the installed application: a catalog, per-agent

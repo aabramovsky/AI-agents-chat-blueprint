@@ -50,7 +50,8 @@ jobs:
         run: |
           $ErrorActionPreference = 'Stop'
           function Assert-Step([string]$What) { if ($LASTEXITCODE -ne 0) { throw "$What failed with exit code $LASTEXITCODE" } }
-          $receipt = Get-ChildItem docs\releases\*\artifact.json | Select-Object -Last 1 | Get-Content -Raw | ConvertFrom-Json
+          $version = (Get-Content package.json -Raw | ConvertFrom-Json).version
+          $receipt = Get-Content (Join-Path "docs\releases\$version" 'artifact.json') -Raw | ConvertFrom-Json
           if ((Get-FileHash $receipt.archive -Algorithm SHA256).Hash.ToLowerInvariant() -ne $receipt.sha256) { throw 'Archive checksum mismatch' }
           $work = Join-Path $env:RUNNER_TEMP 'achat check'
           Expand-Archive $receipt.archive -DestinationPath (Join-Path $work 'package')
@@ -78,7 +79,8 @@ jobs:
         shell: sh
         run: |
           set -eu
-          receipt=$(ls docs/releases/*/artifact.json | tail -n 1)
+          version=$(sed -n 's/^ *"version": "\([^"]*\)",*$/\1/p' package.json)
+          receipt="docs/releases/$version/artifact.json"
           field() { sed -n "s/^ *\"$1\": \"\([^\"]*\)\",*\$/\1/p" "$receipt"; }
           archive=$(field archive)
           expected=$(field sha256)

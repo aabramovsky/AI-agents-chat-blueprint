@@ -153,7 +153,7 @@ export async function startServer({
   const controlKey = secret(),
     instanceId = secret(),
     windows = new Map(),
-    sessions = new Set(),
+    sessions = new Map(),
     streams = new Set();
   let origin,
     host,
@@ -223,11 +223,12 @@ export async function startServer({
           );
         windows.delete(key);
         const session = secret();
-        sessions.add(session);
+        const attachmentKey = secret();
+        sessions.set(session, attachmentKey);
         return json(
           res,
           200,
-          { ok: true },
+          { ok: true, attachmentKey },
           {
             "Set-Cookie": `${COOKIE}=${session}; HttpOnly; SameSite=Strict; Path=/`,
           },
@@ -249,10 +250,14 @@ export async function startServer({
         );
       const attachmentPath = url.pathname.match(/^\/api\/chats\/([^/]+)\/attachments(?:\/([^/]+)\/preview)?$/);
       if (attachmentPath) {
-        const store = manager.attachments(decodeURIComponent(attachmentPath[1]));
+        const agentId = url.searchParams.get('agent');
+        if (req.method === 'POST' && !agentId) throw fail('Выберите участника для вложения');
+        const store = manager.attachments(decodeURIComponent(attachmentPath[1]), agentId);
         if (req.method === "POST" && !attachmentPath[2]) {
           let attachment;
           if ((req.headers["content-type"] || "").startsWith("application/json")) {
+            if (req.headers['x-attachment-key'] !== sessions.get(cookie(req)))
+              throw fail('Для передачи пути откройте новое окно редактора через launcher.', 'forbidden');
             const data = await body(req);
             if (typeof data.path !== "string") throw fail("Нужен путь к файлу");
             attachment = await store.add({ path: data.path });

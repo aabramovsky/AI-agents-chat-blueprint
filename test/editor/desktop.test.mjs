@@ -17,6 +17,19 @@ test(
     const executable = await prepareDesktop(home);
     assert.ok(existsSync(executable));
     assert.equal(await prepareDesktop(home), executable);
+    // Exercise the actual C# clipboard selection without modifying the user's clipboard.
+    const quotedExe = executable.replaceAll("'", "''");
+    const clipboardPolicy = spawnSync('powershell.exe', ['-NoProfile', '-Command',
+      `[void][Reflection.Assembly]::LoadFrom('${quotedExe}'); $m = [Reflection.Assembly]::LoadFrom('${quotedExe}').GetType('EditorWindow').GetMethod('ClipboardKind'); @($m.Invoke($null,@($false,$true,$true)); $m.Invoke($null,@($true,$true,$true)); $m.Invoke($null,@($false,$false,$true))) | ConvertTo-Json -Compress`],
+      { windowsHide: true, encoding: 'utf8', timeout: 15000, env: { ...process.env, TEMP: home, TMP: home } });
+    assert.equal(clipboardPolicy.status, 0, clipboardPolicy.stderr);
+    assert.deepEqual(JSON.parse(clipboardPolicy.stdout), ['text', 'files', 'image']);
+    const quotedHome = home.replaceAll("'", "''");
+    const clipboardRelease = spawnSync('powershell.exe', ['-NoProfile', '-Command',
+      `$ErrorActionPreference = 'Stop'; $m = [Reflection.Assembly]::LoadFrom('${quotedExe}').GetType('EditorWindow').GetMethod('ReleaseClipboardFile'); $owned = New-Object 'System.Collections.Generic.HashSet[string]'; $copy = Join-Path '${quotedHome}' 'copy.png'; $keep = Join-Path '${quotedHome}' 'keep.png'; $foreign = Join-Path '${quotedHome}' 'user-file.png'; foreach ($f in @($copy,$keep,$foreign)) { [IO.File]::WriteAllText($f,'test') }; [void]$owned.Add($copy); [void]$owned.Add($keep); function Release-Test($file,$keepFile) { $parameters = New-Object object[] 3; $parameters[0] = $owned.PSObject.BaseObject; $parameters[1] = $file.PSObject.BaseObject; $parameters[2] = $keepFile.PSObject.BaseObject; $m.Invoke($null,$parameters) }; Release-Test $copy $false; Release-Test $keep $true; Release-Test $foreign $false; @{copiedRemoved=!(Test-Path -LiteralPath $copy); referenceKept=(Test-Path -LiteralPath $keep); foreignKept=(Test-Path -LiteralPath $foreign); tracked=$owned.Count} | ConvertTo-Json -Compress`],
+      { windowsHide: true, encoding: 'utf8', timeout: 15000, env: { ...process.env, TEMP: home, TMP: home } });
+    assert.equal(clipboardRelease.status, 0, clipboardRelease.stderr);
+    assert.deepEqual(JSON.parse(clipboardRelease.stdout), { copiedRemoved: true, referenceKept: true, foreignKept: true, tracked: 0 });
     for (const url of [
       "https://example.com/",
       "http://localhost:1234/",

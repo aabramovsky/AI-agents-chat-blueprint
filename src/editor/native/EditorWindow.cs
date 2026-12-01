@@ -18,6 +18,7 @@ internal sealed class EditorWindow : Form
     private readonly string readyFile;
     private readonly NotifyIcon tray = new NotifyIcon();
     private readonly ContextMenuStrip trayMenu = new ContextMenuStrip();
+    private readonly HashSet<string> clipboardFiles = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
 
     public EditorWindow(Uri url, string data, string ready)
     {
@@ -42,6 +43,7 @@ internal sealed class EditorWindow : Form
         Controls.Add(view);
         Shown += async (sender, args) => await InitializeView();
         FormClosed += (sender, args) => {
+            foreach (var file in clipboardFiles) { try { File.Delete(file); } catch { } }
             tray.Visible = false;
             tray.Dispose();
             trayMenu.Dispose();
@@ -86,6 +88,13 @@ internal sealed class EditorWindow : Form
                     var request = json.Deserialize<Dictionary<string, string>>(args.WebMessageAsJson);
                     if (request == null || !request.ContainsKey("type") ||
                         !request.TryGetValue("id", out id) || id == null || id.Length > 80) return;
+                    if (request["type"] == "clipboard-release" || request["type"] == "clipboard-keep") {
+                        responseType = "attachment-result";
+                        var file = request["path"];
+                        ReleaseClipboardFile(clipboardFiles, file, request["type"] == "clipboard-keep");
+                        view.CoreWebView2.PostWebMessageAsJson(json.Serialize(new { type = responseType, id, ok = true }));
+                        return;
+                    }
                     if (request["type"] == "clipboard" || request["type"] == "file-paths") {
                         responseType = "attachment-result";
                         object data;
@@ -136,7 +145,8 @@ internal sealed class EditorWindow : Form
 
     private object ReadClipboard()
     {
-        if (Clipboard.ContainsFileDropList()) {
+        var kind = ClipboardKind(Clipboard.ContainsFileDropList(), Clipboard.ContainsText(), Clipboard.ContainsImage());
+        if (kind == "files") {
             var paths = new List<string>();
             foreach (string file in Clipboard.GetFileDropList()) {
                 paths.Add(file);
@@ -144,7 +154,12 @@ internal sealed class EditorWindow : Form
             }
             return new { paths };
         }
-        if (Clipboard.ContainsImage()) {
+        if (kind == "text") {
+            var text = Clipboard.GetText();
+            if (text.Length > 1000000) throw new InvalidOperationException("Текст слишком большой. Прикрепите его файлом.");
+            return new { text };
+        }
+        if (kind == "image") {
             using (var image = Clipboard.GetImage()) {
                 if (image == null) throw new InvalidOperationException("Не удалось прочитать изображение.");
                 if ((long)image.Width * image.Height > 100000000) throw new InvalidOperationException("Изображение слишком большое. Сохраните его в файл и прикрепите по пути.");
@@ -152,12 +167,21 @@ internal sealed class EditorWindow : Form
                 Directory.CreateDirectory(folder);
                 var file = Path.Combine(folder, "Скриншот-" + DateTime.Now.ToString("yyyyMMdd-HHmmss") + "-" + Guid.NewGuid().ToString("N") + ".png");
                 image.Save(file, System.Drawing.Imaging.ImageFormat.Png);
+                clipboardFiles.Add(file);
                 return new { paths = new string[] { file } };
             }
         }
-        var text = Clipboard.ContainsText() ? Clipboard.GetText() : "";
-        if (text.Length > 1000000) throw new InvalidOperationException("Текст слишком большой. Прикрепите его файлом.");
-        return new { text };
+        return new { text = "" };
+    }
+
+    public static string ClipboardKind(bool files, bool text, bool image)
+    { return files ? "files" : text ? "text" : image ? "image" : "empty"; }
+
+    public static void ReleaseClipboardFile(HashSet<string> owned, string file, bool keep)
+    {
+        if (!owned.Contains(file)) return;
+        if (!keep) File.Delete(file);
+        owned.Remove(file);
     }
 
     [STAThread]

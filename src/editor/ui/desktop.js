@@ -17,7 +17,7 @@ export function revealInDesktop(path, { bridge = window.chrome.webview, timeoutM
     catch (error) { finish(error.message); }
   });
 }
-function attachmentRequest(type, objects, { bridge = window.chrome.webview, timeoutMs = 15000 } = {}) {
+function attachmentRequest(type, objects, { bridge = window.chrome.webview, timeoutMs = 15000, path } = {}) {
   const id = crypto.randomUUID();
   return new Promise((resolve, reject) => {
     const finish = (error, data) => {
@@ -31,9 +31,10 @@ function attachmentRequest(type, objects, { bridge = window.chrome.webview, time
     bridge.addEventListener("message", receive);
     try {
       if (objects) bridge.postMessageWithAdditionalObjects({ type, id }, objects);
-      else bridge.postMessage({ type, id });
+      else bridge.postMessage({ type, id, ...(path ? { path } : {}) });
     } catch (error) { finish(error.message); }
   });
 }
 export const readClipboardInDesktop = options => attachmentRequest("clipboard", null, options);
 export const filePathsInDesktop = (files, options) => attachmentRequest("file-paths", files, options);
+export const releaseClipboardInDesktop = (path, keep = false) => attachmentRequest(keep ? "clipboard-keep" : "clipboard-release", null, { path });

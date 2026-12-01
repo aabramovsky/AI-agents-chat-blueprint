@@ -4,7 +4,7 @@
 
 ### Projects, teams and conversations for Codex and Claude.
 
-![Version](https://img.shields.io/badge/version-0.3.9-2563eb)
+![Version](https://img.shields.io/badge/version-0.3.11-2563eb)
 ![Runtime](https://img.shields.io/badge/Node-24.22.3-339933)
 [![License: MIT](https://img.shields.io/badge/License-MIT-22c55e)](LICENSE)
 [![Tests](https://github.com/aabramovsky/AI-agents-chat-blueprint/actions/workflows/tests.yml/badge.svg)](https://github.com/aabramovsky/AI-agents-chat-blueprint/actions/workflows/tests.yml)
@@ -33,7 +33,7 @@ native session IDs. Failed recovery is shown instead of silently starting fresh.
 | Capability | Behavior |
 |---|---|
 | Agent communication | Addressed messages are delivered automatically; the conversation panel shows per-recipient delivery state. |
-| Permission modes | Choose per agent, including Claude Manual/Auto; actual and pending settings are visible. Full autonomy is the default, subject to provider policy. |
+| Permission modes | Choose per agent, including Claude Manual/Auto and Codex strict approval; reported and pending settings are visible. Full autonomy is the default, subject to provider policy. |
 | Screenshots and files | Ctrl+V, drag and drop, or Attach. Files up to 20 MiB are copied; larger files use their original path. Supported small images also become provider image input. |
 | Links | Web links open in your default browser. File links show their path and reveal the selected object in Explorer. |
 | Session visibility | Tab indicators show idle, busy, approval, error or disconnected state. Model and effort sit next to permissions. |
@@ -45,7 +45,7 @@ window; saved attachments are local, and large originals must remain available.
 
 ## Install
 
-The repository includes the [0.3.9 package and checksum](docs/releases/0.3.9/artifact.json).
+The repository includes the [0.3.11 package and checksum](docs/releases/0.3.11/artifact.json).
 Give your agent this instruction:
 
 > Read INSTALL.md in this repository. Install the packaged application into my
@@ -95,7 +95,7 @@ That does not establish desktop or live provider support on Linux/macOS.
 
 The newest permission, attachment and layout changes have a pending independent
 hostile review. See [validation](docs/validation.md) for exact results and limits,
-and [0.3.9 release notes](docs/releases/0.3.9/README.md) for the public release delta.
+and [0.3.11 release notes](docs/releases/0.3.11/README.md) for the public release delta.
 
 ## Access and trust
 
