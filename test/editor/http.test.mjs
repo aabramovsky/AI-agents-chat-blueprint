@@ -2,7 +2,7 @@ import test from "node:test";
 import assert from "node:assert/strict";
 import { EventEmitter } from "node:events";
 import { request as httpRequest } from "node:http";
-import { mkdtempSync, readFileSync, rmSync } from "node:fs";
+import { mkdtempSync, readFileSync, rmSync, mkdirSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { tmpdir } from "node:os";
 import { startServer, findHost } from "../../src/editor/server.mjs";
@@ -17,10 +17,14 @@ async function setup(t, options = {}) {
     ),
   );
   const log = [];
+  mkdirSync(join(home, 'chat-one'));
+  writeFileSync(join(home, 'chat-one', 'chat.json'), JSON.stringify({ id: 'chat-one' }));
   const manager = {
     events: new EventEmitter(),
     calls: [],
-    attachments: (chat, agent = null) => new AttachmentStore(join(home, chat), agent),
+    attachments: (chat, agent = null) => { if (chat !== 'chat-one') throw Object.assign(new Error('no chat'), { code: 'not-found' }); return new AttachmentStore(join(home, chat), agent, {
+      chatId: chat, paths: { files: join(home, chat, 'attachments', 'files'), records: join(home, chat, 'attachments', 'records') },
+    }); },
     snapshot: () => ({
       schema: 1,
       projects: [{ id: "project-one", paths: [home] }],
@@ -176,9 +180,9 @@ test("HTTP: links require local authentication, resolve against the chat, and re
   assert.equal((await x.request("/api/links/open", "POST", web)).status, 401);
   assert.equal((await x.api("/api/links/open", "POST", web, { origin: "https://outside.example" })).status, 403);
   assert.equal(opened.length, 0);
-  const file = { target: "host.json", chatId: "chat-one", agentId: "a" };
+  const file = { target: "run/host.json", chatId: "chat-one", agentId: "a" };
   const resolved = await (await x.api("/api/links/resolve", "POST", file)).json();
-  assert.equal(resolved.path, join(x.home, "host.json"));
+  assert.equal(resolved.path, join(x.home, "run", "host.json"));
   assert.equal(resolved.exists, true);
   assert.equal(opened.length, 0); // Viewing a path never launches anything.
   assert.equal((await x.api("/api/links/open", "POST", { ...file, action: "browser" })).status, 400);
@@ -364,7 +368,7 @@ test("HTTP: closing a window leaves the manager running; explicit shutdown stops
   );
   for (let i = 0; i < 20; i++) {
     try {
-      readFileSync(join(x.home, "host.json"));
+      readFileSync(join(x.home, "run", "host.json"));
     } catch {
       break;
     }

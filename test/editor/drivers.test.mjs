@@ -41,6 +41,13 @@ function start(t, driver, executable, { env = {}, ...options } = {}) {
 
 // ---- Claude Code ---------------------------------------------------------------------------------
 
+test('claude: failed process spawn rejects ready and close still completes', { timeout: 8000 }, async t => {
+  const root = scratch('missing-cli'); t.after(() => cleanup(root));
+  const s = start(t, claudeDriver(), path.join(root, 'nonexistent.exe'));
+  await assert.rejects(s.session.ready, error => error.code === 'start-failed');
+  await s.session.close();
+});
+
 test('claude: attachments reach the streaming process as image blocks and preserved paths', async t => {
   const root = scratch('achat-claude-image'); t.after(() => cleanup(root));
   const log = path.join(root, 'inputs.jsonl'), image = path.join(root, 'screen.png'); writeFileSync(image, 'image-bytes');
@@ -182,6 +189,21 @@ test('claude: resume keeps the session id; a session the provider does not have 
 });
 
 // ---- Codex ---------------------------------------------------------------------------------------
+
+test('claude: a different session in the actual init event terminates resume instead of accepting its output', async t => {
+  const s = start(t, claudeDriver(), CLAUDE, { resume: '11111111-2222-4333-8444-555555555555', env: { STANDIN_WRONG_SESSION: '1' } });
+  await s.session.ready;
+  s.session.send('identity check');
+  await until(() => s.of('resume-failed').length, 'resume identity rejection');
+  await until(() => s.of('exit').length, 'process exit');
+  assert.deepEqual(s.answers(), []);
+});
+
+test('codex: a different thread returned by resume is rejected without starting a fresh thread', async t => {
+  const s = start(t, codexDriver(), CODEX, { model: 'standin-large', resume: 'thread-7', env: { STANDIN_WRONG_SESSION: '1' } });
+  await assert.rejects(s.session.ready, error => error.code === 'resume-failed' && /different/.test(error.message));
+  assert.equal(s.logged().some(message => message.method === 'thread/start'), false);
+});
 
 test('codex: discovery lists the visible models with their effort levels', async () => {
   const found = await codexDriver().discover({ executable: CODEX, explicit: true });

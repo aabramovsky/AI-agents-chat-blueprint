@@ -1,5 +1,31 @@
 # Validation and supported environments
 
+## 0.4.0 central storage
+
+1 December 2026, Windows x64 / Node 24.22.3: **193 passed, 0 failed, 1 skipped**
+(optional external corpus), 194 tests. Coverage includes exclusive bootstrap,
+lock takeover/release races, exact schemas, discovery of 200 chats without Git,
+duplicate identities, malformed bindings, participant generations, missing or
+replaced stores, isolated fault handling, paused input queues, interruption
+failures, bounded output buffering, signed relative attachments, and Windows
+path limits after both chat and project removal. Native shell, HTTP and actual
+WebView2 composer checks are included. Independent code review is complete.
+
+Real Codex CLI 0.171.0-alpha.13 and Claude Code 2.1.333 recalled a random nonce
+after process closure and resume. Both rejected unknown IDs and IDs opened in
+an empty provider profile. This was tested on one Windows machine.
+
+A separate GUI with a test provider confirmed input/reply, history after closing
+and reopening the window, blocked input during a descriptor fault, explicit retry,
+stopping, editing the stopped team, and removal with the retained folder path.
+A fresh install of the final ZIP passed all manifest hashes, init/doctor, chat
+creation, input, attachment, manager reopen/resume and retained-folder removal.
+
+No automatic migration of 0.3.x editor data is provided. Provider profiles remain
+external. Multi-machine GUI federation and concurrent use of a shared network
+data directory are not implemented. These checks do not establish desktop or
+live provider support outside Windows.
+
 ## 0.3.14 project folder picker
 
 Windows x64 / Node24.22.3: **17 focused checks passed** (native build, bridge,

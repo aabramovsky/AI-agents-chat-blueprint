@@ -4,7 +4,7 @@
 
 ### Projects, teams and conversations for Codex and Claude.
 
-![Version](https://img.shields.io/badge/version-0.3.14-2563eb)
+![Version](https://img.shields.io/badge/version-0.4.0-2563eb)
 ![Runtime](https://img.shields.io/badge/Node-24.22.3-339933)
 [![License: MIT](https://img.shields.io/badge/License-MIT-22c55e)](LICENSE)
 [![Tests](https://github.com/aabramovsky/AI-agents-chat-blueprint/actions/workflows/tests.yml/badge.svg)](https://github.com/aabramovsky/AI-agents-chat-blueprint/actions/workflows/tests.yml)
@@ -18,6 +18,11 @@ desktop editor, or connect existing harness sessions to a standalone project cha
 Each participant has a role, its own provider context and a shared message channel.
 
 ## Desktop editor
+
+Install once for all projects. Data lives in readable folders under
+`Editor/projects/<project>/chats/<chat>/`, with a separate Git conversation for
+each chat. Version 0.4 requires a new editor data directory; 0.3.x editor data
+is not migrated or deleted.
 
 1. Create a project with a name and its folders. Agents receive those paths and
    instructions to read the applicable `AGENTS.md` files.
@@ -45,7 +50,7 @@ window; saved attachments are local, and large originals must remain available.
 
 ## Install
 
-The repository includes the [0.3.14 package and checksum](docs/releases/0.3.14/artifact.json).
+The repository includes the [0.4.0 package and checksum](docs/releases/0.4.0/artifact.json).
 Give your agent this instruction:
 
 > Read INSTALL.md in this repository. Install the packaged application into my
@@ -93,9 +98,9 @@ image input and native session continuation. Earlier core releases also passed
 source tests and packaged installation on Windows, Ubuntu and macOS in GitHub CI.
 That does not establish desktop or live provider support on Linux/macOS.
 
-The newest permission, attachment and layout changes have a pending independent
-hostile review. See [validation](docs/validation.md) for exact results and limits,
-and [0.3.14 release notes](docs/releases/0.3.14/README.md) for the public release delta.
+The central storage change has completed independent code review.
+See [validation](docs/validation.md) for exact results and limits,
+and [0.4.0 release notes](docs/releases/0.4.0/README.md) for the public release delta.
 
 ## Access and trust
 

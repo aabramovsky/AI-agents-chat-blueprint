@@ -87,7 +87,7 @@ createInterface({ input: process.stdin }).on('line', line => {
       return reply(startSettings(params));
     case 'thread/resume':
       if (params.threadId === 'thread-missing') return refuse('thread not found: thread-missing');
-      thread = params.threadId; policy = params.approvalPolicy ?? 'never';
+      thread = process.env.STANDIN_WRONG_SESSION ? 'unexpected-thread' : params.threadId; policy = params.approvalPolicy ?? 'never';
       return reply(startSettings(params));
     case 'thread/settings/update':
       if (process.env.STANDIN_NO_SETTINGS) return refuse('unknown method: thread/settings/update');

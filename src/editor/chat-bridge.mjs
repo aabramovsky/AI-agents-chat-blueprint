@@ -6,11 +6,16 @@
 // The core works synchronously and starts Git processes: one call takes from a quarter of a second to
 // more than a second on Windows. All core calls therefore run in one helper process (chat-worker.mjs),
 // in order; the process that serves the window never waits for them.
-import { chmodSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
+//
+// A message store is made by `create` and by nothing else. `open` and every later call work only on a
+// store that is there and carries the chat id the editor expects: a store that has gone or holds another
+// chat is an error, never a reason to start an empty one in its place.
+import { chmodSync, existsSync, readFileSync, statSync, writeFileSync } from 'node:fs';
 import { fileURLToPath } from 'node:url';
 import { fork } from 'node:child_process';
 import path from 'node:path';
 import { initChat, openChat, snapshot, unreadOf, join as joinChat, leave as leaveChat } from '../core/chat.mjs';
+import { Store } from '../core/store.mjs';
 import { notify, markInline, launcherOf } from '../core/delivery.mjs';
 import { recipientsOf, withdrawnByAuthor } from '../core/views.mjs';
 import { parseMessage } from '../core/format.mjs';
@@ -55,6 +60,89 @@ function writeLaunchers(root, node, cli) {
   return path.join(root, process.platform === 'win32' ? 'chat.ps1' : 'chat.sh');
 }
 
+/** The way in for a reader of the folder. Derived: written anew whenever the chat is opened, never read by the program. */
+function writeReadme(root, chatId) {
+  const text = [
+    '# Корень чата агентов',
+    '',
+    'Здесь лежит переписка агентов одного чата редактора Agents Chat.',
+    '',
+    `- Идентификатор чата: \`${chatId}\``,
+    '- `store.git` — сообщения и вложения к ним; единственное, что когда-либо переносится на другую машину.',
+    '- `.local` — состояние доставки на этой машине.',
+    '',
+    'Команды чата:',
+    '',
+    '```text',
+    `PowerShell:  & '${path.join(root, 'chat.ps1').replace(/'/g, "''")}' help`,
+    `bash:        '${path.join(root, 'chat.sh').replace(/\\/g, '/').replace(/'/g, `'\\''`)}' help`,
+    '```',
+    '',
+    'Участников чата запускает редактор; их имена и роли показывает команда `who`.',
+    'Этот файл программа переписывает при каждом открытии чата: правки в нём не сохраняются.',
+    '',
+  ].join('\n');
+  const file = path.join(root, 'README.md');
+  let current = null;
+  try { current = readFileSync(file, 'utf8'); } catch { /* not written yet */ }
+  if (current !== text) writeFileSync(file, text);
+}
+
+const CHAT_ID = /^[A-Za-z0-9._-]{1,80}$/;
+const refuse = (kind, message) => Object.assign(new Error(message), { kind });
+
+// Chat id of the store at a root, as last read from Git. The folder of the store is looked at before
+// every call; the id is read again only when that folder is not the one it was read from.
+const verified = new Map();                // root -> { chatId, mark }
+/** Identity of the store folder: null when it is not there, '' when the file system gives a folder no identity to compare. */
+function storeMark(root) {
+  try {
+    const s = statSync(path.join(root, 'store.git'), { bigint: true });
+    return s.ino === 0n ? '' : `${s.dev}:${s.ino}:${s.birthtimeNs}`;
+  } catch { return null; }
+}
+
+/**
+ * The store at `root` is there and holds the chat `chatId`. Writes nothing. Throws with kind:
+ *   store-missing     there is no store
+ *   store-mismatch    its chat id was read and is another one
+ *   store-unreadable  its chat id could not be read: nothing can be concluded
+ */
+function expectStore(root, chatId) {
+  if (!CHAT_ID.test(chatId ?? '')) throw refuse('invalid', 'the expected chat id is required');
+  const gitDir = path.join(root, 'store.git');
+  const mark = storeMark(root);
+  if (mark === null || !Store.exists(gitDir)) { verified.delete(root); throw refuse('store-missing', `the message store is missing: ${gitDir}`); }
+  const known = verified.get(root);
+  if (mark && known?.mark === mark && known.chatId === chatId) return;
+  const found = new Store(gitDir).chatInfo()?.chat_id ?? null;
+  // No id could be read: nothing is known about whose store this is. Another chat is said only of an id that was read.
+  if (typeof found !== 'string') { verified.delete(root); throw refuse('store-unreadable', `the chat id of the message store cannot be read: ${gitDir}`); }
+  if (found !== chatId) { verified.delete(root); throw refuse('store-mismatch', `the message store at ${root} holds chat ${found}, not ${chatId}`); }
+  if (mark) verified.set(root, { chatId, mark });           // without an identity to compare, the id is read from Git every time
+}
+
+/** Opened chat for one call of a session of the editor: with an expected id it is verified first. */
+function chatAt(root, chatId) {
+  if (chatId !== undefined && chatId !== null) expectStore(root, chatId);
+  return openChat(root);
+}
+
+/** Launchers, the readme and the launcher recorded in the local state of the chat, for where the chat stands now. */
+function settle(root, chatId, { node, cli }) {
+  const launcher = writeLaunchers(root, node, cli);
+  writeReadme(root, chatId);
+  let ctx = openChat(root);
+  if (ctx.config.launcher !== launcher || ctx.config.launcherCommand) {
+    ctx.state.updateConfig(config => ({ ...config, launcher, launcherCommand: undefined }));
+    ctx = openChat(root);
+  }
+  // On Windows the launcher is a PowerShell command. An agent whose shell tool is bash gets the
+  // shell script next to it: a live Claude Code session first tried the PowerShell form in bash.
+  const bash = process.platform === 'win32' ? shQuote(path.join(ctx.root, 'chat.sh').replace(/\\/g, '/')) : null;
+  return { root: ctx.root, launcher: launcherOf(ctx), bash, signalFile: ctx.state.signalFile };
+}
+
 const settledAt = new Map();               // chat root and participant -> store signal at the last look for cards
 // What never changes is kept between calls of the conversation view, which the window repeats often:
 // the text of a message, and the set of messages that existed at a participant's baseline commit.
@@ -70,29 +158,44 @@ function remember(cache, key, make) {
 
 /** The core calls themselves. Runs inside the helper process; every method blocks until Git is done. */
 export const core = {
-  /** Open the chat data at `root`, creating it when absent, and point its launchers at this program. */
-  open(root, { node = process.execPath, cli = CLI } = {}) {
-    mkdirSync(root, { recursive: true });
-    const created = initChat(root);
-    const launcher = writeLaunchers(root, node, cli);
-    if (created.config.launcher !== launcher || created.config.launcherCommand) {
-      created.state.updateConfig(config => ({ ...config, launcher, launcherCommand: undefined }));
-    }
-    const ctx = openChat(root);
-    // On Windows the launcher is a PowerShell command. An agent whose shell tool is bash gets the
-    // shell script next to it: a live Claude Code session first tried the PowerShell form in bash.
-    const bash = process.platform === 'win32' ? shQuote(path.join(ctx.root, 'chat.sh').replace(/\\/g, '/')) : null;
-    return { root: ctx.root, launcher: launcherOf(ctx), bash, signalFile: ctx.state.signalFile };
+  /**
+   * Make the message store of a new chat inside the existing folder `root`, with the chat id the editor
+   * has chosen, and point its launchers at this program. Refused when a store is already there.
+   */
+  create(root, { chatId, node = process.execPath, cli = CLI } = {}) {
+    if (!CHAT_ID.test(chatId ?? '')) throw refuse('invalid', 'a chat id is required to create a message store');
+    if (!existsSync(root)) throw refuse('store-missing', `the chat root does not exist: ${root}`);
+    if (Store.exists(path.join(root, 'store.git'))) throw refuse('store-exists', `a message store already exists: ${root}`);
+    initChat(root, { chatId });
+    expectStore(root, chatId);
+    return settle(root, chatId, { node, cli });
+  },
+
+  /**
+   * Open the chat data at `root`. Nothing is created: the store must be there and hold the chat `chatId`,
+   * which is checked before anything is written. Launchers and the readme are brought up to date for
+   * where the chat stands now.
+   */
+  open(root, { chatId, node = process.execPath, cli = CLI } = {}) {
+    expectStore(root, chatId);
+    return settle(root, chatId, { node, cli });
+  },
+
+  /** Is the store at `root` there and this chat's? Reads only. Throws like `open`, with kind 'store-missing' or 'store-mismatch'. */
+  verify(root, { chatId } = {}) {
+    verified.delete(root);                 // asked on purpose: the answer comes from Git, not from what was remembered
+    expectStore(root, chatId);
+    return { ok: true };
   },
 
   /** Register the participant and bind it to the editor. Publishes or refreshes its card. */
-  join(root, { id, role, harness }) {
-    const result = joinChat(openChat(root), { me: id, session: SESSION, harness, roleText: role, takeover: true });
+  join(root, { id, role, harness, chatId }) {
+    const result = joinChat(chatAt(root, chatId), { me: id, session: SESSION, harness, roleText: role, takeover: true });
     return { card: result.card, published: result.card_published, unread: result.unread };
   },
 
-  leave(root, { id }) {
-    return leaveChat(openChat(root), { me: id, session: SESSION });
+  leave(root, { id, chatId }) {
+    return leaveChat(chatAt(root, chatId), { me: id, session: SESSION });
   },
 
   /**
@@ -100,8 +203,8 @@ export const core = {
    * Sessions of the editor get information at once as well, not only what calls for action: the owner's
    * choice («передавать сразу; ответ не обязателен»). Only participant cards are kept out (core isReason).
    */
-  pending(root, { id, boundary }) {
-    const ctx = openChat(root);
+  pending(root, { id, boundary, chatId }) {
+    const ctx = chatAt(root, chatId);
     // Cards are looked for only when the store has changed: an unchanged store keeps the core's fast path.
     let signal = null;
     try { signal = readFileSync(ctx.state.signalFile, 'utf8'); } catch { /* no signal yet */ }
@@ -114,8 +217,8 @@ export const core = {
   },
 
   /** The text was handed to the session. A batch delivered in full is read by that. */
-  delivered(root, { id, token }) {
-    return markInline(openChat(root), { me: id, token, session: SESSION });
+  delivered(root, { id, token, chatId }) {
+    return markInline(chatAt(root, chatId), { me: id, token, session: SESSION });
   },
 
   /**
@@ -123,8 +226,8 @@ export const core = {
    * message has reached it. Reads only; nothing is marked. `received` means the text was handed to the
    * session or printed to the agent by a chat command — not that the model understood it.
    */
-  delivery(root, { limit = 100, cacheLimit = CACHE_LIMIT }) {
-    const ctx = openChat(root);
+  delivery(root, { limit = 100, cacheLimit = CACHE_LIMIT, chatId }) {
+    const ctx = chatAt(root, chatId);
     const snap = snapshot(ctx);
     const all = snap.messages.filter(m => m.valid && m.fields.type !== 'participant');
     const known = new Map();
@@ -242,18 +345,44 @@ export class ChatWorker {
 
 /** One chat as the manager sees it. Every call into the core is a promise answered by the worker. */
 export class ChatLink {
-  static async open(worker, root) {
-    return new ChatLink(worker, await worker.call('open', root));
+  /** Make the message store of a new chat at `root`, with this chat id. For Storage.createChat. */
+  static async create(worker, root, { chatId }) {
+    await worker.call('create', root, { chatId });
   }
 
-  constructor(worker, { root, launcher, bash, signalFile }) {
+  /**
+   * Link to the chat at `root`, which must hold the chat `chatId`; nothing is created. `guard` runs before
+   * every call into the core: it is where the manager checks that the chat folder is still the one it
+   * knows (normally `() => storage.guardChat(chatId)`); what it throws is the outcome of the call.
+   */
+  static async open(worker, root, { chatId, guard = null } = {}) {
+    if (!chatId) throw new Error('the chat id is required to open a chat');
+    guard?.();
+    return new ChatLink(worker, await worker.call('open', root, { chatId }), { chatId, guard });
+  }
+
+  constructor(worker, { root, launcher, bash, signalFile }, { chatId = null, guard = null } = {}) {
     this.worker = worker; this.root = root; this.launcher = launcher; this.bash = bash; this.signalFile = signalFile;
+    this.chatId = chatId; this.guard = guard;
     this.seen = new Map();                 // participant -> { signal, at } of the last evaluation
   }
 
-  join(id, { role, harness }) { return this.worker.call('join', this.root, { id, role, harness }); }
+  /** One call into the core: the folder is checked first, and the worker checks the chat id of the store. */
+  call(op, args) {
+    try { this.guard?.(); } catch (error) { return Promise.reject(error); }
+    return this.worker.call(op, this.root, { ...args, chatId: this.chatId });
+  }
 
-  leave(id) { this.seen.delete(id); return this.worker.call('leave', this.root, { id }).catch(() => null); }
+  /**
+   * Ask the helper whether the message store is still this chat's. Reads only and does not run the guard:
+   * it is the question to ask while the guard refuses, to learn whether the refusal still holds.
+   * Rejects with kind 'store-missing' or 'store-mismatch'.
+   */
+  verify() { return this.worker.call('verify', this.root, { chatId: this.chatId }); }
+
+  join(id, { role, harness }) { return this.call('join', { id, role, harness }); }
+
+  leave(id) { this.seen.delete(id); return this.call('leave', { id }).catch(() => null); }
 
   signal() { try { return readFileSync(this.signalFile, 'utf8'); } catch { return null; } }
 
@@ -270,15 +399,15 @@ export class ChatLink {
    */
   pending(id, boundary) {
     this.seen.set(id, { signal: this.signal(), at: Date.now() });
-    return this.worker.call('pending', this.root, { id, boundary });
+    return this.call('pending', { id, boundary });
   }
 
   delivered(id, note) {
-    return note.inline ? this.worker.call('delivered', this.root, { id, token: note.token }) : Promise.resolve(null);
+    return note.inline ? this.call('delivered', { id, token: note.token }) : Promise.resolve(null);
   }
 
   /** Latest messages with the delivery state of every recipient as the core knows it. Reads only. */
-  delivery(limit) { return this.worker.call('delivery', this.root, { limit }); }
+  delivery(limit) { return this.call('delivery', { limit }); }
 
   /** Card of the participant as other agents see it in the chat. */
   static role(agent, providerLabel) {

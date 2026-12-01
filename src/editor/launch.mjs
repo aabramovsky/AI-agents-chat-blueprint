@@ -5,6 +5,7 @@ import { fileURLToPath, pathToFileURL } from "node:url";
 import { homedir } from "node:os";
 import { findHost } from "./server.mjs";
 import { openDesktop } from "./native/desktop.mjs";
+import { prepareHome, homePaths } from "./layout.mjs";
 
 const HERE = dirname(fileURLToPath(import.meta.url));
 export function defaultHome() {
@@ -42,10 +43,12 @@ export async function launchEditor({
   noOpen = false,
 } = {}) {
   home = resolve(home);
-  mkdirSync(home, { recursive: true });
+  prepareHome(home);
+  const paths = homePaths(home);
   let host = await findHost(home);
   if (!host) {
-    const logPath = join(home, "host.log");
+    const logPath = paths.hostLog;
+    mkdirSync(paths.logsDir, { recursive: true });
     try {
       if (existsSync(logPath) && statSync(logPath).size > 5 * 1024 * 1024) {
         rmSync(logPath + ".1", { force: true });
@@ -85,7 +88,7 @@ export async function launchEditor({
     }
     if (!host)
       throw new Error(
-        `Редактор не запустился. Подробности: ${join(home, "host.log")}`,
+        `Редактор не запустился. Подробности: ${paths.hostLog}`,
       );
   }
   const window = noOpen ? null : await openDesktop(host.url, home);

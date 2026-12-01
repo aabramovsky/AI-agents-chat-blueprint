@@ -8,7 +8,8 @@
 //
 // Errors of a call are EditorError with `code`: not-found, invalid, conflict, not-running.
 import { EventEmitter } from 'node:events';
-import { statSync, mkdirSync } from 'node:fs';
+import { randomUUID } from 'node:crypto';
+import { statSync } from 'node:fs';
 import path from 'node:path';
 import { Storage, EditorError, newId, SCHEMA } from './storage.mjs';
 import { PERMISSIONS, providerEnv } from './providers/contract.mjs';
@@ -18,6 +19,8 @@ import { ChatLink, ChatWorker, SESSION } from './chat-bridge.mjs';
 import { claudeDriver } from './providers/claude.mjs';
 import { codexDriver } from './providers/codex.mjs';
 import { fakeDriver } from './providers/fake.mjs';
+import { resumeProblem, sessionBinding, samePath } from './session-binding.mjs';
+import { StorageHealth } from './storage-health.mjs';
 
 export { EditorError };
 
@@ -27,6 +30,11 @@ const now = () => new Date().toISOString();
 const fail = (code, message, details) => { throw new EditorError(code, message, details); };
 const isDirectory = dir => { try { return statSync(dir).isDirectory(); } catch { return false; } };
 const clone = value => JSON.parse(JSON.stringify(value));
+async function bounded(promise, ms) {
+  let timer;
+  try { return await Promise.race([promise, new Promise((_, reject) => { timer = setTimeout(() => reject(new Error('Провайдер не подтвердил прерывание вовремя.')), ms); })]); }
+  finally { clearTimeout(timer); }
+}
 
 function label(value, what, max = 200) {
   const text = typeof value === 'string' ? value.trim() : '';
@@ -57,7 +65,18 @@ class Manager {
 
   get catalog() { return this.storage.catalog; }
 
-  openLink(chat) { return ChatLink.open(this.worker ??= new ChatWorker(), chat.store); }
+  openLink(chat) { return ChatLink.open(this.worker ??= new ChatWorker(), chat.store,
+    { chatId: chat.id, guard: () => this.health(chat.id).require() }).catch(error => {
+      this.coreFailure(chat.id, error); throw error;
+    }); }
+
+  coreFailure(chatId, error) {
+    if (!['store-missing', 'store-mismatch', 'store-unreadable'].includes(error.kind)) return;
+    const fault = { ok: false, kind: error.kind === 'store-mismatch' ? 'replaced' : error.kind === 'store-missing' ? 'missing' : 'unreadable',
+      definite: error.kind !== 'store-unreadable', detail: error.message };
+    this.chatRuntime(chatId).coreFault = fault;
+    this.health(chatId).fail(fault);
+  }
 
   // ---- lookups -------------------------------------------------------------------------------
 
@@ -79,13 +98,100 @@ class Manager {
     return agents.get(agentId);
   }
 
+  health(chatId) {
+    const runtime = this.chatRuntime(chatId);
+    return runtime.health ??= new StorageHealth({
+      check: () => {
+        const found = this.storage.checkChat(chatId);
+        return found.ok ? runtime.coreFault ?? found : found;
+      },
+      confirm: async () => {
+        const found = this.storage.checkChat(chatId);
+        if (!found.ok) return found;
+        if (runtime.coreFault) {
+          try {
+            await this.worker.call('verify', this.chat(chatId).store, { chatId });
+            runtime.coreFault = null;
+          } catch (error) {
+            return { ok: false, kind: error.kind === 'store-mismatch' ? 'replaced' : error.kind === 'store-missing' ? 'missing' : 'unreadable',
+              definite: ['store-mismatch', 'store-missing'].includes(error.kind), detail: error.message };
+          }
+        }
+        if (runtime.health?.fault?.interruptErrors?.length) {
+          await this.suspendStorage(chatId, false);
+          if (runtime.health.fault.interruptErrors.length) return { ok: false, kind: 'unreadable', definite: false, detail: 'Хранилище доступно, но провайдер ещё не подтвердил остановку хода.' };
+        }
+        return { ok: true };
+      },
+      append: (agentId, type, data, at) => {
+        const stored = this.storage.journal(chatId, agentId).append(type, data, at);
+        const event = { ...stored, chatId, agentId };
+        this.events.emit('event', event); return event;
+      },
+      changed: () => this.changed(chatId),
+      suspend: definite => this.suspendStorage(chatId, definite),
+      resumed: () => {
+        if (runtime.state !== 'running') return;
+        for (const agent of this.chat(chatId).agents) {
+          if (!this.drainInput(chatId, agent.id)) void this.checkChat(this.chat(chatId), agent, true);
+        }
+      },
+    });
+  }
+
+  async suspendStorage(chatId, definite) {
+    const runtime = this.chatRuntime(chatId);
+    const interruptErrors = [];
+    // Only the affected chat. Native bindings stay untouched, including after a forced close.
+    await Promise.all([...runtime.agents].map(async ([agentId, live]) => {
+      if (definite && live.queue.length) {
+        const count = live.queue.length;
+        runtime.health.fault.discardedInputs = (runtime.health.fault.discardedInputs ?? 0) + count;
+        this.record(chatId, agentId, 'notice', { level: 'warning', code: 'storage-queue', text: `При остановке из очереди убрано неотправленных сообщений: ${count}.` });
+        live.queue = [];
+      }
+      const session = live.session;
+      if (!session) return;
+      if (live.turn || ['busy', 'waiting-approval'].includes(live.state)) {
+        try {
+          await bounded(Promise.resolve(session.interrupt()), 5000);
+          if (!definite) {
+            const end = Date.now() + 5000;
+            while (live.session === session && (live.turn || ['busy', 'waiting-approval'].includes(live.state))) {
+              if (Date.now() >= end) throw new Error('Ход ещё выполняется после запроса прерывания.');
+              await new Promise(resolve => setTimeout(resolve, 25));
+            }
+          }
+        } catch (error) { interruptErrors.push({ agentId, detail: error.message }); }
+      }
+      if (definite) {
+        live.closing = true;
+        try { await session.close(); } catch { /* already gone */ }
+        if (live.session === session) live.session = null;
+        live.state = 'stopped'; live.inChat = false; live.closing = false;
+        live.turn = null; live.approvals.clear(); live.tools.clear();
+      }
+    }));
+    if (runtime.health.fault) runtime.health.fault.interruptErrors = interruptErrors;
+    if (definite) {
+      clearInterval(runtime.timer); runtime.timer = null; runtime.state = 'stopped';
+      this.storage.releaseChat(chatId);
+    }
+  }
+
+  async retryStorage(chatId) {
+    this.chat(chatId);
+    await this.health(chatId).retry();
+    return this.viewChat(this.chat(chatId));
+  }
+
   // ---- views ---------------------------------------------------------------------------------
 
   viewChat(chat) {
     const runtime = this.chatRuntime(chat.id);
     return {
       id: chat.id, projectId: chat.projectId, name: chat.name, store: chat.store, state: runtime.state,
-      createdAt: chat.createdAt, updatedAt: chat.updatedAt,
+      createdAt: chat.createdAt, updatedAt: chat.updatedAt, storageFault: runtime.health?.view() ?? null,
       agents: chat.agents.map(agent => {
         const live = this.agentRuntime(chat.id, agent.id);
         return { ...clone(agent), state: live.state, inChat: live.inChat, error: live.error, approvals: [...live.approvals.values()].map(clone),
@@ -97,23 +203,21 @@ class Manager {
   }
 
   snapshot() {
-    return { schema: SCHEMA, projects: clone(this.catalog.projects), chats: this.catalog.chats.map(chat => this.viewChat(chat)) };
+    return { schema: SCHEMA, projects: clone(this.catalog.projects), chats: this.catalog.chats.map(chat => this.viewChat(chat)), problems: clone(this.storage.problems ?? []) };
   }
 
   changed(chatId = null) { this.events.emit('state', { chatId }); }
 
   attachments(chatId, agentId = null) {
     const chat = this.chat(chatId);
-    if (agentId !== null) this.agent(chat, agentId);
-    return new AttachmentStore(this.storage.chatDir(chatId), agentId);
+    const agent = agentId === null ? null : this.agent(chat, agentId);
+    return new AttachmentStore(this.storage.chatDir(chatId), agentId, {
+      paths: this.storage.attachmentDirs(chatId), chatId, generation: agent?.generation ?? null,
+      guard: () => this.health(chatId).require(), ensureDirectory: (...segments) => this.storage.ensureChatDir(chatId, ...segments),
+    });
   }
 
-  record(chatId, agentId, type, data) {
-    const stored = this.storage.journal(chatId, agentId).append(type, data);
-    const event = { seq: stored.seq, at: stored.at, chatId, agentId, type, data };
-    this.events.emit('event', event);
-    return event;
-  }
+  record(chatId, agentId, type, data, options) { return this.health(chatId).record(agentId, type, data, options); }
 
   /** Stored events of one agent: after `after`, at most `limit`; with `tail`, the last `tail` of them. */
   history(chatId, agentId, { after = 0, limit = 500, tail = null } = {}) {
@@ -144,7 +248,7 @@ class Manager {
       saved[provider.id] = { path: provider.executable, source: saved[provider.id]?.source === 'explicit' ? 'explicit' : 'detected' };
       dirty = true;
     }
-    if (dirty) { this.catalog.settings.executables = saved; this.storage.save(); }
+    if (dirty) { this.catalog.settings.executables = saved; this.storage.saveSettings(); }
     this.found = found;
     return Object.values(found).map(clone);
   }
@@ -158,7 +262,7 @@ class Manager {
       else saved[id] = { path: path.resolve(label(file, 'the executable path', 1000)), source: 'explicit' };
     }
     this.catalog.settings.executables = saved;
-    this.storage.save();
+    this.storage.saveSettings();
     return this.discover({ refresh: true });
   }
 
@@ -169,11 +273,20 @@ class Manager {
     const folders = [...new Set(paths.map(p => path.resolve(label(p, 'a folder path', 1000))))];
     const missing = folders.filter(dir => !isDirectory(dir));
     if (missing.length) fail('invalid', `not a folder: ${missing.join(', ')}`, { missing });
+    if (id) {
+      const current = this.project(id);
+      const changedRoots = current.paths.length !== folders.length || current.paths.some((folder, index) => !samePath(folder, folders[index]));
+      if (changedRoots && this.catalog.chats.some(chat => chat.projectId === id && this.chatRuntime(chat.id).state !== 'stopped'))
+        fail('conflict', 'Остановите чаты проекта перед изменением его папок. Название можно изменить во время работы.');
+    }
     const fields = { name: label(name, 'the project name'), paths: folders, updatedAt: now() };
     let project;
-    if (id) project = Object.assign(this.project(id), fields);
-    else { project = { id: newId('p'), ...fields, createdAt: fields.updatedAt }; this.catalog.projects.push(project); }
-    this.storage.save();
+    if (id) {
+      project = this.project(id);
+      const previous = { ...project };
+      Object.assign(project, fields);
+      try { this.storage.saveProject(id); } catch (error) { Object.assign(project, previous); throw error; }
+    } else project = this.storage.createProject({ name: fields.name, paths: folders });
     this.changed();
     return clone(project);
   }
@@ -181,9 +294,9 @@ class Manager {
   deleteProject(id) {
     this.project(id);
     if (this.catalog.chats.some(chat => chat.projectId === id)) fail('conflict', 'the project still has chats');
-    this.catalog.projects = this.catalog.projects.filter(p => p.id !== id);
-    this.storage.save();
+    const removed = this.storage.removeProject(id);
     this.changed();
+    return removed;
   }
 
   /** Validated team in tab order: the coordinator first. An agent that keeps its id and provider keeps its session. */
@@ -204,7 +317,8 @@ class Manager {
       const old = previous.find(agent => agent.id === id);
       return { id, name: String(raw.name ?? '').trim() || id, provider, model, effort: raw.effort ? String(raw.effort) : null,
         prompt: String(raw.prompt ?? ''), coordinator: Boolean(raw.coordinator), permissions,
-        session: old && old.provider === provider ? old.session ?? null : null };
+        generation: old && old.provider === provider ? old.generation ?? randomUUID() : randomUUID(),
+        session: old?.session ?? null };
     });
     const coordinators = agents.filter(agent => agent.coordinator);
     if (coordinators.length > 1) fail('invalid', 'only one agent can be the coordinator');
@@ -215,13 +329,10 @@ class Manager {
   /** Create a stopped chat with its message store. Starting it is a separate call. */
   async createChat({ projectId, name, agents } = {}) {
     this.project(projectId);
-    const at = now();
-    const chat = { id: newId('c'), projectId, name: label(name, 'the chat name'), store: null, agents: this.team(agents), createdAt: at, updatedAt: at };
-    chat.store = this.storage.chatStore(chat.id);
+    const chat = await this.storage.createChat({ projectId, name: label(name, 'the chat name'), agents: this.team(agents) },
+      { createStore: (root, chatId) => ChatLink.create(this.worker ??= new ChatWorker(), root, { chatId }) });
     const link = await this.openLink(chat);
     this.chatRuntime(chat.id).link = link;
-    this.catalog.chats.push(chat);
-    this.storage.save();
     this.changed(chat.id);
     return this.viewChat(chat);
   }
@@ -229,14 +340,16 @@ class Manager {
   updateChat(id, { name = undefined, agents = undefined } = {}) {
     const chat = this.chat(id);
     const runtime = this.chatRuntime(id);
+    const previous = { ...chat };
     if (agents !== undefined) {
       if (runtime.state !== 'stopped') fail('conflict', 'the team can be changed only while the chat is stopped');
       chat.agents = this.team(agents, chat.agents);
-      for (const agentId of [...runtime.agents.keys()]) if (!chat.agents.some(a => a.id === agentId)) runtime.agents.delete(agentId);
     }
     if (name !== undefined) chat.name = label(name, 'the chat name');
     chat.updatedAt = now();
-    this.storage.save();
+    try { this.storage.saveChat(id); } catch (error) { Object.assign(chat, previous); throw error; }
+    for (const agent of chat.agents) agent.session ??= this.storage.bindingOf(id, agent.id);
+    for (const agentId of [...runtime.agents.keys()]) if (!chat.agents.some(a => a.id === agentId)) runtime.agents.delete(agentId);
     this.changed(id);
     return this.viewChat(chat);
   }
@@ -244,11 +357,11 @@ class Manager {
   deleteChat(id) {
     this.chat(id);
     if (this.chatRuntime(id).state !== 'stopped') fail('conflict', 'stop the chat before deleting it');
-    this.catalog.chats = this.catalog.chats.filter(chat => chat.id !== id);
+    const removed = this.storage.removeChat(id);
+    this.chatRuntime(id).health?.close();
     this.runtime.delete(id);
-    this.storage.dropChatRecords(id);
-    this.storage.save();
     this.changed(id);
+    return removed;
   }
 
   // ---- running a chat ------------------------------------------------------------------------
@@ -264,14 +377,21 @@ class Manager {
     this.changed(id);
     runtime.pending = (async () => {
       try {
+        await this.health(id).retry();
+        this.storage.holdChat(id);
+        if (chat.bindings !== 'ok') {
+          for (const agent of chat.agents) agent.session ??= { recoveryRequired: true, reason: 'Файл привязок сессий отсутствует или повреждён.' };
+        }
         runtime.link = await this.openLink(chat);
         await this.discover();
         await Promise.all(chat.agents.map(agent => this.startAgent(chat, project, agent, { fresh: false })));
+        if (this.health(id).fault?.phase === 'stopped') return this.viewChat(chat);
         runtime.timer ??= setInterval(() => this.tick(id), this.pollMs);
         runtime.timer.unref?.();
         runtime.state = 'running';
       } catch (error) {
         runtime.state = [...runtime.agents.values()].some(agent => agent.session) ? 'running' : 'stopped';
+        if (runtime.state === 'stopped') this.storage.releaseChat(id);
         throw error;
       } finally { runtime.pending = null; this.changed(id); }
       return this.viewChat(chat);
@@ -280,7 +400,7 @@ class Manager {
   }
 
   setFailed(chatId, agentId, live, state, reason) {
-    live.session = null; live.state = state; live.error = reason;
+    live.session = null; live.inChat = false; live.state = state; live.error = reason;
     this.record(chatId, agentId, 'session', { state, reason });
     this.changed(chatId);
   }
@@ -300,6 +420,8 @@ class Manager {
       return this.setFailed(chat.id, agent.id, live, 'failed', provider?.error ?? `provider ${agent.provider} is not available on this machine`);
     }
     const resume = fresh ? null : agent.session?.id ?? null;
+    const bindingProblem = fresh ? null : resumeProblem(chat, project, agent, this.storage.chatDir(chat.id));
+    if (bindingProblem) return this.setFailed(chat.id, agent.id, live, 'needs-recovery', bindingProblem);
     const cwd = resume ? agent.session.cwd : project.paths[0];
     if (!isDirectory(cwd)) {
       return this.setFailed(chat.id, agent.id, live, resume ? 'needs-recovery' : 'failed', `the working folder is missing: ${cwd}`);
@@ -309,22 +431,33 @@ class Manager {
     let session = null;
     try {
       session = driver.open({
-        executable: provider.executable, cwd, addDirs: project.paths.filter(dir => dir !== cwd), model: agent.model, effort: agent.effort,
+        executable: provider.executable, cwd, addDirs: [...new Set([...project.paths.filter(dir => !samePath(dir, cwd)), chat.store])], model: agent.model, effort: agent.effort,
         permissions: agent.permissions, instructions: link.instructions({ project, chat, agent }), resume,
         env: providerEnv(this.env, { ACHAT_HOME: chat.store }), dataDir: this.storage.providerDir(driver.id),
       }, (type, data) => this.onDriver(chat, agent, session, type, data));
       live.session = session;
       const [info, refused] = await Promise.all([session.ready, joining]);
       if (live.session !== session) return;                       // stopped while starting
+      if (!info.sessionId || (resume && info.sessionId !== resume)) {
+        await Promise.resolve(session.close()).catch(() => {});
+        return this.setFailed(chat.id, agent.id, live, 'needs-recovery', 'Провайдер вернул другой номер сессии. Требуется явное восстановление.');
+      }
       if (refused) {
+        this.coreFailure(chat.id, refused);
         await Promise.resolve(session.close()).catch(() => {});
         return this.setFailed(chat.id, agent.id, live, 'failed', `the agent could not join the chat: ${refused.message}`);
       }
       live.inChat = true;
       const origin = resume ? 'resumed' : fresh ? 'recovered' : 'new';
       const previous = agent.session;
-      agent.session = { id: info.sessionId, model: info.model, cwd, origin, startedAt: resume ? previous.startedAt : now() };
-      this.storage.save();
+      agent.session = sessionBinding({ chat, project, agent, root: this.storage.chatDir(chat.id), cwd, info, origin, previous });
+      try { this.storage.saveBindings(chat.id, { recover: fresh }); }
+      catch (error) {
+        agent.session = previous;
+        const found = this.storage.checkChat(chat.id);
+        this.health(chat.id).fail(found.ok ? { kind: 'unreadable', detail: error.message } : found);
+        throw error;
+      }
       live.state = 'idle';
       this.record(chat.id, agent.id, 'session', { state: 'idle', origin, model: info.model, effort: agent.effort });
       this.changed(chat.id);
@@ -335,6 +468,11 @@ class Manager {
       } else this.checkChat(chat, agent, true);
     } catch (error) {
       if (session && live.session !== session) return;
+      if (session) {
+        live.closing = true;
+        await Promise.resolve(session.close()).catch(() => {});
+        live.closing = false;
+      }
       const lost = resume && error.code === 'resume-failed';
       this.setFailed(chat.id, agent.id, live, lost ? 'needs-recovery' : 'failed', error.message);
     }
@@ -354,6 +492,11 @@ class Manager {
     const live = this.agentRuntime(chat.id, agent.id);
     if (!session || live.session !== session) return;
     switch (type) {
+      case 'resume-failed':
+        live.session = null; live.inChat = false; live.turn = null; live.queue = [];
+        live.approvals.clear(); live.tools.clear();
+        this.setFailed(chat.id, agent.id, live, 'needs-recovery', data.message || 'Провайдер не подтвердил прежнюю сессию.');
+        return;
       case 'permissions':
         live.permissionState = clone(data);
         this.changed(chat.id);
@@ -377,7 +520,10 @@ class Manager {
         return;
       case 'text':
         if (data.done) this.record(chat.id, agent.id, type, data);
-        else this.events.emit('event', { seq: null, at: now(), chatId: chat.id, agentId: agent.id, type, data });
+        else {
+          if (this.health(chat.id).fault) return;
+          this.events.emit('event', { seq: null, at: now(), chatId: chat.id, agentId: agent.id, type, data });
+        }
         return;
       case 'approval':
         live.approvals.set(data.approvalId, { approvalId: data.approvalId, title: data.title, detail: data.detail });
@@ -415,12 +561,14 @@ class Manager {
 
   /** The one place where text goes to a session. An idle agent starts a turn; a busy one takes it into the turn. */
   dispatch(chatId, agentId, { inputId, source, text, attachments = [] }) {
+    this.health(chatId).require();
     const live = this.agentRuntime(chatId, agentId);
     const before = live.state;
     if (attachments.length) attachments = this.attachments(chatId, agentId).resolve(attachments.map(file => file.id));
     const delivery = live.state === 'idle' ? 'turn' : 'steer';
+    const references = attachments.map(({ id, name, size, mode, mime }) => ({ id, name, size, mode, mime }));
+    this.record(chatId, agentId, 'input', { inputId, source, text, delivery, ...(references.length ? { attachments: references } : {}) }, { required: true });
     if (delivery === 'turn') live.state = 'busy';
-    this.record(chatId, agentId, 'input', { inputId, source, text, delivery, ...(attachments.length ? { attachments } : {}) });
     try { live.session.send(text, attachments); }
     catch (error) { live.state = before; this.changed(chatId); throw error; }
     this.changed(chatId);
@@ -428,6 +576,7 @@ class Manager {
 
   drainInput(chatId, agentId) {
     const live = this.agentRuntime(chatId, agentId);
+    if (this.health(chatId).fault || live.state !== 'idle' || !live.session) return false;
     while (live.queue.length) {
       const input = live.queue.shift();
       try { this.dispatch(chatId, agentId, input); return true; }
@@ -442,6 +591,7 @@ class Manager {
     const chat = this.catalog.chats.find(c => c.id === chatId);
     const runtime = this.chatRuntime(chatId);
     if (!chat || runtime.state !== 'running') return;
+    try { this.health(chatId).require(); } catch { return; }
     // A change of the message store is a change of what the window shows in the conversation panel.
     const signal = runtime.link?.signal() ?? null;
     if (signal !== runtime.signal) { runtime.signal = signal; this.changed(chatId); }
@@ -457,6 +607,7 @@ class Manager {
   async checkChat(chat, agent, force) {
     const live = this.agentRuntime(chat.id, agent.id);
     const link = this.chatRuntime(chat.id).link;
+    if (this.health(chat.id).fault) return;
     if (!link || !live.session || !live.inChat || live.permissionTask) return;
     if (live.checking) { live.recheck ||= force; return; }        // one question to the core at a time per agent
     const boundary = live.state === 'idle' && !live.queue.length ? 'idle' : live.state === 'busy' && live.turn ? 'tool' : null;
@@ -474,6 +625,7 @@ class Manager {
         this.changed(chat.id);
       }
     } catch (error) {
+      this.coreFailure(chat.id, error);
       if (live.session === session) {
         this.record(chat.id, agent.id, 'notice', { level: 'warning', code: 'chat-delivery', text: `Доставка из чата не удалась: ${error.message}` });
       }
@@ -503,7 +655,9 @@ class Manager {
     const runtime = this.chatRuntime(chatId);
     runtime.link ??= await this.openLink(chat);
     const count = Number.isInteger(limit) ? Math.min(500, Math.max(1, limit)) : 100;
-    const data = await runtime.link.delivery(count);
+    let data;
+    try { data = await runtime.link.delivery(count); }
+    catch (error) { this.coreFailure(chatId, error); throw error; }
     for (const message of data.messages) {
       for (const recipient of message.recipients) {
         if (recipient.status !== 'pending') continue;
@@ -526,6 +680,7 @@ class Manager {
   /** Change one participant without stopping the team or replacing its native session. */
   async setPermissions(chatId, agentId, { permissions } = {}) {
     const chat = this.chat(chatId), agent = this.agent(chat, agentId);
+    this.health(chatId).require();
     if (!validPermission(agent.provider, permissions)) fail('invalid', 'Режим не поддерживается этим провайдером');
     const mode = canonicalPermission(agent.provider, permissions);
     const live = this.agentRuntime(chatId, agentId);
@@ -539,7 +694,7 @@ class Manager {
         if (live.session !== session) fail('not-running', 'Сессия завершилась во время смены разрешений');
       }
       agent.permissions = mode; chat.updatedAt = now();
-      this.storage.save();
+      this.storage.saveChat(chatId);
       const label = permissionOptions(agent.provider).find(option => option.value === mode)?.label ?? mode;
       this.record(chatId, agentId, 'notice', { level: 'info', code: 'permissions-changed',
         text: `Разрешения: ${label}${!session ? ' · сохранено для запуска' : live.permissionState?.pending ? ' · со следующего хода' : ''}.` });
@@ -559,6 +714,7 @@ class Manager {
 
   /** Text from the owner. `whenBusy`: steer (into the current turn), queue (after it), interrupt (stop it, then send). */
   sendInput(chatId, agentId, { text = '', attachments: ids = [], whenBusy = 'steer' } = {}) {
+    this.health(chatId).require();
     const live = this.liveAgent(chatId, agentId);
     const attachments = this.attachments(chatId, agentId).resolve(ids);
     if (typeof text !== 'string' || (!text.trim() && !attachments.length)) fail('invalid', 'the input text is empty');
@@ -580,6 +736,7 @@ class Manager {
   }
 
   resolveApproval(chatId, agentId, approvalId, { decision } = {}) {
+    this.health(chatId).require();
     const live = this.liveAgent(chatId, agentId);
     if (!['allow', 'deny'].includes(decision)) fail('invalid', 'decision must be allow or deny');
     const request = live.approvals.get(approvalId) ?? fail('not-found', `no pending approval ${approvalId}`);
@@ -595,6 +752,7 @@ class Manager {
     const chat = this.chat(chatId);
     const agent = this.agent(chat, agentId);
     const runtime = this.chatRuntime(chatId);
+    this.health(chatId).require();
     if (this.agentRuntime(chatId, agentId).state !== 'needs-recovery') fail('conflict', `agent ${agentId} does not need recovery`);
     if (runtime.state !== 'running') fail('not-running', 'start the chat first');
     await this.startAgent(chat, this.project(chat.projectId), agent, { fresh: true });
@@ -620,11 +778,15 @@ class Manager {
         try { await session.close(); } catch { /* the process is gone either way */ }
         if (live.session === session) { live.session = null; this.record(id, agent.id, 'session', { state: 'stopped' }); }
       }
-      if (live.inChat) { live.inChat = false; await runtime.link?.leave(agent.id); }
+      if (live.inChat) {
+        live.inChat = false;
+        try { if (!this.health(id).fault) await runtime.link?.leave(agent.id); } catch { /* local stop still completes */ }
+      }
       Object.assign(live, { state: 'stopped', error: null, turn: null, closing: false, recheck: false });
       live.approvals.clear();
     }));
     runtime.state = 'stopped';
+    this.storage.releaseChat(id);
     this.changed(id);
     return this.viewChat(chat);
   }
@@ -636,6 +798,7 @@ class Manager {
     if (running.length && !stopAgents) fail('conflict', 'chats are running; pass stopAgents: true to stop their agents', { chats: running });
     for (const id of running) await this.stopChat(id);
     this.closed = true;
+    for (const runtime of this.runtime.values()) runtime.health?.close();
     await this.worker?.close();
     this.storage.close();
   }

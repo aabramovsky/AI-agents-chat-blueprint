@@ -77,7 +77,8 @@ class ClaudeSession {
         this.emit('notice', { level: 'warning', code: 'driver', text: `Событие Claude Code не разобрано: ${error.message}` });
       }
     });
-    this.exited = new Promise(resolve => this.child.once('exit', code => resolve(code)));
+    // Failed spawn emits error + close, but no exit. Waiting for exit would hang shutdown forever.
+    this.exited = new Promise(resolve => this.child.once('close', code => resolve(code)));
     this.child.on('error', () => {});
     this.ready = initialize(this.child, value => this.write(value), START_TIMEOUT_MS).then(body => {
       const listed = (body.models ?? []).find(model => model.value === options.model);
@@ -174,6 +175,7 @@ class ClaudeSession {
   }
 
   onEvent(event) {
+    if (this.identityFailure) return;
     switch (event.type) {
       case 'control_response':
         if (this.controls.has(event.response?.request_id)) {
@@ -211,6 +213,15 @@ class ClaudeSession {
   onSystem(event) {
     if (event.permissionMode) this.reportPermissions(event.permissionMode, !this.effective);
     if (event.subtype !== 'init') return;
+    if (event.session_id && event.session_id !== this.id) {
+      const message = 'Claude returned a different session ID. No new session will be substituted.';
+      this.identityFailure = true;
+      if (!this.started) this.child.emit('refused', message);
+      else this.emit('resume-failed', { message });
+      this.child.kill();
+      return;
+    }
+    if (event.session_id === this.id) this.identityConfirmed = true;
     if (event.model && event.model !== this.model) {
       this.model = event.model;
       this.emit('notice', { level: 'info', code: 'model', text: `Сессию обслуживает модель ${event.model}.` });

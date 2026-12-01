@@ -18,7 +18,7 @@ if (resume === '00000000-0000-4000-8000-00000000dead') {
   await new Promise(resolve => setTimeout(resolve, 300));
   process.exit(1);
 }
-const session = resume ?? option('--session-id') ?? 'none';
+const session = process.env.STANDIN_WRONG_SESSION ? 'unexpected-session' : resume ?? option('--session-id') ?? 'none';
 let mode = args.includes('--dangerously-skip-permissions') ? (process.env.STANDIN_NO_BYPASS ? 'auto' : 'bypassPermissions')
   : option('--permission-mode') === 'manual' ? 'default' : option('--permission-mode') ?? 'auto';
 

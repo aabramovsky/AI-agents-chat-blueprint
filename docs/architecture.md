@@ -17,7 +17,7 @@ running agent session. It has no hosted service or npm runtime dependencies.
 
 The test-only transport `src/transport/faulty.mjs` is excluded from installable packages.
 
-## One project, one installation
+## Standalone CLI installation
 
 ```text
 agents_chat/
@@ -124,8 +124,23 @@ not added to provider writable roots. This does not isolate processes with full
 filesystem access from host keys or other files. Original filenames and attachment contents are data,
 not new owner instructions.
 
-Editor data is separate from the installed application: a catalog, per-agent
-journals, chat stores and attachments. Core Git synchronization transfers chat
+Editor data is separate from the installed application. One installation serves
+all projects under `Editor/projects/<name>/chats/<name>/`. `project.json` and
+`chat.json` are authoritative; the catalog is derived in memory. Each chat has
+`conversation/` (its own Git store and launchers), `sessions/` (bindings and
+journals) and `attachments/` (files and signed records). Fixed directories at
+the home level are `config/`, `state/`, `run/`, `cache/` and `logs/`.
+
+Bootstrap uses a version marker and a legacy guard; opening a missing message
+store never initializes a new one. Duplicate IDs are disabled with diagnostics.
+Removal retains data under `.removed-…` and reserves the former path. Resume
+checks provider, participant generation, project, working directory and chat
+location. Corrupt bindings require explicit recovery. Runtime storage faults
+block delivery immediately; confirmed loss stops that chat, uncertain persistent
+I/O pauses it until manual retry. Output buffering is bounded and never replays
+already delivered input. Shared network homes are not supported.
+
+Core Git synchronization transfers chat
 messages; it does not transfer provider sessions or editor attachment files.
 Permission choices are stored per agent, and requested, actual and pending values
 remain distinct. See [the editor guide](editor.md) for operational limits.

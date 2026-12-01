@@ -171,6 +171,10 @@ class CodexSession {
       this.child.kill();
       throw new DriverError(options.resume ? 'resume-failed' : 'start-failed', error.message);
     }
+    if (!result.thread?.id || (options.resume && result.thread.id !== options.resume)) {
+      this.child.kill();
+      throw new DriverError(options.resume ? 'resume-failed' : 'start-failed', 'Codex returned a different or missing session ID. No new session will be substituted.');
+    }
     this.threadId = result.thread.id;
     this.configuredPermission = permissionMode(result);
     this.reportPermissions();

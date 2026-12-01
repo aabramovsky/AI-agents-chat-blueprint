@@ -112,8 +112,13 @@ const attachmentDrafts = new AttachmentDrafts({
 const permissionRequests = new Set();
 
 function attachmentCard(file, chatId, agentId, remove) {
-  const open = () => showFileLink({ label: file.name, target: file.path }, { chatId, agentId });
-  return el("div", { class: "attachment-card", title: file.path },
+  const open = async () => {
+    try {
+      const { attachment } = await api(`/api/chats/${encodeURIComponent(chatId)}/attachments/${encodeURIComponent(file.id)}`);
+      showFileLink({ label: attachment.name, target: attachment.path }, { chatId, agentId });
+    } catch (error) { showToast(error.message, true); }
+  };
+  return el("div", { class: "attachment-card", title: file.name },
     el("button", { type: "button", class: "attachment-open", onclick: open, "aria-label": `Показать путь: ${file.name}` },
       file.mode === "image" ? el("img", { src: previewUrl(chatId, file.id), alt: file.name, loading: "lazy" }) : icon("folder"),
       el("span", {}, el("strong", {}, file.name), el("small", {}, attachmentCaption(file)))),
@@ -131,7 +136,7 @@ function permissionControl(c, a) {
   const changing = a.permissionChanging || permissionRequests.has(key);
   const select = el("select", {
     id: "agent-permissions", "aria-label": `Разрешения: ${a.name}`,
-    disabled: changing || ["starting", "stopping"].includes(c.state) || a.state === "starting",
+    disabled: Boolean(c.storageFault) || changing || ["starting", "stopping"].includes(c.state) || a.state === "starting",
     onchange: async event => {
       const permissions = event.target.value;
       permissionRequests.add(key);
@@ -512,6 +517,9 @@ function renderMain() {
         "Связь с редактором прервана. Пробуем подключиться снова…",
       ),
     );
+  if (state.problems?.length) next.append(el('details', { class: 'offline-banner' },
+    el('summary', {}, `Проблемы с данными: ${state.problems.length}. Часть проектов или чатов недоступна.`),
+    state.problems.map(problem => el('p', {}, el('strong', {}, problem.path), el('br'), problem.detail))));
   if (chat()) renderChat(next);
   else if (project()) renderProject(next);
   else renderHome(next);
@@ -763,6 +771,13 @@ function renderChat(main) {
     role: "tabpanel",
     "aria-label": `Сессия ${a.name}`,
   });
+  if (c.storageFault) session.append(el('div', { class: 'approval-card', role: 'alert' },
+    el('strong', {}, c.storageFault.phase === 'stopped' ? 'Хранилище пропало или заменено — этот чат остановлен' : 'Хранилище недоступно — ввод и доставка приостановлены'),
+    el('p', {}, c.storageFault.detail || 'Проверьте доступность папки чата.'),
+    c.storageFault.interruptErrors?.map(error => el('p', {}, `Не удалось прервать ${error.agentId}: ${error.detail}`)),
+    c.storageFault.discardedInputs ? el('p', {}, `При остановке убрано неотправленных сообщений из очереди: ${c.storageFault.discardedInputs}.`) : null,
+    c.storageFault.dropped ? el('p', {}, `В журнале будет отмечен пропуск событий: ${c.storageFault.dropped}.`) : null,
+    button('Проверить доступность', () => act(`/api/chats/${c.id}/retry-storage`), 'small')));
   if (s.status === "needs-recovery")
     session.append(
       el(
@@ -806,7 +821,7 @@ function renderChat(main) {
   fillTranscript(transcript, c, a);
   session.append(transcript);
   const key = `${c.id}/${a.id}`,
-    canInput = ["idle", "busy", "waiting-approval"].includes(s.status) && !sending.has(key);
+    canInput = !c.storageFault && ["idle", "busy", "waiting-approval"].includes(s.status) && !sending.has(key);
   const nativeAttachments = window.__agentsChatAttachments && window.chrome?.webview;
   const redraw = () => { if (`${selectedChat}/${currentAgent()?.id}` === key) renderMain(); };
   async function addFiles(files) {
@@ -903,7 +918,7 @@ function renderChat(main) {
             ? "Уточнение для текущей работы агента"
             : sending.has(key) ? "Отправляем…" : canInput
               ? "Только этому агенту"
-              : "Запустите чат, чтобы продолжить",
+              : c.storageFault ? "Проверьте доступность хранилища" : "Запустите чат, чтобы продолжить",
         ),
         el(
           "button",
@@ -937,7 +952,7 @@ function renderChat(main) {
       ),
     ),
   );
-  textarea.disabled = !["idle", "busy", "waiting-approval"].includes(s.status);
+  textarea.disabled = Boolean(c.storageFault) || !["idle", "busy", "waiting-approval"].includes(s.status);
   textarea.readOnly = sending.has(key);
   session.ondragover = e => {
     if (e.dataTransfer?.types.includes("Files")) { e.preventDefault(); e.dataTransfer.dropEffect = canInput ? "copy" : "none"; session.classList.add("file-dragover"); }
@@ -1327,7 +1342,21 @@ function dialog(
   if (!d.open) d.showModal();
   return d;
 }
+function removeEntry(kind, entry) {
+  dialog('Убрать из списка', entry.name,
+    el('p', {}, 'Файлы останутся в хранилище в папке .removed. Переписка, журналы и вложения сохранятся; прежнее имя папки не будет выдано другому чату.'),
+    async () => {
+      const result = await api(`/api/${kind}/${entry.id}`, 'DELETE');
+      await refresh();
+      // Show the actual returned location after the confirmation dialog has closed.
+      setTimeout(() => {
+        if (result.removed?.path) showFileLink({ kind: 'file', target: result.removed.path, label: 'Сохранённые файлы' });
+        else showToast('Запись убрана из списка. Папка уже недоступна.');
+      }, 0);
+    }, 'Убрать, сохранив файлы');
+}
 function editProject(p) {
+  const rootsLocked = p && state.chats.some(c => c.projectId === p.id && c.state !== 'stopped');
   const name = el("input", {
     value: p?.name || "",
     placeholder: "Например, новый продукт",
@@ -1388,6 +1417,9 @@ function editProject(p) {
     pathBox.append(row);
   }
   for (const path of p?.paths || [""]) pathRow(path);
+  if (rootsLocked) for (const input of pathBox.querySelectorAll('input, button')) input.disabled = true;
+  const addFolder = button('Добавить папку', () => pathRow(), 'quiet', 'plus');
+  addFolder.disabled = Boolean(rootsLocked);
   const body = el(
     "div",
     {},
@@ -1398,14 +1430,19 @@ function editProject(p) {
       el("span", {}, "Папки проекта"),
       pathBox,
       pickerError,
-      button("Добавить папку", () => pathRow(), "quiet", "plus"),
+      addFolder,
       el(
         "small",
         { class: "help" },
-        "Агенты получат все пути и инструкцию прочитать AGENTS.md в каждой папке.",
+        rootsLocked ? 'Остановите все чаты проекта, чтобы изменить папки. Название можно менять сейчас.' : "Агенты получат все пути и инструкцию прочитать AGENTS.md в каждой папке.",
       ),
     ),
   );
+  if (p) {
+    const remove = button('Убрать проект из списка', () => removeEntry('projects', p), 'quiet');
+    remove.disabled = state.chats.some(c => c.projectId === p.id);
+    body.append(remove);
+  }
   dialog(
     p ? "Настройки проекта" : "Новый проект",
     "Объедините нужные папки в одном рабочем пространстве.",
@@ -1479,7 +1516,7 @@ function editChat(c, projectId = selectedProject, copy) {
     }),
   );
   const list = el("div", { class: "team-list" });
-  const locked = !!c && c.agents.some((a) => agentState(a, c).sessionId);
+  const locked = !!c && c.state !== 'stopped';
   function draw() {
     list.replaceChildren();
     members.forEach((member, index) => {
@@ -1659,6 +1696,11 @@ function editChat(c, projectId = selectedProject, copy) {
       "+ Добавить агента",
     ),
   );
+  if (c) {
+    const remove = button('Убрать чат из списка', () => removeEntry('chats', c), 'quiet');
+    remove.disabled = locked;
+    body.append(remove);
+  }
   dialog(
     c ? "Команда чата" : "Новый чат",
     "Одна вкладка на агента. Координатор всегда находится первым слева.",
@@ -1686,8 +1728,9 @@ function editChat(c, projectId = selectedProject, copy) {
     },
     "Сохранить чат",
     locked
-      ? "Состав запущенного чата сохранён вместе с контекстом. Для новой команды используйте «Копировать состав»."
-      : "Сохранение создаёт состав команды. Агенты начнут работать после нажатия «Запустить чат».",
+      ? "Остановите чат, чтобы изменить команду. Для отдельного диалога используйте «Копировать состав»."
+      : c ? "Смена среды или повторное добавление участника потребует явного восстановления его сессии. Изменённый входной промпт получит только новая сессия."
+        : "Сохранение создаёт состав команды. Агенты начнут работать после нажатия «Запустить чат».",
   );
 }
 async function showEnvironment() {

@@ -1,6 +1,7 @@
 import { resolve } from "node:path";
 import { pathToFileURL } from "node:url";
 import { startServer, findHost } from "./server.mjs";
+import { prepareHome } from "./layout.mjs";
 
 export function parseHostArgs(args) {
   const result = {};
@@ -24,6 +25,7 @@ export function parseHostArgs(args) {
 }
 
 export async function runHost(options) {
+  prepareHome(options.home);
   const existing = await findHost(options.home);
   if (existing) {
     process.stdout.write(

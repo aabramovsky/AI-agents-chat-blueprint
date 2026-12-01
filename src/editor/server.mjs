@@ -14,6 +14,7 @@ import { execFile } from "node:child_process";
 import { resolveLink, linkContext } from "./links.mjs";
 import { openSystemLink } from "./native/desktop.mjs";
 import { COPY_LIMIT } from "./attachments.mjs";
+import { homePaths } from "./layout.mjs";
 
 const HERE = dirname(fileURLToPath(import.meta.url));
 const COOKIE = "achat_editor_session";
@@ -165,7 +166,7 @@ export async function startServer({
     folderPending = false,
     catalogue = [];
   let cataloguePromise = null;
-  const marker = join(home, "host.json");
+  const marker = homePaths(home).hostFile;
   async function catalog(refresh = false) {
     if (!refresh && catalogue.length) return catalogue;
     if (!cataloguePromise)
@@ -252,7 +253,7 @@ export async function startServer({
           "Откройте редактор через launcher, чтобы подключиться.",
           "unauthorized",
         );
-      const attachmentPath = url.pathname.match(/^\/api\/chats\/([^/]+)\/attachments(?:\/([^/]+)\/preview)?$/);
+      const attachmentPath = url.pathname.match(/^\/api\/chats\/([^/]+)\/attachments(?:\/([^/]+)(\/preview)?)?$/);
       if (attachmentPath) {
         const agentId = url.searchParams.get('agent');
         if (req.method === 'POST' && !agentId) throw fail('Выберите участника для вложения');
@@ -276,7 +277,9 @@ export async function startServer({
           } else throw fail("Неподдерживаемый формат загрузки", "unsupported-media");
           return json(res, 200, { attachment });
         }
-        if (req.method === "GET" && attachmentPath[2]) {
+        if (req.method === "GET" && attachmentPath[2] && !attachmentPath[3])
+          return json(res, 200, { attachment: store.get(decodeURIComponent(attachmentPath[2])) });
+        if (req.method === "GET" && attachmentPath[2] && attachmentPath[3]) {
           const preview = store.preview(decodeURIComponent(attachmentPath[2]));
           res.writeHead(200, { "Content-Type": preview.mime, "Content-Length": preview.bytes.length,
             "Cache-Control": "no-store", "X-Content-Type-Options": "nosniff", "Content-Security-Policy": "default-src 'none'" });
@@ -410,8 +413,8 @@ export async function startServer({
           }),
         });
       if (projectPath && req.method === "DELETE") {
-        await manager.deleteProject(decodeURIComponent(projectPath[1]));
-        return json(res, 200, { ok: true });
+        const removed = await manager.deleteProject(decodeURIComponent(projectPath[1]));
+        return json(res, 200, { ok: true, removed });
       }
       const projectChats = url.pathname.match(
         /^\/api\/projects\/([^/]+)\/chats$/,
@@ -428,7 +431,7 @@ export async function startServer({
           chat: await manager.createChat(await body(req)),
         });
       const chatPath = url.pathname.match(
-        /^\/api\/chats\/([^/]+)(?:\/(start|stop))?$/,
+        /^\/api\/chats\/([^/]+)(?:\/(start|stop|retry-storage))?$/,
       );
       if (chatPath) {
         const chatId = decodeURIComponent(chatPath[1]),
@@ -438,8 +441,8 @@ export async function startServer({
             chat: await manager.updateChat(chatId, await body(req)),
           });
         if (!operation && req.method === "DELETE") {
-          await manager.deleteChat(chatId);
-          return json(res, 200, { ok: true });
+          const removed = await manager.deleteChat(chatId);
+          return json(res, 200, { ok: true, removed });
         }
         if (operation === "start" && req.method === "POST") {
           await body(req);
@@ -448,6 +451,10 @@ export async function startServer({
         if (operation === "stop" && req.method === "POST") {
           await body(req);
           return json(res, 200, { chat: await manager.stopChat(chatId) });
+        }
+        if (operation === "retry-storage" && req.method === "POST") {
+          await body(req);
+          return json(res, 200, { chat: await manager.retryStorage(chatId) });
         }
 
       }
@@ -547,7 +554,7 @@ export async function startServer({
   host = `127.0.0.1:${server.address().port}`;
   origin = `http://${host}`;
   if (publish) {
-    mkdirSync(home, { recursive: true });
+    mkdirSync(dirname(marker), { recursive: true });
     atomicJson(marker, {
       schema: 1,
       pid: process.pid,
@@ -590,7 +597,7 @@ export async function startServer({
 export async function findHost(home) {
   let info;
   try {
-    info = JSON.parse(readFileSync(join(resolve(home), "host.json"), "utf8"));
+    info = JSON.parse(readFileSync(homePaths(home).hostFile, "utf8"));
   } catch {
     return null;
   }

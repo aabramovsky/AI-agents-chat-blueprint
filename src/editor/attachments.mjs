@@ -1,9 +1,10 @@
-import { randomUUID, randomBytes, createHash, createHmac } from 'node:crypto';
-import { mkdir, open, writeFile } from 'node:fs/promises';
+import { randomUUID, randomBytes, createHash, createHmac, timingSafeEqual } from 'node:crypto';
+import { open, writeFile } from 'node:fs/promises';
 import { readFileSync, statSync, mkdirSync, writeFileSync, lstatSync, openSync, readSync, fstatSync, closeSync } from 'node:fs';
 import path from 'node:path';
 import { EditorError } from './storage.mjs';
 import { imageInfo, previewableImage } from './image-info.mjs';
+import { PATH_BUDGET, chatTail } from './layout.mjs';
 
 export const COPY_LIMIT = 20 * 1024 * 1024;
 export const IMAGE_LIMIT = 4 * 1024 * 1024;
@@ -13,7 +14,7 @@ const ID = /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}
 const fail = (code, message) => { throw new EditorError(code, message); };
 
 export function safeName(value) {
-  let name = String(value || 'file').split(/[\\/]/).at(-1).replace(/[<>:"|?*\x00-\x1f\x7f\u202a-\u202e\u2066-\u2069]/g, '_').replace(/[. ]+$/g, '').slice(0, 160);
+  let name = String(value || 'file').split(/[\\/]/).at(-1).replace(/[<>:"|?*\x00-\x1f\x7f\u202a-\u202e\u2066-\u2069]/g, '_').replace(/[. ]+$/g, '').slice(0, 255);
   if (!name || /^(con|prn|aux|nul|com\d|lpt\d)(\.|$)/i.test(name)) name = `file-${name || 'attachment'}`;
   return name;
 }
@@ -24,23 +25,78 @@ export function imageMime(bytes) {
 }
 
 export class AttachmentStore {
-  constructor(chatDir, agentId = null) {
-    this.root = path.join(chatDir, 'attachments');
-    this.records = path.join(chatDir, 'attachment-records');
-    this.agentId = agentId;
+  constructor(chatDir, agentId = null, { paths, chatId, generation = null, guard, ensureDirectory } = {}) {
+    if (!paths?.files || !paths?.records || !chatId) fail('invalid', 'Нужны каталоги вложений и идентификатор чата.');
+    this.chatDir = path.resolve(chatDir); this.chatId = chatId;
+    this.root = paths.files; this.records = paths.records;
+    this.agentId = agentId; this.generation = generation;
+    this.guardRoot = guard ?? (() => {
+      let descriptor;
+      try { descriptor = JSON.parse(readFileSync(path.join(this.chatDir, 'chat.json'), 'utf8')); }
+      catch { fail('storage-unavailable', 'Папка чата недоступна.'); }
+      if (descriptor.id !== this.chatId) fail('storage-unavailable', 'Папка относится к другому чату.');
+    });
+    this.ensureDirectory = ensureDirectory;
+    this.checkPath(this.root); this.checkPath(this.records);
   }
 
-  signingKey() {
-    mkdirSync(this.records, { recursive: true });
+  checkPath(file) {
+    const relative = path.relative(this.chatDir, path.resolve(file));
+    if (!relative || relative === '..' || relative.startsWith(`..${path.sep}`) || path.isAbsolute(relative))
+      fail('invalid', 'Путь вложения выходит за папку чата.');
+    let current = this.chatDir;
+    for (const part of relative.split(path.sep)) {
+      current = path.join(current, part);
+      try { if (lstatSync(current).isSymbolicLink()) fail('conflict', 'Путь вложения заменён ссылкой.'); }
+      catch (error) { if (error.code !== 'ENOENT') throw error; }
+    }
+    // Layout reserves this tail through both chat and project retirement.
+    if (process.platform === 'win32' && (file.length > PATH_BUDGET || relative.length + 1 > chatTail()))
+      fail('invalid', 'Путь вложения слишком длинный. Выберите более короткую папку данных.');
+    return file;
+  }
+
+  ensure(dir) {
+    this.guardRoot(); this.checkPath(dir);
+    const segments = path.relative(this.chatDir, dir).split(path.sep);
+    if (this.ensureDirectory) return this.ensureDirectory(...segments);
+    let current = this.chatDir;
+    for (const part of segments) {
+      current = path.join(current, part);
+      try { mkdirSync(current); } catch (error) { if (error.code !== 'EEXIST') throw error; }
+      if (!lstatSync(current).isDirectory()) fail('conflict', 'Каталог вложений повреждён.');
+    }
+  }
+
+  signingKey(create = false) {
+    this.guardRoot();
+    if (create) this.ensure(this.records);
     const file = path.join(this.records, '.key');
-    try { writeFileSync(file, randomBytes(32), { flag: 'wx', mode: 0o600 }); }
-    catch (error) { if (error.code !== 'EEXIST') throw error; }
-    return readFileSync(file);
+    this.checkPath(file);
+    if (create) {
+      try { writeFileSync(file, randomBytes(32), { flag: 'wx', mode: 0o600 }); }
+      catch (error) { if (error.code !== 'EEXIST') throw error; }
+    }
+    const key = readFileSync(file);
+    if (key.length !== 32) fail('conflict', 'Ключ записей вложений повреждён.');
+    return key;
   }
 
-  sign(data) { return createHmac('sha256', this.signingKey()).update(JSON.stringify(data)).digest('hex'); }
+  sign(data, create = false) { return createHmac('sha256', this.signingKey(create)).update(JSON.stringify(data)).digest('hex'); }
+
+  copyName(id, name) {
+    const available = process.platform === 'win32'
+      ? Math.min(PATH_BUDGET - this.root.length, chatTail() - (this.root.length - this.chatDir.length)) - 1 - id.length - 2
+      : 160;
+    if (available < 1) fail('invalid', 'Путь вложения слишком длинный. Выберите более короткую папку данных.');
+    let short = '';
+    for (const letter of name) { if (short.length + letter.length > available) break; short += letter; }
+    short = short.replace(/[. ]+$/g, '') || 'f';
+    return `${id}--${short}`;
+  }
 
   async add({ path: source = null, name = null, bytes = null } = {}) {
+    this.guardRoot();
     let size, data = bytes;
     if (source !== null) {
       if (typeof source !== 'string' || !path.isAbsolute(source) || /[\x00-\x1f]/.test(source) || /^\\\\[.?]\\/.test(source))
@@ -65,44 +121,52 @@ export class AttachmentStore {
       if (size > COPY_LIMIT) fail('too-large', 'Файл больше 20 МБ. Перетащите его из Проводника в окно приложения, чтобы передать путь');
     }
     const id = randomUUID();
-    const scope = createHash('sha256').update(this.agentId ?? 'unassigned').digest('hex').slice(0, 24);
-    const folder = path.join(this.root, scope, id);
     const filename = safeName(name);
-    await mkdir(folder, { recursive: true });
     const mime = data ? imageMime(data) : null;
     const dimensionsOK = data && previewableImage(data);
     const mode = data ? mime && size <= IMAGE_LIMIT && dimensionsOK ? 'image' : 'copy' : 'reference';
-    const file = data ? path.join(folder, filename.toLowerCase() === 'attachment.json' ? 'file-attachment.json' : filename) : path.resolve(source);
-    if (data) await writeFile(file, data, { flag: 'wx' });
-    const attachment = { id, agentId: this.agentId, name: filename, size, path: file, mode, mime,
+    const file = data ? this.checkPath(path.join(this.root, this.copyName(id, filename))) : path.resolve(source);
+    const recordFile = this.checkPath(path.join(this.records, `${id}.json`));
+    if (data) { this.ensure(this.root); this.guardRoot(); await writeFile(file, data, { flag: 'wx' }); }
+    this.guardRoot();
+    const attachment = { schema: 1, id, chatId: this.chatId, agentId: this.agentId, generation: this.generation,
+      name: filename, size, path: data ? path.relative(this.chatDir, file).split(path.sep).join('/') : file, mode, mime,
       sha256: data ? createHash('sha256').update(data).digest('hex') : null, createdAt: new Date().toISOString() };
-    const record = { attachment, signature: this.sign(attachment) };
-    await writeFile(path.join(this.records, `${id}.json`), JSON.stringify(record), { flag: 'wx', mode: 0o600 });
-    return attachment;
+    const record = { attachment, signature: this.sign(attachment, true) };
+    this.guardRoot();
+    await writeFile(recordFile, JSON.stringify(record), { flag: 'wx', mode: 0o600 });
+    return { ...attachment, path: file };
   }
 
   get(id) {
     if (typeof id !== 'string' || !ID.test(id)) fail('invalid', 'Неверный идентификатор вложения');
+    this.guardRoot();
     let attachment;
     try {
-      const record = JSON.parse(readFileSync(path.join(this.records, `${id}.json`), 'utf8'));
-      if (record.signature !== this.sign(record.attachment)) fail('conflict', 'Запись вложения изменилась. Прикрепите файл заново');
+      const record = JSON.parse(readFileSync(this.checkPath(path.join(this.records, `${id}.json`)), 'utf8'));
+      const expected = Buffer.from(this.sign(record.attachment), 'hex');
+      const signature = typeof record.signature === 'string' && /^[a-f0-9]{64}$/.test(record.signature) ? Buffer.from(record.signature, 'hex') : Buffer.alloc(0);
+      if (expected.length !== signature.length || !timingSafeEqual(expected, signature)) fail('conflict', 'Запись вложения изменилась. Прикрепите файл заново');
       attachment = record.attachment;
     } catch (error) {
       if (error.code !== 'ENOENT') throw error;
-      // Old records are used only for bounded historical previews, never as new owner input.
-      try { attachment = { ...JSON.parse(readFileSync(path.join(this.root, id, 'attachment.json'), 'utf8')), legacy: true }; }
-      catch { fail('not-found', 'Вложение не найдено в этом чате'); }
+      fail('not-found', 'Вложение не найдено в этом чате');
     }
-    if (attachment.id !== id) fail('invalid', 'Повреждена запись вложения');
-    if (!attachment.legacy && this.agentId !== null && attachment.agentId !== this.agentId) fail('invalid', 'Вложение принадлежит другому участнику. Прикрепите файл в нужной вкладке');
-    const scope = createHash('sha256').update(attachment.agentId ?? 'unassigned').digest('hex').slice(0, 24);
-    const folder = attachment.legacy ? path.join(this.root, id) : path.join(this.root, scope, id);
-    if (attachment.mode !== 'reference' && path.dirname(attachment.path) !== folder) fail('invalid', 'Повреждён путь вложения');
-    return attachment;
+    if (attachment.schema !== 1 || attachment.id !== id || attachment.chatId !== this.chatId || !['copy', 'image', 'reference'].includes(attachment.mode)) fail('invalid', 'Повреждена запись вложения');
+    if (this.agentId !== null && (attachment.agentId !== this.agentId || this.generation !== null && attachment.generation !== this.generation))
+      fail('invalid', 'Вложение принадлежит другому участнику. Прикрепите файл в нужной вкладке');
+    if (attachment.mode === 'reference') {
+      if (!path.isAbsolute(attachment.path)) fail('invalid', 'Повреждён внешний путь вложения');
+      return attachment;
+    }
+    if (typeof attachment.path !== 'string' || path.isAbsolute(attachment.path) || attachment.path.split(/[\\/]/).includes('..')) fail('invalid', 'Повреждён путь вложения');
+    const file = this.checkPath(path.resolve(this.chatDir, attachment.path));
+    if (path.dirname(file) !== this.root || !path.basename(file).startsWith(`${id}--`)) fail('invalid', 'Повреждён путь вложения');
+    return { ...attachment, path: file };
   }
 
   readCopy(attachment) {
+    this.guardRoot(); this.checkPath(attachment.path);
     const file = attachment.path;
     if (lstatSync(file).isSymbolicLink() || lstatSync(path.dirname(file)).isSymbolicLink()) fail('conflict', 'Копия вложения заменена ссылкой');
     const fd = openSync(file, 'r');
@@ -113,7 +177,7 @@ export class AttachmentStore {
       let count = 0;
       while (count < buffer.length) { const n = readSync(fd, buffer, count, buffer.length - count, count); if (!n) break; count += n; }
       const bytes = buffer.subarray(0, count);
-      if (bytes.length !== info.size || (!attachment.legacy && createHash('sha256').update(bytes).digest('hex') !== attachment.sha256))
+      if (bytes.length !== info.size || createHash('sha256').update(bytes).digest('hex') !== attachment.sha256)
         fail('conflict', `Копия вложения изменилась: ${attachment.name}`);
       return bytes;
     } finally { closeSync(fd); }
@@ -124,7 +188,6 @@ export class AttachmentStore {
     const attachments = ids.map(id => this.get(id));
     let imagesSize = 0;
     for (const attachment of attachments) {
-      if (attachment.legacy) fail('conflict', 'Это вложение из прежней версии. Для новой отправки прикрепите файл заново');
       let info;
       try { info = statSync(attachment.path); } catch { fail('not-found', `Файл недоступен: ${attachment.name}. Прикрепите его заново`); }
       if (!info.isFile()) fail('invalid', `Это не файл: ${attachment.name}`);

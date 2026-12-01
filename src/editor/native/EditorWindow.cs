@@ -16,16 +16,18 @@ internal sealed class EditorWindow : Form
     private readonly Uri entry;
     private readonly string dataDirectory;
     private readonly string readyFile;
+    private readonly string clipboardDirectory;
     private readonly NotifyIcon tray = new NotifyIcon();
     private readonly ContextMenuStrip trayMenu = new ContextMenuStrip();
     private readonly HashSet<string> clipboardFiles = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
     private bool folderPickerOpen;
 
-    public EditorWindow(Uri url, string data, string ready)
+    public EditorWindow(Uri url, string data, string ready, string clipboard)
     {
         entry = url;
         dataDirectory = data;
         readyFile = ready;
+        clipboardDirectory = clipboard;
         Text = "Agents Chat — редактор чатов";
         ClientSize = new Size(1280, 820);
         MinimumSize = new Size(760, 560);
@@ -210,7 +212,7 @@ internal sealed class EditorWindow : Form
             using (var image = Clipboard.GetImage()) {
                 if (image == null) throw new InvalidOperationException("Не удалось прочитать изображение.");
                 if ((long)image.Width * image.Height > 100000000) throw new InvalidOperationException("Изображение слишком большое. Сохраните его в файл и прикрепите по пути.");
-                var folder = Path.Combine(Path.GetDirectoryName(dataDirectory), "clipboard");
+                var folder = clipboardDirectory;
                 Directory.CreateDirectory(folder);
                 var file = Path.Combine(folder, "Скриншот-" + DateTime.Now.ToString("yyyyMMdd-HHmmss") + "-" + Guid.NewGuid().ToString("N") + ".png");
                 image.Save(file, System.Drawing.Imaging.ImageFormat.Png);
@@ -237,12 +239,12 @@ internal sealed class EditorWindow : Form
         if (args.Length == 2 && (args[0] == "--open-web" || args[0] == "--reveal"))
             return DesktopLinks.Open(args[0], args[1]);
         Uri url;
-        if (args.Length != 3 || !Uri.TryCreate(args[0], UriKind.Absolute, out url) ||
+        if (args.Length != 4 || !Uri.TryCreate(args[0], UriKind.Absolute, out url) ||
             url.Scheme != "http" || url.Host != "127.0.0.1" || url.UserInfo.Length != 0) return 2;
         Directory.CreateDirectory(args[1]);
         Application.EnableVisualStyles();
         Application.SetCompatibleTextRenderingDefault(false);
-        Application.Run(new EditorWindow(url, args[1], args[2]));
+        Application.Run(new EditorWindow(url, args[1], args[2], args[3]));
         return 0;
     }
 }

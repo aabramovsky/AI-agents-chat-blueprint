@@ -50,13 +50,13 @@ test('attachments persist in journal and provider input; queued missing referenc
   const store = s.manager.attachments(chat.id, 'lead');
   const file = await store.add({ name: 'notes.txt', bytes: Buffer.from('retained') });
   await s.manager.startChat(chat.id);
-  assert.deepEqual(s.manager.agentRuntime(chat.id, 'lead').session.options.addDirs, [s.folders[1]], 'attachments must not become writable project roots');
+  assert.deepEqual(s.manager.agentRuntime(chat.id, 'lead').session.options.addDirs, [s.folders[1], chat.store], 'only this conversation is granted in addition to project roots');
   assert.throws(() => s.manager.sendInput(chat.id, 'worker', { attachments: [file.id] }), /другому участнику/);
   s.manager.sendInput(chat.id, 'lead', { attachments: [file.id] });
   await s.idle(chat.id, 'lead');
   assert.ok(s.texts(chat.id, 'lead').at(-1).includes(JSON.stringify(file.path)));
   const input = s.log(chat.id, 'lead').find(e => e.type === 'input' && e.data.attachments);
-  assert.deepEqual(input.data.attachments, [file]);
+  assert.deepEqual(input.data.attachments, [{ id: file.id, name: file.name, size: file.size, mode: file.mode, mime: file.mime }]);
   const bigPath = path.join(s.root, 'large.bin'), fd = openSync(bigPath, 'w'); ftruncateSync(fd, 21 * 1024 * 1024); closeSync(fd);
   const big = await store.add({ path: bigPath });
   s.manager.sendInput(chat.id, 'lead', { text: '/hold' });
@@ -95,7 +95,7 @@ test('permission changes persist per participant across stop/resume, with the sa
   assert.deepEqual(view().agents.map(a => a.session.id), before);
   assert.equal(view().agents[0].permissionState.effective, 'full');
   assert.equal(view().agents[1].permissions, 'full');
-  assert.equal(JSON.parse(readFileSync(path.join(s.home, 'catalog.json'), 'utf8')).chats[0].agents[0].permissions, 'full');
+  assert.equal(JSON.parse(readFileSync(path.join(s.manager.storage.chatDir(chat.id), 'chat.json'), 'utf8')).agents[0].permissions, 'full');
 });
 
 test('permission update queues input, rejects concurrent changes, and does not persist a refused mode', async t => {
@@ -170,7 +170,7 @@ test('validation: ids, coordinator, provider, folders, and what a running chat r
   await s.manager.stopChat(chat.id);
   s.manager.deleteChat(chat.id);
   s.manager.deleteProject(project.id);
-  assert.deepEqual(s.manager.snapshot(), { schema: 1, projects: [], chats: [] });
+  assert.deepEqual(s.manager.snapshot(), { schema: 1, projects: [], chats: [], problems: [] });
 });
 
 test('discovery lists the provider with its models and remembers the executable', async t => {
@@ -179,7 +179,7 @@ test('discovery lists the provider with its models and remembers the executable'
   assert.equal(fake.ok, true);
   assert.deepEqual(fake.models.map(m => [m.id, m.efforts.length, m.isDefault]), [['large', 2, true], ['small', 0, false]]);
   assert.deepEqual(fake.permissions, ['full', 'edits', 'ask']);
-  assert.equal(JSON.parse(readFileSync(path.join(s.home, 'catalog.json'), 'utf8')).settings.executables.fake.source, 'detected');
+  assert.equal(JSON.parse(readFileSync(path.join(s.home, 'config', 'settings.json'), 'utf8')).executables.fake.source, 'detected');
 });
 
 test('an explicit executable is passed to the driver as such and survives a restart; null returns to detection', async t => {
@@ -223,19 +223,22 @@ test('editing a stopped team: an agent that keeps its id and provider keeps its 
     { id: 'lead', provider: 'other', model: 'large' },                                                   // another provider
     { id: 'fresh', provider: 'fake', model: 'small' }] });                                                // new; `extra` is gone
   assert.equal(edited.name, 'Чат, второй состав');
-  assert.deepEqual(edited.agents.map(a => [a.id, a.coordinator, a.session?.id ?? null]), [['worker', true, sessions.worker], ['lead', false, null], ['fresh', false, null]]);
+  assert.deepEqual(edited.agents.map(a => [a.id, a.coordinator, a.session?.id ?? null]), [['worker', true, sessions.worker], ['lead', false, sessions.lead], ['fresh', false, null]]);
   assert.throws(() => manager.history(chat.id, 'extra'), error => error.code === 'not-found');
   assert.ok(manager.history(chat.id, 'worker').events.length > 0, 'the journal of a kept agent is still there');
   await manager.startChat(chat.id);
+  assert.equal(manager.snapshot().chats[0].agents.find(a => a.id === 'lead').state, 'needs-recovery');
+  await manager.recover(chat.id, 'lead');
   const after = Object.fromEntries(manager.snapshot().chats[0].agents.map(a => [a.id, [a.session.origin, a.session.id === sessions[a.id]]]));
-  assert.deepEqual(after, { worker: ['resumed', true], lead: ['new', false], fresh: ['new', false] });
+  assert.deepEqual(after, { worker: ['resumed', true], lead: ['recovered', false], fresh: ['new', false] });
   await manager.stopChat(chat.id);
 
   const store = manager.snapshot().chats[0].store;
-  manager.deleteChat(chat.id);
+  const removed = manager.deleteChat(chat.id);
   assert.deepEqual(manager.snapshot().chats, []);
-  assert.equal(existsSync(path.join(store, 'store.git')), true, 'deleting the editor record never deletes the messages');
-  assert.equal(existsSync(path.join(root, 'data', 'chats', chat.id, 'journal')), false);
+  assert.equal(existsSync(store), false);
+  assert.equal(existsSync(path.join(removed.path, 'conversation', 'store.git')), true, 'removed folders retain the messages');
+  assert.equal(existsSync(path.join(removed.path, 'sessions', 'journal', 'worker.ndjson')), true);
 });
 
 test('starting a chat opens the sessions, sends the entry prompt and journals the turn', async t => {
@@ -525,7 +528,8 @@ test('the conversation view keeps every text of a page when its cache of texts i
   const dir = scratch('achat-editor');
   t.after(() => cleanup(dir));
   const root = path.join(dir, 'store');
-  core.open(root);
+  mkdirSync(root);
+  core.create(root, { chatId: 'test-conversation' });
   for (const id of ['lead', 'worker']) core.join(root, { id, role: `Участник ${id}`, harness: 'editor:fake' });
   const ctx = openChat(root);
   for (let i = 1; i <= 7; i++) send(ctx, { me: 'lead', to: ['worker'], thread: 'work/plan', type: 'note', body: `Текст ${i}.` });

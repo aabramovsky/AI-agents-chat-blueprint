@@ -10,6 +10,7 @@ import {
 } from "node:fs";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
+import { homePaths } from "../layout.mjs";
 
 const HERE = dirname(fileURLToPath(import.meta.url));
 export async function openSystemLink(home, link) {
@@ -48,7 +49,7 @@ export async function prepareDesktop(home) {
     hash.update(bytes);
   }
   const key = hash.digest("hex").slice(0, 20);
-  const builds = join(home, "desktop"),
+  const builds = homePaths(home).desktopDir,
     target = join(builds, key),
     executable = join(target, "AgentsChat.exe");
   if (existsSync(executable)) return executable;
@@ -113,19 +114,20 @@ export async function prepareDesktop(home) {
 }
 
 export async function openDesktop(url, home) {
+  const paths = homePaths(home);
   const executable = await prepareDesktop(home);
   const ready = join(
-    home,
-    "desktop",
+    paths.windowsDir,
     `window-${process.pid}-${randomBytes(6).toString("hex")}.status`,
   );
-  const profile = join(home, "webview2");
+  const profile = paths.webviewDir;
+  mkdirSync(paths.windowsDir, { recursive: true });
   let failed = null,
     exited = false;
   const env = { ...process.env };
   for (const key of Object.keys(env))
     if (key.toUpperCase().startsWith("WEBVIEW2_")) delete env[key];
-  const child = spawn(executable, [url, profile, ready], {
+  const child = spawn(executable, [url, profile, ready, paths.clipboardDir], {
     cwd: dirname(executable),
     env,
     detached: true,
