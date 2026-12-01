@@ -12,9 +12,10 @@ const archive = process.env.ACHAT_NODE_ARCHIVE ?? '';
 const scratch = process.env.ACHAT_TEST_TMP ?? tmpdir();
 const sha = data => createHash('sha256').update(data).digest('hex');
 
-function fixture(root, version, marker) {
+function fixture(root, version, marker, { editor = false } = {}) {
   const pkg = join(root, `package-${version}`); mkdirSync(pkg, { recursive: true });
   const paths = ['install.ps1', 'runtime-lock.json', 'bootstrap/install.mjs', 'bootstrap/chat.ps1', 'bootstrap/chat.cmd', 'bootstrap/chat.sh'];
+  if (editor) paths.push('bootstrap/editor.cmd', 'bootstrap/editor.sh');
   for (const file of paths) { mkdirSync(dirname(join(pkg, file)), { recursive: true }); copyFileSync(join(source, file), join(pkg, file)); }
   mkdirSync(join(pkg, 'src/cli'), { recursive: true });
   writeFileSync(join(pkg, 'src/cli/achat.mjs'), `console.log(JSON.stringify({fixture:${JSON.stringify(marker)},version:process.version,args:process.argv.slice(2),nodeOptions:process.env.NODE_OPTIONS??null}));`);
@@ -44,11 +45,15 @@ test('offline Windows bootstrap: spaces/Unicode, polluted Node env, update/rollb
   assert.equal(value.fixture, 'one'); assert.equal(value.nodeOptions, null); assert.equal(value.version, 'v24.22.3');
   assert.ok(value.args.includes('value with spaces')); assert.ok(value.args.includes(target));
   writeFileSync(join(target, '.local', 'receipt-kept.txt'), 'keep');
-  const p2 = fixture(root, '0.1.1', 'two');
+  const p2 = fixture(root, '0.1.1', 'two', { editor: true });
   result = setup(p2); assert.equal(result.status, 0, result.stderr + result.stdout);
   assert.equal(JSON.parse(launch().stdout).fixture, 'two');
+  assert.ok(existsSync(join(target, 'editor.cmd')));
+  assert.ok(existsSync(join(target, 'editor.sh')));
   result = ps(['-File', join(p2, 'install.ps1'), '-Target', target, '-Rollback']);
   assert.equal(result.status, 0, result.stderr); assert.equal(JSON.parse(launch().stdout).fixture, 'one');
+  assert.equal(existsSync(join(target, 'editor.cmd')), false);
+  assert.equal(existsSync(join(target, 'editor.sh')), false);
   assert.equal(readFileSync(join(target, '.local', 'receipt-kept.txt'), 'utf8'), 'keep');
   const before = readFileSync(join(target, '.local', 'installation.json'), 'utf8');
   writeFileSync(join(p2, 'src/cli/achat.mjs'), 'tampered');

@@ -1,0 +1,388 @@
+import test from "node:test";
+import assert from "node:assert/strict";
+import { EventEmitter } from "node:events";
+import { request as httpRequest } from "node:http";
+import { mkdtempSync, readFileSync, rmSync } from "node:fs";
+import { join } from "node:path";
+import { tmpdir } from "node:os";
+import { startServer, findHost } from "../../src/editor/server.mjs";
+import { AttachmentStore } from "../../src/editor/attachments.mjs";
+
+async function setup(t, options = {}) {
+  const home = mkdtempSync(
+    join(
+      process.env.ACHAT_TEST_TMP ||
+        tmpdir(),
+      "editor-http-",
+    ),
+  );
+  const log = [];
+  const manager = {
+    events: new EventEmitter(),
+    calls: [],
+    attachments: chat => new AttachmentStore(join(home, chat)),
+    snapshot: () => ({
+      schema: 1,
+      projects: [{ id: "project-one", paths: [home] }],
+      chats: [{ id: "chat-one", projectId: "project-one", agents: [{ id: "a" }, { id: "b" }] }],
+    }),
+    discover: async () => [{ id: "test", ok: true, models: [] }],
+    history(chat, agent, { after = 0, limit = 500, tail } = {}) {
+      const all = log.filter((e) => e.chatId === chat && e.agentId === agent);
+      return {
+        events: tail
+          ? all.slice(-tail)
+          : all.filter((e) => e.seq > after).slice(0, limit),
+        last: all.at(-1)?.seq || 0,
+      };
+    },
+    sendInput: async (...args) => {
+      manager.calls.push(args);
+      return { inputId: "input" };
+    },
+    resolveApproval: async (...args) => {
+      manager.calls.push(args);
+    },
+    setPermissions: async (...args) => { manager.calls.push(args); return { id: args[0] }; },
+    close: async ({ stopAgents } = {}) => {
+      manager.calls.push(["close", stopAgents]);
+    },
+  };
+  const host = await startServer({
+    home,
+    manager,
+    folderPicker: async () => "P:/project",
+    ...options,
+  });
+  t.after(async () => {
+    await host.close();
+    rmSync(home, { recursive: true, force: true });
+  });
+  const key = new URLSearchParams(new URL(host.url).hash.slice(1)).get("key");
+  const request = (path, method = "GET", body, headers = {}) =>
+    fetch(host.origin + path, {
+      method,
+      headers: {
+        ...(body !== undefined ? { "content-type": "application/json" } : {}),
+        ...headers,
+      },
+      body: body === undefined ? undefined : JSON.stringify(body),
+    });
+  const auth = await request("/api/auth", "POST", { key });
+  assert.equal(auth.status, 200);
+  const cookie = auth.headers.get("set-cookie").split(";")[0];
+  const api = (path, method = "GET", body, headers = {}) =>
+    request(path, method, body, { cookie, ...headers });
+  return { home, manager, host, log, request, api, key, cookie };
+}
+
+test("HTTP: authenticated attachment upload, raster preview, isolation and HTML kept as a file", async t => {
+  const x = await setup(t), endpoint = '/api/chats/chat-one/attachments';
+  const upload = (name, bytes, cookie = x.cookie, extra = {}) => fetch(x.host.origin + endpoint, {
+    method: 'POST', headers: { cookie, 'content-type': 'application/octet-stream', 'x-attachment-name': encodeURIComponent(name), ...extra }, body: bytes,
+  });
+  assert.equal((await upload('x', 'x', '')).status, 401);
+  assert.equal((await upload('x', 'x', x.cookie, { origin: 'https://example.org' })).status, 403);
+  const png = Buffer.from('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVQIHWP4z8DwHwAFgAI/ScLttAAAAABJRU5ErkJggg==', 'base64');
+  const { attachment } = await (await upload('скрин (1).png', png)).json();
+  assert.equal(attachment.name, 'скрин (1).png'); assert.equal(attachment.mode, 'image');
+  const preview = `${endpoint}/${attachment.id}/preview`;
+  assert.equal((await x.request(preview)).status, 401);
+  const response = await x.api(preview);
+  assert.equal(response.headers.get('content-type'), 'image/png');
+  assert.deepEqual(Buffer.from(await response.arrayBuffer()), png);
+  assert.equal((await x.api(`/api/chats/chat-two/attachments/${attachment.id}/preview`)).status, 404);
+  const html = (await (await upload('page.html', '<script>alert(1)</script>')).json()).attachment;
+  assert.equal(html.mode, 'copy'); assert.equal((await x.api(`${endpoint}/${html.id}/preview`)).status, 400);
+  assert.equal((await x.api(endpoint, 'POST', { path: '../relative' })).status, 400);
+});
+
+test("HTTP: one-use window key, HttpOnly cookie, cross-origin and host boundary", async (t) => {
+  const x = await setup(t);
+  assert.equal((await x.request("/api/state")).status, 401);
+  assert.equal(
+    (await x.request("/api/auth", "POST", { key: x.key })).status,
+    401,
+  );
+  assert.equal((await x.api("/api/state")).status, 200);
+  assert.equal(
+    (
+      await x.api("/api/state", "GET", undefined, {
+        origin: "https://outside.example",
+      })
+    ).status,
+    403,
+  );
+  const badHost = await new Promise((ok, reject) => {
+    const req = httpRequest(
+      x.host.origin + "/api/state",
+      { headers: { host: "outside.example", cookie: x.cookie } },
+      (res) => {
+        res.resume();
+        ok(res.statusCode);
+      },
+    );
+    req.on("error", reject);
+    req.end();
+  });
+  assert.equal(badHost, 403);
+  assert.equal(
+    (
+      await x.api("/api/state", "GET", undefined, {
+        "sec-fetch-site": "cross-site",
+      })
+    ).status,
+    403,
+  );
+  const minted = await findHost(x.home);
+  assert.equal(minted.port, x.host.port);
+  const key = new URLSearchParams(new URL(minted.url).hash.slice(1)).get("key");
+  const auth = await x.request("/api/auth", "POST", { key });
+  assert.match(auth.headers.get("set-cookie"), /HttpOnly; SameSite=Strict/);
+  assert.equal((await x.request("/control/open", "POST", {})).status, 401);
+  assert.equal((await x.request("/app.js")).status, 200);
+  const bridge = await x.request("/desktop.js");
+  assert.equal(bridge.status, 200);
+  assert.match(bridge.headers.get("content-type"), /text\/javascript/);
+  assert.match(await bridge.text(), /export function revealInDesktop/);
+  const icon = await x.request("/favicon.ico");
+  assert.equal(icon.status, 200);
+  assert.equal(icon.headers.get("content-type"), "image/vnd.microsoft.icon");
+  assert.deepEqual(
+    Buffer.from(await icon.arrayBuffer()),
+    readFileSync(new URL("../../src/editor/ui/icon.ico", import.meta.url)),
+  );
+  for (const path of ["/icon.svg", "/icon-small.svg"]) {
+    const svg = await x.request(path);
+    assert.equal(svg.status, 200);
+    assert.equal(svg.headers.get("content-type"), "image/svg+xml");
+    assert.match(await svg.text(), /<svg/);
+  }
+  assert.match(
+    (await x.request("/")).headers.get("content-security-policy"),
+    /script-src 'self'/,
+  );
+});
+
+test("HTTP: links require local authentication, resolve against the chat, and reveal without executing files", async (t) => {
+  const opened = [];
+  const x = await setup(t, { linkOpener: async link => opened.push(link) });
+  const web = { target: "https://example.org/a?b=1&c=2", action: "browser" };
+  assert.equal((await x.request("/api/links/open", "POST", web)).status, 401);
+  assert.equal((await x.api("/api/links/open", "POST", web, { origin: "https://outside.example" })).status, 403);
+  assert.equal(opened.length, 0);
+  const file = { target: "host.json", chatId: "chat-one", agentId: "a" };
+  const resolved = await (await x.api("/api/links/resolve", "POST", file)).json();
+  assert.equal(resolved.path, join(x.home, "host.json"));
+  assert.equal(resolved.exists, true);
+  assert.equal(opened.length, 0); // Viewing a path never launches anything.
+  assert.equal((await x.api("/api/links/open", "POST", { ...file, action: "browser" })).status, 400);
+  assert.equal((await x.api("/api/links/open", "POST", { ...web, action: "reveal" })).status, 400);
+  assert.equal((await x.api("/api/links/open", "POST", { ...file, action: "reveal" })).status, 200);
+  assert.equal(opened[0].physicalPath, resolved.physicalPath);
+  assert.equal((await x.api("/api/links/open", "POST", web)).status, 200);
+  assert.equal(opened[1].target, web.target);
+  for (const target of ["javascript:alert(1)", "data:text/html,hello", "shell:AppsFolder", "ms-settings:privacy", "https://user:pass@example.org/"]) {
+    assert.equal((await x.api("/api/links/open", "POST", { target, action: "browser" })).status, 400, target);
+  }
+  assert.equal((await x.api("/api/links/open", "POST", { ...file, target: "absent.txt", action: "reveal" })).status, 404);
+  assert.equal((await x.api("/api/links/resolve", "POST", { ...file, chatId: "missing" })).status, 400);
+  if (process.platform === "win32") {
+    const unc = { target: "\\\\example.invalid\\share\\report.txt", action: "reveal" };
+    const preview = await (await x.api("/api/links/resolve", "POST", unc)).json();
+    assert.equal(preview.requiresNetworkCheck, true);
+    assert.equal(preview.exists, null);
+    assert.equal((await x.api("/api/links/open", "POST", unc)).status, 409);
+  }
+  assert.equal(opened.length, 2);
+  assert.equal((await x.request("/links.js")).status, 200);
+});
+
+test("HTTP: permission switches are authenticated and target only the named participant", async t => {
+  const s = await setup(t);
+  const route = '/api/chats/chat-one/agents/b/permissions';
+  assert.equal((await s.request(route, 'POST', { permissions: 'manual' })).status, 401);
+  assert.equal((await s.api(route, 'POST', { permissions: 'manual' })).status, 200);
+  assert.deepEqual(s.manager.calls, [['chat-one', 'b', { permissions: 'manual' }]]);
+  const module = await s.request('/permission-modes.js');
+  assert.equal(module.status, 200);
+  assert.match(await module.text(), /canonicalPermission/);
+});
+
+test("HTTP: validated JSON routes preserve text and dispatch approval to its participant", async (t) => {
+  const x = await setup(t);
+  const input = "/api/chats/chat-one/agents/a/input";
+  const text = "Первая строка\nВторая строка «текст» <script>alert(1)</script>";
+  assert.equal(
+    (await x.api(input, "POST", { text, whenBusy: "queue" })).status,
+    200,
+  );
+  assert.deepEqual(x.manager.calls[0], [
+    "chat-one",
+    "a",
+    { text, whenBusy: "queue" },
+  ]);
+  await x.api("/api/chats/chat-one/agents/a/decision", "POST", {
+    id: "approve-1",
+    decision: "deny",
+  });
+  assert.deepEqual(x.manager.calls[1], [
+    "chat-one",
+    "a",
+    "approve-1",
+    { decision: "deny" },
+  ]);
+  assert.equal(
+    (await x.api(input, "POST", { text }, { "content-type": "text/plain" }))
+      .status,
+    415,
+  );
+  assert.equal((await x.api(input, "POST", [])).status, 400);
+  assert.equal(
+    (await x.api(input, "POST", { text: "x".repeat(1024 * 1024) })).status,
+    413,
+  );
+  assert.equal((await x.api("/api/chats/unknown/events")).status, 404);
+  assert.equal((await x.api("/api/chats/%FF/start", "POST", {})).status, 400);
+  assert.deepEqual(await (await x.api("/api/pick-folder", "POST", {})).json(), {
+    path: "P:/project",
+  });
+});
+
+function event(agentId, seq, data = {}) {
+  return {
+    chatId: "chat-one",
+    agentId,
+    seq,
+    at: "2026-11-30T17:00:00Z",
+    type: "text",
+    data,
+  };
+}
+async function readUntil(reader, condition) {
+  let result = "";
+  while (!condition(result)) {
+    const part = await Promise.race([
+      reader.read(),
+      new Promise((_, reject) => {
+        const timer = setTimeout(() => reject(new Error("SSE timeout")), 3000);
+        timer.unref();
+      }),
+    ]);
+    if (part.done) throw new Error("SSE closed too early");
+    result += new TextDecoder().decode(part.value);
+  }
+  return result;
+}
+
+test("HTTP: one SSE replays per-agent cursors, carries deltas and cleans listeners on disconnect", async (t) => {
+  const x = await setup(t);
+  x.log.push(event("a", 1), event("a", 2), event("b", 1), event("b", 2));
+  const abort = new AbortController();
+  const response = await fetch(x.host.origin + "/api/events?chat=chat-one", {
+    headers: { cookie: x.cookie, "Last-Event-ID": "a:1,b:1" },
+    signal: abort.signal,
+  });
+  assert.equal(response.status, 200);
+  const reader = response.body.getReader();
+  const initial = await readUntil(reader, (s) => s.includes("event: state"));
+  assert.equal((initial.match(/event: agent/g) || []).length, 2);
+  assert.match(initial, /id: a:2,b:2/);
+  assert.doesNotMatch(initial, /"seq":1[,}]/);
+  x.manager.events.emit("event", event("b", null, { delta: "streaming" }));
+  const delta = await readUntil(reader, (s) => s.includes("streaming"));
+  assert.doesNotMatch(delta, /^id:/m);
+  // User input is usable while the stream stays open.
+  assert.equal(
+    (
+      await x.api("/api/chats/chat-one/agents/a/input", "POST", {
+        text: "hello",
+      })
+    ).status,
+    200,
+  );
+  abort.abort();
+  await reader.cancel().catch(() => {});
+  for (let i = 0; i < 20 && x.manager.events.listenerCount("event"); i++)
+    await new Promise((r) => setTimeout(r, 10));
+  assert.equal(x.manager.events.listenerCount("event"), 0);
+  assert.equal(x.manager.events.listenerCount("state"), 0);
+  assert.equal(
+    (await x.api("/api/events?chat=chat-one&after=alien:5")).status,
+    400,
+  );
+});
+
+test("HTTP: history pagination does not skip after the first thousand events", async (t) => {
+  const x = await setup(t);
+  for (let i = 1; i <= 2301; i++) x.log.push(event("a", i));
+  const abort = new AbortController();
+  const response = await fetch(x.host.origin + "/api/events?chat=chat-one&after=a:0,b:0", {
+    headers: { cookie: x.cookie }, signal: abort.signal,
+  });
+  const reader = response.body.getReader();
+  const initial = await readUntil(reader, (s) => s.includes("event: state"));
+  assert.equal((initial.match(/event: agent/g) || []).length, 2301);
+  assert.match(initial, /id: a:2301,b:0/);
+  abort.abort();
+  await reader.cancel().catch(() => {});
+});
+
+test("HTTP: live events emitted during replay appear once and initial history is bounded", async (t) => {
+  const x = await setup(t);
+  for (let i = 1; i <= 230; i++) x.log.push(event("a", i));
+  const history = x.manager.history;
+  x.manager.history = (...args) => {
+    const result = history(...args);
+    if (args[1] === "a") x.manager.events.emit("event", event("a", 230));
+    return result;
+  };
+  const abort = new AbortController();
+  const response = await fetch(x.host.origin + "/api/events?chat=chat-one", {
+    headers: { cookie: x.cookie },
+    signal: abort.signal,
+  });
+  const reader = response.body.getReader();
+  const initial = await readUntil(reader, (s) => s.includes("event: state"));
+  assert.equal((initial.match(/event: agent/g) || []).length, 200);
+  abort.abort();
+  await reader.cancel().catch(() => {});
+});
+
+test("HTTP: closing a window leaves the manager running; explicit shutdown stops it", async (t) => {
+  const x = await setup(t);
+  await x.api("/api/state");
+  assert.equal(x.manager.calls.length, 0);
+  assert.equal(
+    (await x.api("/api/shutdown", "POST", { stopAgents: true })).status,
+    200,
+  );
+  for (let i = 0; i < 20; i++) {
+    try {
+      readFileSync(join(x.home, "host.json"));
+    } catch {
+      break;
+    }
+    await new Promise((r) => setTimeout(r, 10));
+  }
+  assert.deepEqual(x.manager.calls, [["close", true]]);
+  assert.equal(await findHost(x.home), null);
+});
+
+test("HTTP: delivery is an authenticated read-only view with a bounded message count", async (t) => {
+  const x = await setup(t);
+  const result = { chatId: "chat-one", total: 1, messages: [{
+    id: "message-1", from: "a", to: ["b"], text: "<script>not markup</script>",
+    recipients: [{ id: "b", status: "pending", reason: "stopped", at: null }],
+  }] };
+  x.manager.delivery = async (chat, options) => {
+    if (chat !== "chat-one") throw Object.assign(new Error("Unknown chat"), { code: "not-found" });
+    x.manager.calls.push(["delivery", chat, options]);
+    return result;
+  };
+  assert.equal((await x.request("/api/chats/chat-one/delivery")).status, 401);
+  assert.deepEqual(await (await x.api("/api/chats/chat-one/delivery?limit=999999")).json(), result);
+  assert.deepEqual(x.manager.calls, [["delivery", "chat-one", { limit: 100 }]]);
+  assert.equal((await x.api("/api/chats/unknown/delivery")).status, 404);
+  assert.equal((await x.api("/api/chats/chat-one/delivery", "POST", {})).status, 404);
+});

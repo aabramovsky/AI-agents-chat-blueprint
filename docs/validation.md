@@ -1,5 +1,36 @@
 # Validation and supported environments
 
+## 0.3.9 desktop editor
+
+The cleaned public 0.3.9 export was checked again on 1 December 2026:
+**133 passed, 0 failed, 1 skipped**, including the offline Windows installer test.
+The skipped check requires an optional external historical corpus. A fresh
+installation from the included ZIP passed doctor and a two-participant inline
+message exchange. All 70 payload checksums matched; internal documentation links
+and the export's file list were checked. The two older public ZIPs are unchanged.
+
+1 December 2026, Windows x64, Node24.22.3: the latest complete source run before
+the layout-only changes was **133 passed, 0 failed, 1 skipped** (optional external
+corpus), including offline installation. The latest layout changes passed syntax
+checks, native UI inspection and isolated provider-state checks. Fresh 0.3.9 ZIP
+installation and an upgrade preserved existing message blobs, journal prefixes
+and all three native provider session IDs.
+
+Live Codex and Claude checks covered permission changes, native resume with
+unchanged IDs, and image input containing shapes and a control word, recognized
+without tools and remembered after resume. The live image check used PNG; other
+supported raster formats have not all been checked against live models.
+
+Native Windows UI checks covered clipboard images, Explorer file lists, plain
+text, PNG/large-file drag and drop, attachment removal and draft separation between
+tabs, attachment-only send and reopening history. File reveal selected the target
+and brought Explorer forward, including a previously minimized window.
+
+The compact layout was checked with idle, busy, approval and failure states.
+Independent hostile review of the newest permissions, attachments and layout
+changes is requested; no completed review or unrun cross-platform editor tests
+are claimed. The historical CI results below describe the indicated core releases.
+
 ## 0.2.2 correction
 
 29 November 2026, Windows, Node24.22.3: **64 passed, 0 failed, 1 skipped**

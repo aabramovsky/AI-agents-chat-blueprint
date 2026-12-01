@@ -1,0 +1,39 @@
+// Send the user action to the foreground native window, not the background host.
+export function revealInDesktop(path, { bridge = window.chrome.webview, timeoutMs = 12000 } = {}) {
+  const id = crypto.randomUUID();
+  return new Promise((resolve, reject) => {
+    const finish = (error) => {
+      clearTimeout(timer);
+      bridge.removeEventListener("message", receive);
+      error ? reject(new Error(error)) : resolve();
+    };
+    const receive = ({ data }) => {
+      if (data?.type === "reveal-result" && data.id === id)
+        finish(data.ok ? null : data.error || "Не удалось открыть Проводник.");
+    };
+    const timer = setTimeout(() => finish("Проводник не подтвердил открытие папки."), timeoutMs);
+    bridge.addEventListener("message", receive);
+    try { bridge.postMessage({ type: "reveal-file", id, path }); }
+    catch (error) { finish(error.message); }
+  });
+}
+function attachmentRequest(type, objects, { bridge = window.chrome.webview, timeoutMs = 15000 } = {}) {
+  const id = crypto.randomUUID();
+  return new Promise((resolve, reject) => {
+    const finish = (error, data) => {
+      clearTimeout(timer); bridge.removeEventListener("message", receive);
+      error ? reject(new Error(error)) : resolve(data);
+    };
+    const receive = ({ data }) => {
+      if (data?.type === "attachment-result" && data.id === id) finish(data.ok ? null : data.error || "Не удалось получить вложение", data.data);
+    };
+    const timer = setTimeout(() => finish("Окно не ответило на запрос вложения"), timeoutMs);
+    bridge.addEventListener("message", receive);
+    try {
+      if (objects) bridge.postMessageWithAdditionalObjects({ type, id }, objects);
+      else bridge.postMessage({ type, id });
+    } catch (error) { finish(error.message); }
+  });
+}
+export const readClipboardInDesktop = options => attachmentRequest("clipboard", null, options);
+export const filePathsInDesktop = (files, options) => attachmentRequest("file-paths", files, options);

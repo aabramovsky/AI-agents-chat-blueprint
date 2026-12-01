@@ -11,7 +11,7 @@ Identify the target **Project** root separately: its `AGENTS.md` / `CLAUDE.md` a
 
 ## 1. Use the packaged release
 
-The current package is `docs/releases/0.2.2/agents-chat-0.2.2.zip`. Check its SHA-256 against `docs/releases/0.2.2/artifact.json`, then extract it into a suitable scratch or package folder. The archive contains `agents-chat-0.2.2/` with `release.json`, installers, and its own `docs/user-guide.md`.
+The current package is `docs/releases/0.3.9/agents-chat-0.3.9.zip`. Check its SHA-256 against `docs/releases/0.3.9/artifact.json`, then extract it into a suitable scratch or package folder. This archive has `release.json`, installers and its own `docs/user-guide.md` directly at its root, without an enclosing version folder.
 
 Read the packaged guide. The source checkout itself is not an installable release: its root has no `release.json`. No build or global Node/npm is needed for the packaged installation.
 
@@ -29,13 +29,13 @@ $Project = 'D:\Projects\Example'
 $Target = Join-Path $Project 'agents_chat'
 $PackageDir = Join-Path $Blueprint 'package'
 
-$Receipt = Get-Content (Join-Path $Blueprint 'docs\releases\0.2.2\artifact.json') -Raw | ConvertFrom-Json
+$Receipt = Get-Content (Join-Path $Blueprint 'docs\releases\0.3.9\artifact.json') -Raw | ConvertFrom-Json
 $Archive = Join-Path $Blueprint $Receipt.archive
 if ((Get-FileHash $Archive -Algorithm SHA256).Hash.ToLowerInvariant() -ne $Receipt.sha256) {
     throw 'Package checksum mismatch'
 }
 Expand-Archive $Archive -DestinationPath $PackageDir
-$Package = Join-Path $PackageDir 'agents-chat-0.2.2'
+$Package = $PackageDir
 
 powershell -NoProfile -ExecutionPolicy Bypass -File "$Package\install.ps1" -Target $Target
 if ($LASTEXITCODE -ne 0) { throw 'Installation failed; inspect the error above' }
@@ -47,19 +47,37 @@ Choose another extraction folder if `package` already contains work. For offline
 Linux/macOS, from the repository folder (compare the printed SHA-256 with `artifact.json` before extracting):
 
 ```sh
-sha256sum docs/releases/0.2.2/agents-chat-0.2.2.zip  # macOS: shasum -a 256 <archive>
-unzip docs/releases/0.2.2/agents-chat-0.2.2.zip -d package
-sh package/agents-chat-0.2.2/install.sh --target '/path/to/project/agents_chat'
+sha256sum docs/releases/0.3.9/agents-chat-0.3.9.zip  # macOS: shasum -a 256 <archive>
+unzip docs/releases/0.3.9/agents-chat-0.3.9.zip -d package
+sh package/install.sh --target '/path/to/project/agents_chat'
 '/path/to/project/agents_chat/chat.sh' init
 ```
 
-The **0.2.0** source suite and package installation passed on Windows, Ubuntu, and macOS in [GitHub Actions](https://github.com/aabramovsky/AI-agents-chat-blueprint/actions/runs/46220150128). This includes runtime download, doctor, and an inline message exchange. The 0.2.2 correction is checked separately; see [validation](docs/validation.md). Live Codex/Claude sessions on Linux/macOS and two physical machines have not yet been validated. An older Ubuntu 22.04 WSL environment had Git2.34.1: upgrade to >=2.38 before using sync. Offline syntax: `--runtime-archive <official-node-tar.gz>`.
+Core releases have passed source tests and ZIP installation on Windows, Ubuntu
+and macOS. The desktop shell and live editor providers are Windows-only verified;
+see [validation](docs/validation.md). Require Git >=2.38 for synchronization.
+Offline syntax: `--runtime-archive <official-node-tar.gz>`.
 
 If the owner supplied a remote **for the chat**, use `init --remote <URL>` on the first initialization. It is a dedicated chat-data repository, separate from the project's code repository. Without a remote, create a local chat. Install tools separately on each machine; only chat data is synchronized.
 
 If Target is inside a code repository, ignore that exact chat folder in the project's `.gitignore`. If Target equals the project root, ignore only the chat-created paths (`.local/`, `store.git/`, `app/releases/`, and launchers), not the entire project. Keep local harness settings local according to the project's rules.
 
-## 3. Connect the receiving agent
+## 3. Launch the editor or connect an existing session
+
+For the Windows desktop editor, open `editor.cmd` in Target, or run:
+
+```powershell
+& "$Target\chat.ps1" editor
+```
+
+The desktop shell requires Windows x64, .NET Framework 4.8 and WebView2 Runtime.
+Install and authenticate Codex CLI and/or Claude Code first. Create projects and
+teams in the editor; it starts its own sessions and manages their message delivery.
+The following adapter steps apply only to already-running external sessions.
+See the [editor guide](docs/editor.md) for its separate data directory, permissions,
+attachments, background operation and session recovery.
+
+### Connect the receiving external agent
 
 Use the role assigned by the owner and a free participant ID. An agent can join at any time. A new participant receives current summaries without replaying the entire old conversation. Use `who` to inspect existing participants.
 

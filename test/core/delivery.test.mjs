@@ -451,3 +451,73 @@ test('wait wakes on a message that calls for action and times out otherwise', as
     assert.equal((await pending).wake, true);
   } finally { cleanup(dir); }
 });
+
+const tell = (ctx, body, extra = {}) => send(ctx, { me: 'alice', to: ['bob'], thread: 'square/news', type: 'note', body, ...extra });
+
+test('inform: a plain note is a reason to notify; the remembered quiet of the usual policy does not silence it', () => {
+  const { dir, ctx } = chat();
+  try {
+    tell(ctx, 'К сведению: ветка обновлена.');
+    // The usual policy first: information only, and that answer is remembered for the unchanged store.
+    assert.deepEqual(notify(ctx, { me: 'bob', session: 'sb', boundary: 'idle' }), { notify: false, reason: 'information-only' });
+    assert.equal(openChat(dir).state.participant('bob').quiet.reasons.idle, 'information-only');
+    assert.equal(notify(ctx, { me: 'bob', session: 'sb', boundary: 'idle' }).notify, false);
+
+    const note = notify(ctx, { me: 'bob', session: 'sb', boundary: 'idle', inform: true, inlineChars: 3000 });
+    assert.equal(note.notify, true, 'the same store, asked under the other policy');
+    assert.deepEqual([note.inline, note.action], [true, 0]);
+    assert.match(note.text, /К сведению: ветка обновлена\./);
+    assert.match(note.text, /не помечено «нужен ответ»: отвечать на них не обязательно/);
+    assert.ok(!note.text.includes('reply '), 'no ready reply command is offered for a note');
+    markInline(ctx, { me: 'bob', token: note.token, session: 'sb' });
+    assert.deepEqual(notify(ctx, { me: 'bob', session: 'sb', boundary: 'idle', inform: true }), { notify: false, reason: 'nothing-unread' });
+    assert.equal(statusOf(ctx, 'bob').unread, 0);
+  } finally { cleanup(dir); }
+});
+
+test('inform: cards give nobody a turn; a tool boundary still passes urgent messages only', () => {
+  const { dir, ctx } = chat();
+  try {
+    // Alice has bob's card unread: under either policy it is not a reason.
+    assert.equal(statusOf(ctx, 'alice').unread, 1);
+    assert.deepEqual(notify(ctx, { me: 'alice', session: 'sa', boundary: 'idle', inform: true }), { notify: false, reason: 'information-only' });
+
+    tell(ctx, 'Обычная заметка.');
+    assert.deepEqual(notify(ctx, { me: 'bob', session: 'sb', boundary: 'tool', inform: true }), { notify: false, reason: 'nothing-urgent' });
+    tell(ctx, 'Срочная заметка.', { urgent: true });
+    const urgent = notify(ctx, { me: 'bob', session: 'sb', boundary: 'tool', inform: true, inlineChars: 3000 });
+    assert.deepEqual([urgent.notify, urgent.count], [true, 1]);
+    assert.match(urgent.text, /Срочная заметка\./);
+    assert.ok(!urgent.text.includes('Обычная заметка.'));
+    markInline(ctx, { me: 'bob', token: urgent.token, session: 'sb' });
+    const rest = notify(ctx, { me: 'bob', session: 'sb', boundary: 'idle', inform: true, inlineChars: 3000 });
+    assert.match(rest.text, /Обычная заметка\./);
+  } finally { cleanup(dir); }
+});
+
+test('inform: every message is passed on at once, however long participants answer each other', () => {
+  const { dir, ctx } = chat();
+  try {
+    const deliver = me => {
+      const note = notify(ctx, { me, session: me === 'bob' ? 'sb' : 'sa', boundary: 'idle', inform: true, inlineChars: 3000 });
+      if (note.notify) markInline(ctx, { me, token: note.token, session: me === 'bob' ? 'sb' : 'sa' });
+      return note;
+    };
+    // alice notes; then the two answer each other's last message without anyone asking for a reply.
+    // No message waits: the policy has no limit on such an exchange, by the owner's choice.
+    let last = tell(ctx, 'Заметка 0.').id;
+    assert.equal(deliver('bob').notify, true);
+    const turns = [];
+    for (let i = 1; i <= 8; i++) {
+      const me = i % 2 ? 'bob' : 'alice', other = i % 2 ? 'alice' : 'bob';
+      last = reply(ctx, { me, ref: last, type: 'note', body: `Ответ ${i}.` }).id;
+      const note = deliver(other);
+      turns.push(note.notify && note.text.includes(`Ответ ${i}.`) && note.text.includes('отвечать на них не обязательно'));
+    }
+    assert.deepEqual(turns, Array(8).fill(true));
+    // A separate note outside any chain, and a status, are passed on as well.
+    send(ctx, { me: 'alice', to: ['bob'], thread: 'square/news', type: 'status', status: 'in-progress', body: 'Работаю над сборкой.' });
+    assert.match(deliver('bob').text, /Работаю над сборкой\./);
+    assert.deepEqual([statusOf(ctx, 'alice').unread, statusOf(ctx, 'bob').unread], [0, 0], 'nothing is left unread: a card went along with the first message');
+  } finally { cleanup(dir); }
+});

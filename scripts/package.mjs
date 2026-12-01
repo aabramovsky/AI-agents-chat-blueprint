@@ -20,7 +20,7 @@ function include(file) {
   copyFileSync(source, join(target, file));
   files.push({ path: file, sha256: createHash('sha256').update(readFileSync(source)).digest('hex') });
 }
-for (const entry of ['src', 'bootstrap', 'install.ps1', 'install.sh', 'runtime-lock.json', 'package.json', 'docs/user-guide.md', `docs/releases/${pkg.version}/README.md`]) include(entry);
+for (const entry of ['src', 'bootstrap', 'install.ps1', 'install.sh', 'runtime-lock.json', 'package.json', 'docs/user-guide.md', 'docs/editor.md', `docs/releases/${pkg.version}/README.md`]) include(entry);
 if (existsSync(join(root, 'LICENSE'))) include('LICENSE');
 const runtime = JSON.parse(readFileSync(join(root, 'runtime-lock.json'), 'utf8'));
 const tsv = Object.entries(runtime.platforms).map(([platform, item]) => [platform, runtime.version, item.archive, item.sha256].join('\t')).join('\n') + '\n';

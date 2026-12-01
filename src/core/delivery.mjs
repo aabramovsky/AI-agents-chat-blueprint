@@ -116,28 +116,48 @@ const chainKey = (session, chain) => `${session}|${chain}`;
 const QUIET_REASONS = new Set(['nothing-unread', 'information-only', 'nothing-urgent']);
 const QUIET_MAX_AGE_MS = 30000;
 function signalOf(ctx) { try { return readFileSync(ctx.state.signalFile, 'utf8'); } catch { return null; } }
-function quietReason(ctx, participantState, boundary) {
+// The answer "nothing to announce" is remembered per boundary and per policy: what is information only
+// under the usual policy is a reason to notify under `inform`, so one must not silence the other.
+const quietKey = (boundary, inform) => (inform ? `${boundary}+inform` : boundary);
+function quietReason(ctx, participantState, boundary, inform = false) {
   const quiet = participantState.quiet;
   if (!quiet || Date.now() - quiet.at > QUIET_MAX_AGE_MS) return null;
   const signal = signalOf(ctx);
-  return signal !== null && signal === quiet.signal ? quiet.reasons?.[boundary] ?? null : null;
+  return signal !== null && signal === quiet.signal ? quiet.reasons?.[quietKey(boundary, inform)] ?? null : null;
 }
-function rememberQuiet(ctx, me, boundary, reason, signalBefore) {
+function rememberQuiet(ctx, me, boundary, reason, signalBefore, inform = false) {
   if (!QUIET_REASONS.has(reason) || signalBefore === null || signalOf(ctx) !== signalBefore) return;
   ctx.state.updateParticipant(me, p => {
     const same = p.quiet?.signal === signalBefore;
-    return { ...p, quiet: { signal: signalBefore, at: Date.now(), reasons: { ...(same ? p.quiet.reasons : {}), [boundary]: reason } } };
+    return { ...p, quiet: { signal: signalBefore, at: Date.now(), reasons: { ...(same ? p.quiet.reasons : {}), [quietKey(boundary, inform)]: reason } } };
   });
 }
 
-/** How many unread messages calling for action lie outside a batch. Kept in the batch at each announcement. */
-const actionTail = (unread, me, snap, ids) => unread.filter(m => !ids.has(m.id) && requiresAction(m, me, snap.index)).length;
+/**
+ * Is this unread message a reason to notify the participant at an idle or stop boundary?
+ *
+ * Usually: when it calls for action (views.requiresAction). With `inform` — a caller that hands messages
+ * over at once, whether or not they need a reply — everything addressed to the participant, except
+ * participant cards: a card says who is in the chat and must not give everyone a turn when someone joins.
+ *
+ * `inform` has no limit on how long participants may go on answering each other. Two agents that answer
+ * every note out of courtesy will not be stopped here; what restrains them is the line under each
+ * delivery saying that no reply is needed, and the role instructions.
+ */
+export function isReason(message, me, index, inform = false) {
+  if (requiresAction(message, me, index)) return true;
+  return inform && message.fields.type !== 'participant';
+}
+const reasonFor = (me, snap, inform) => m => isReason(m, me, snap.index, inform);
+
+/** How many unread messages that are a reason to notify lie outside a batch. Kept in the batch at each announcement. */
+const actionTail = (unread, me, snap, ids, inform = false) => unread.filter(m => !ids.has(m.id) && reasonFor(me, snap, inform)(m)).length;
 
 /** Would a notification be due now? Pure: changes nothing. Used by `wait` and by `notify`. */
-function evaluate(ctx, me, sid, boundary, chain, participantState, snap) {
+function evaluate(ctx, me, sid, boundary, chain, participantState, snap, inform = false) {
   const unread = unreadOf(ctx, snap, me, participantState);
   if (!unread.length) return { due: false, reason: 'nothing-unread', unread };
-  const wanted = boundary === 'tool' ? unread.filter(m => m.fields.urgent) : unread.filter(m => requiresAction(m, me, snap.index));
+  const wanted = boundary === 'tool' ? unread.filter(m => m.fields.urgent) : unread.filter(reasonFor(me, snap, inform));
   if (!wanted.length) return { due: false, reason: boundary === 'tool' ? 'nothing-urgent' : 'information-only', unread };
 
   // Total cap per chain of automatic continuations. It applies only when the adapter names the chain:
@@ -163,7 +183,7 @@ function evaluate(ctx, me, sid, boundary, chain, participantState, snap) {
     // at the last announcement. One number is compared, so a message leaving the backlog at the same
     // moment can mask an arrival; a later reminder, if one is left, carries the new count. Urgent arrivals
     // do not depend on this: they enter the selection above. A tool boundary announces urgent messages only.
-    if (boundary !== 'tool' && Number.isInteger(current.tail) && actionTail(unread, me, snap, currentIds) > current.tail) {
+    if (boundary !== 'tool' && Number.isInteger(current.tail) && actionTail(unread, me, snap, currentIds, inform) > current.tail) {
       return { due: true, unread, wanted, current: null, retire: current };
     }
     if (current.announcements >= ctx.limits.announcements) return { due: false, reason: 'batch-limit', unread };
@@ -182,18 +202,21 @@ function evaluate(ctx, me, sid, boundary, chain, participantState, snap) {
  * in `text`, so the agent needs no further command. Nothing is marked as read here: whoever hands the text
  * over calls markInline() after that succeeded. Otherwise `text` only lists the batch and names the `read`
  * command. In both forms the batch is recorded as offered before anything is returned.
+ *
+ * `inform`: information is a reason to notify as well, not only what calls for action (see reasonFor).
+ * For a caller that passes messages on at once; a tool boundary still announces urgent messages only.
  */
-export function notify(ctx, { me, session = null, boundary = 'stop', chain = null, inlineChars = null } = {}) {
+export function notify(ctx, { me, session = null, boundary = 'stop', chain = null, inlineChars = null, inform = false } = {}) {
   if (!['stop', 'tool', 'idle'].includes(boundary)) throw new ChatError('--boundary must be stop, tool or idle', EXIT.USAGE, 'bad-boundary');
   const participantState = requireParticipant(ctx, me, session, { touch: false });
   const sid = session ?? participantState.session?.sid ?? 'manual';
-  const quiet = quietReason(ctx, participantState, boundary);
+  const quiet = quietReason(ctx, participantState, boundary, inform);
   if (quiet) return { notify: false, reason: quiet };
   const signalBefore = signalOf(ctx);
   const snap = snapshot(ctx);
-  const decision = evaluate(ctx, me, sid, boundary, chain, participantState, snap);
+  const decision = evaluate(ctx, me, sid, boundary, chain, participantState, snap, inform);
   if (!decision.due) {
-    rememberQuiet(ctx, me, boundary, decision.reason, signalBefore);
+    rememberQuiet(ctx, me, boundary, decision.reason, signalBefore, inform);
     return { notify: false, reason: decision.reason };
   }
   ctx.state.updateParticipant(me, p => ({ ...p, quiet: null, session: { ...(p.session ?? {}), lastActive: new Date().toISOString() } }));
@@ -205,7 +228,7 @@ export function notify(ctx, { me, session = null, boundary = 'stop', chain = nul
   let batch = decision.current ?? createBatch(ctx, me, sid, pickBatch(decision.unread, ctx.limits, decision.wanted, boundary === 'tool'));
   const announcedAt = new Date().toISOString();
   batch = { ...batch, announcements: batch.announcements + 1, offeredAt: batch.offeredAt ?? announcedAt, announcedAt,
-    tail: actionTail(decision.unread, me, snap, new Set(batch.ids.map(x => x.id))) };
+    tail: actionTail(decision.unread, me, snap, new Set(batch.ids.map(x => x.id)), inform) };
 
   // Inline form: the whole batch or nothing. Here the batch is only prepared; the caller marks it as read with
   // markInline() after the text was handed over successfully (printed, queued, returned to the harness).
@@ -323,6 +346,9 @@ function render(ctx, me, snap, order, { token = null, maxBytes = Infinity, headi
     lines.push('', `[agents-chat] Ответить на запрос (адресат, тема и связь с запросом подставятся сами):`,
       `  ${launcherOf(ctx)} reply ${shortRef(awaiting[0].id)} --as ${me} --body "текст ответа"`,
       '  Длинный ответ: --body-file <путь к файлу>. Новое сообщение не в ответ: команда send.');
+  } else if (printed.some(m => m.fields.from !== me)) {
+    // Said in so many words: an agent that answers every note out of politeness starts an exchange with no end.
+    lines.push('', '[agents-chat] Ни одно из этих сообщений не помечено «нужен ответ»: отвечать на них не обязательно.');
   }
   lines.push('');
   return { printed, left, text: lines.join('\n') };

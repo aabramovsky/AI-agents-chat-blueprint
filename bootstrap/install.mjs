@@ -16,8 +16,13 @@ function atomicJson(file, data) {
   renameSync(temp, file);
 }
 function restoreLaunchers(target, app, previous) {
-  const hashes = {};
-  for (const name of ['chat.ps1', 'chat.cmd', 'chat.sh']) {
+  const hashes = {}, obsolete = [];
+  for (const name of ['chat.ps1', 'chat.cmd', 'chat.sh', 'editor.cmd', 'editor.sh']) {
+    if (!existsSync(join(app, 'bootstrap', name))) {
+      const dest = join(target, name);
+      if (previous?.launchers?.[name] && existsSync(dest) && hash(readFileSync(dest)) === previous.launchers[name]) obsolete.push(dest);
+      continue;
+    }
     const bytes = readFileSync(join(app, 'bootstrap', name)), dest = join(target, name);
     if (existsSync(dest) && hash(readFileSync(dest)) !== hash(bytes) && hash(readFileSync(dest)) !== previous?.launchers?.[name]) throw new Error(`Locally changed launcher: ${name}`);
     hashes[name] = hash(bytes);
@@ -28,6 +33,7 @@ function restoreLaunchers(target, app, previous) {
     if (name.endsWith('.sh')) chmodSync(temp, 0o755);
     renameSync(temp, dest);
   }
+  for (const dest of obsolete) unlinkSync(dest);
   return hashes;
 }
 function parse(args) {

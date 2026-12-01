@@ -16,9 +16,12 @@ import { git, gitVersion, gitIsSupported, GitError } from '../core/git.mjs';
 import { createTransport, syncOnce } from '../transport/api.mjs';
 import { fetchRemoteHead } from '../transport/git.mjs';
 
-export const VERSION = '0.2.2';
+export const VERSION = '0.3.5';
 const FLAGS = new Set(['json', 'needs-reply', 'urgent', 'takeover', 'peek', 'mine', 'summary', 'watch', 'retry', 'no-sync', 'help', 'version', 'unread-only']);
 const MULTI = new Set(['to', 'closes', 'attach']);
+// How many arguments without a name a command takes. Anything beyond that is an error, never ignored:
+// a recipient list split by the shell used to lose every recipient but the first without a word.
+const POSITIONAL = { reply: 1, read: 1, ack: 1, show: 1, thread: 1, export: 1 };
 
 function parseArgs(argv) {
   const options = { _: [] };
@@ -31,8 +34,17 @@ function parseArgs(argv) {
     const value = eq > 0 ? arg.slice(eq + 1) : argv[++i];
     if (value === undefined) throw new ChatError(`option --${key} needs a value`, EXIT.USAGE, 'usage');
     if (MULTI.has(key)) (options[key] ??= []).push(value); else options[key] = value;
+    // PowerShell passes `--to a,b` as two arguments, `a` and `b`: every value up to the next option is a recipient.
+    if (key === 'to' && eq < 0) while (i + 1 < argv.length && !argv[i + 1].startsWith('--')) options.to.push(argv[++i]);
   }
   return options;
+}
+
+function checkPositional(name, options) {
+  const extra = options._.slice(POSITIONAL[name] ?? 0);
+  if (!extra.length) return;
+  throw new ChatError(`unexpected argument${extra.length > 1 ? 's' : ''} for ${name}: ${extra.join(' ')}. Nothing was done. `
+    + "A value with a comma or a space must be one argument: quote it, as in --to 'id1,id2' or --body \"text\".", EXIT.USAGE, 'usage');
 }
 
 function chatRoot(options) {
@@ -336,13 +348,19 @@ const commands = {
 };
 
 const HELP = `agents-chat ${VERSION}
-Команды: init, join, leave, send, reply, inbox, read, ack, notify, wait, show, thread, owed, who, status, sync, export, doctor.
+Команды: init, join, leave, send, reply, inbox, read, ack, notify, wait, show, thread, owed, who, status, sync, export, doctor, editor.
+Редактор проектов и команд: editor [--home <каталог данных>] [--no-open].
 Ответить на сообщение: reply <id> --as <id> --body "текст" (или --body-file <путь>).
-Новое сообщение: send --as <id> --to <ids> --thread <тема> --type question|answer|review-request|review|note|status|summary [--needs-reply] --body "текст".
+Новое сообщение: send --as <id> --to 'id1,id2' --thread <тема> --type question|answer|review-request|review|note|status|summary [--needs-reply] --body "текст".
+Несколько адресатов: одно значение в кавычках через запятую, либо --to id1 --to id2, либо all — всем участникам.
 Общие параметры: --chat <путь> (или ACHAT_HOME), --as <id>, --json.
 Подробности: docs/specification.md, раздел 10.`;
 
 export async function main(argv) {
+  if (argv[0] === 'editor') {
+    try { return await (await import('../editor/launch.mjs')).main(argv.slice(1)); }
+    catch (error) { process.stderr.write(`achat editor: ${error.message}\n`); return EXIT.USAGE; }
+  }
   let options;
   try {
     options = parseArgs(argv);
@@ -351,6 +369,7 @@ export async function main(argv) {
     if (!name || options.help || name === 'help') { process.stdout.write(`${HELP}\n`); return name || options.help ? EXIT.OK : EXIT.USAGE; }
     const command = commands[name];
     if (!command) throw new ChatError(`unknown command: ${name}`, EXIT.USAGE, 'usage');
+    checkPositional(name, options);
     const result = await command(options);
     if (result.printed) return EXIT.OK;
     const output = options.json ? `${JSON.stringify(result.data)}\n` : `${result.text}\n`;

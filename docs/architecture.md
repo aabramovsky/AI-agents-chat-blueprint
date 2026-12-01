@@ -12,6 +12,7 @@ running agent session. It has no hosted service or npm runtime dependencies.
 | Transport | Transfer chat data between stores; Git is the included implementation | `src/transport/api.mjs`, `git.mjs` |
 | Delivery | Prepare notifications, bound their size, read a batch, record local handover | `src/core/delivery.mjs` |
 | Harness adapters | Connect a participant to Codex or Claude; wake it at a supported boundary | `src/adapters/` |
+| Desktop editor | Project/team catalog, provider sessions, delivery pump, authenticated local API, WebView2 tabs | `src/editor/` |
 | Installation | Pinned runtime, release verification, launchers, upgrade and rollback | `bootstrap/`, `install.ps1`, `install.sh` |
 
 The test-only transport `src/transport/faulty.mjs` is excluded from installable packages.
@@ -95,3 +96,33 @@ See the [full specification](specification.md) and [adapter contract](adapters-a
 for implementation details, the [user guide](user-guide.md) for commands, and [validation](validation.md) for
 tested platforms and concrete limitations. The Git transport interface is available
 for future implementations; no Telegram or Discord integration is included today.
+
+## Desktop editor and session manager
+
+The editor adds an optional application layer above the same chat core.
+`src/editor/manager.mjs` owns projects, teams, provider sessions and a delivery
+pump. The window connects to a separately running loopback server through an
+authenticated API and one event stream; closing it does not stop that manager.
+
+Codex uses its app-server protocol; Claude Code uses stream-json. Driver modules
+normalize text, tool activity, approval requests, input and interruption. Stored
+native session IDs are resumed on restart. Failed resume requires an explicit
+recovery choice; a new session is never silently substituted.
+
+The manager journals events locally and routes addressed chat messages to idle
+agents, or queues them while busy. Informational messages also reach idle agents.
+The UI shows per-recipient handover, explicit read and acknowledgement separately.
+These states do not certify understanding or task completion.
+
+The Windows shell embeds WebView2 with its own profile and disabled Windows SSO.
+Its native bridge handles clipboard file paths and images, drag/drop, file reveal
+and system-browser links. The backend validates paths and stores small attachments
+per chat; larger inputs retain original paths. Supported small raster images
+become provider image inputs. Original filenames and attachment contents are data,
+not new owner instructions.
+
+Editor data is separate from the installed application: a catalog, per-agent
+journals, chat stores and attachments. Core Git synchronization transfers chat
+messages; it does not transfer provider sessions or editor attachment files.
+Permission choices are stored per agent, and requested, actual and pending values
+remain distinct. See [the editor guide](editor.md) for operational limits.

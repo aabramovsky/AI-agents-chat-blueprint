@@ -1,0 +1,639 @@
+// Session manager of the chat editor: projects, chats with their teams, and the provider sessions of a
+// running chat. The window is only a view: closing it changes nothing here. Public API, version 1:
+//
+//   const manager = await openManager({ home });
+//   snapshot() discover() configure() saveProject() deleteProject() createChat() updateChat() deleteChat()
+//   startChat() stopChat() sendInput() interrupt() resolveApproval() recover() history() close()
+//   manager.events: 'event' (one Event), 'state' ({ chatId }: the snapshot changed)
+//
+// Errors of a call are EditorError with `code`: not-found, invalid, conflict, not-running.
+import { EventEmitter } from 'node:events';
+import { statSync, mkdirSync } from 'node:fs';
+import path from 'node:path';
+import { Storage, EditorError, newId, SCHEMA } from './storage.mjs';
+import { PERMISSIONS, providerEnv } from './providers/contract.mjs';
+import { canonicalPermission, permissionOptions, validPermission } from './permissions.mjs';
+import { AttachmentStore } from './attachments.mjs';
+import { ChatLink, ChatWorker, SESSION } from './chat-bridge.mjs';
+import { claudeDriver } from './providers/claude.mjs';
+import { codexDriver } from './providers/codex.mjs';
+import { fakeDriver } from './providers/fake.mjs';
+
+export { EditorError };
+
+const AGENT_ID = /^[a-z0-9][a-z0-9-]{0,31}$/;           // the participant id rule of the chat
+const WHEN_BUSY = ['steer', 'queue', 'interrupt'];
+const now = () => new Date().toISOString();
+const fail = (code, message, details) => { throw new EditorError(code, message, details); };
+const isDirectory = dir => { try { return statSync(dir).isDirectory(); } catch { return false; } };
+const clone = value => JSON.parse(JSON.stringify(value));
+
+function label(value, what, max = 200) {
+  const text = typeof value === 'string' ? value.trim() : '';
+  if (!text) fail('invalid', `${what} is required`);
+  if (text.length > max) fail('invalid', `${what} is longer than ${max} characters`);
+  return text;
+}
+
+/**
+ * Open the manager on a data directory. `drivers` replaces the provider set (tests). With
+ * ACHAT_EDITOR_FAKE=1 the provider `fake` is added: an agent without a model.
+ */
+export async function openManager({ home, drivers = null, env = process.env, pollMs = 2000 } = {}) {
+  const storage = new Storage(home).open();
+  const set = drivers ?? { claude: claudeDriver(), codex: codexDriver(), ...(env.ACHAT_EDITOR_FAKE === '1' ? { fake: fakeDriver() } : {}) };
+  return new Manager(storage, set, env, pollMs);
+}
+
+class Manager {
+  constructor(storage, drivers, env, pollMs) {
+    this.storage = storage; this.drivers = drivers; this.env = env; this.pollMs = pollMs;
+    this.events = new EventEmitter();
+    this.runtime = new Map();                // chatId -> { state, link, timer, pending, agents }
+    this.found = null;                       // discovery result by provider id
+    this.worker = null;                      // thread for the chat core, started with the first chat
+    this.closed = false;
+  }
+
+  get catalog() { return this.storage.catalog; }
+
+  openLink(chat) { return ChatLink.open(this.worker ??= new ChatWorker(), chat.store); }
+
+  // ---- lookups -------------------------------------------------------------------------------
+
+  project(id) { return this.catalog.projects.find(p => p.id === id) ?? fail('not-found', `no such project: ${id}`); }
+  chat(id) { return this.catalog.chats.find(c => c.id === id) ?? fail('not-found', `no such chat: ${id}`); }
+  agent(chat, id) { return chat.agents.find(a => a.id === id) ?? fail('not-found', `no such agent in chat ${chat.id}: ${id}`); }
+
+  chatRuntime(chatId) {
+    if (!this.runtime.has(chatId)) this.runtime.set(chatId, { state: 'stopped', link: null, timer: null, pending: null, agents: new Map() });
+    return this.runtime.get(chatId);
+  }
+
+  agentRuntime(chatId, agentId) {
+    const agents = this.chatRuntime(chatId).agents;
+    if (!agents.has(agentId)) {
+      agents.set(agentId, { state: 'stopped', session: null, turn: null, approvals: new Map(), tools: new Map(), queue: [], inChat: false, error: null,
+        closing: false, checking: false, recheck: false, permissionState: null, permissionTask: null });
+    }
+    return agents.get(agentId);
+  }
+
+  // ---- views ---------------------------------------------------------------------------------
+
+  viewChat(chat) {
+    const runtime = this.chatRuntime(chat.id);
+    return {
+      id: chat.id, projectId: chat.projectId, name: chat.name, store: chat.store, state: runtime.state,
+      createdAt: chat.createdAt, updatedAt: chat.updatedAt,
+      agents: chat.agents.map(agent => {
+        const live = this.agentRuntime(chat.id, agent.id);
+        return { ...clone(agent), state: live.state, inChat: live.inChat, error: live.error, approvals: [...live.approvals.values()].map(clone),
+          permissionState: live.permissionState ? clone(live.permissionState) : null, permissionChanging: Boolean(live.permissionTask),
+          selectedPermission: canonicalPermission(agent.provider, agent.permissions),
+          permissionOptions: permissionOptions(agent.provider, live.session ? live.permissionState?.unavailable : {}) };
+      }),
+    };
+  }
+
+  snapshot() {
+    return { schema: SCHEMA, projects: clone(this.catalog.projects), chats: this.catalog.chats.map(chat => this.viewChat(chat)) };
+  }
+
+  changed(chatId = null) { this.events.emit('state', { chatId }); }
+
+  attachments(chatId) { this.chat(chatId); return new AttachmentStore(this.storage.chatDir(chatId)); }
+
+  record(chatId, agentId, type, data) {
+    const stored = this.storage.journal(chatId, agentId).append(type, data);
+    const event = { seq: stored.seq, at: stored.at, chatId, agentId, type, data };
+    this.events.emit('event', event);
+    return event;
+  }
+
+  /** Stored events of one agent: after `after`, at most `limit`; with `tail`, the last `tail` of them. */
+  history(chatId, agentId, { after = 0, limit = 500, tail = null } = {}) {
+    this.agent(this.chat(chatId), agentId);
+    const { events, last } = this.storage.journal(chatId, agentId).read({ after, limit, tail });
+    return { events: events.map(e => ({ seq: e.seq, at: e.at, chatId, agentId, type: e.type, data: e.data })), last };
+  }
+
+  // ---- providers -----------------------------------------------------------------------------
+
+  /** Providers found on this machine. A found executable is remembered, so a later start finds it again. */
+  async discover({ refresh = false } = {}) {
+    if (this.found && !refresh) return Object.values(this.found).map(clone);
+    const saved = this.catalog.settings.executables ?? {};
+    const found = {};
+    await Promise.all(Object.values(this.drivers).map(async driver => {
+      const known = saved[driver.id] ?? null;
+      let info;
+      try {
+        info = await driver.discover({ executable: known?.path ?? null, explicit: known?.source === 'explicit', env: this.env });
+      } catch (error) { info = { ok: false, error: error.message }; }
+      found[driver.id] = { id: driver.id, label: driver.label, ok: false, error: null, executable: null, version: null, permissions: PERMISSIONS,
+        permissionOptions: permissionOptions(driver.id), models: [], ...info };
+    }));
+    let dirty = false;
+    for (const provider of Object.values(found)) {
+      if (!provider.ok || !provider.executable || saved[provider.id]?.path === provider.executable) continue;
+      saved[provider.id] = { path: provider.executable, source: saved[provider.id]?.source === 'explicit' ? 'explicit' : 'detected' };
+      dirty = true;
+    }
+    if (dirty) { this.catalog.settings.executables = saved; this.storage.save(); }
+    this.found = found;
+    return Object.values(found).map(clone);
+  }
+
+  /** Name the executable of a provider explicitly (`null` returns to detection), then look again. */
+  async configure({ executables = {} } = {}) {
+    const saved = this.catalog.settings.executables ?? {};
+    for (const [id, file] of Object.entries(executables)) {
+      if (!this.drivers[id]) fail('invalid', `unknown provider: ${id}`);
+      if (file === null) delete saved[id];
+      else saved[id] = { path: path.resolve(label(file, 'the executable path', 1000)), source: 'explicit' };
+    }
+    this.catalog.settings.executables = saved;
+    this.storage.save();
+    return this.discover({ refresh: true });
+  }
+
+  // ---- projects and chats --------------------------------------------------------------------
+
+  saveProject({ id = null, name, paths } = {}) {
+    if (!Array.isArray(paths) || !paths.length) fail('invalid', 'a project needs at least one folder');
+    const folders = [...new Set(paths.map(p => path.resolve(label(p, 'a folder path', 1000))))];
+    const missing = folders.filter(dir => !isDirectory(dir));
+    if (missing.length) fail('invalid', `not a folder: ${missing.join(', ')}`, { missing });
+    const fields = { name: label(name, 'the project name'), paths: folders, updatedAt: now() };
+    let project;
+    if (id) project = Object.assign(this.project(id), fields);
+    else { project = { id: newId('p'), ...fields, createdAt: fields.updatedAt }; this.catalog.projects.push(project); }
+    this.storage.save();
+    this.changed();
+    return clone(project);
+  }
+
+  deleteProject(id) {
+    this.project(id);
+    if (this.catalog.chats.some(chat => chat.projectId === id)) fail('conflict', 'the project still has chats');
+    this.catalog.projects = this.catalog.projects.filter(p => p.id !== id);
+    this.storage.save();
+    this.changed();
+  }
+
+  /** Validated team in tab order: the coordinator first. An agent that keeps its id and provider keeps its session. */
+  team(list, previous = []) {
+    if (!Array.isArray(list) || !list.length) fail('invalid', 'a chat needs at least one agent');
+    const seen = new Set();
+    const agents = list.map((raw, index) => {
+      const id = String(raw?.id ?? '').trim();
+      if (!AGENT_ID.test(id)) fail('invalid', `agent ${index + 1}: the id must be lowercase latin letters, digits and hyphens, up to 32 characters`);
+      if (seen.has(id)) fail('invalid', `the agent id is used twice: ${id}`);
+      seen.add(id);
+      const provider = String(raw.provider ?? '');
+      if (!this.drivers[provider]) fail('invalid', `agent ${id}: unknown provider ${provider || '(none)'}`);
+      const model = String(raw.model ?? '').trim();
+      if (!model) fail('invalid', `agent ${id}: a model is required`);
+      const permissions = raw.permissions ?? 'full';
+      if (!validPermission(provider, permissions)) fail('invalid', `agent ${id}: unsupported permissions for ${provider}`);
+      const old = previous.find(agent => agent.id === id);
+      return { id, name: String(raw.name ?? '').trim() || id, provider, model, effort: raw.effort ? String(raw.effort) : null,
+        prompt: String(raw.prompt ?? ''), coordinator: Boolean(raw.coordinator), permissions,
+        session: old && old.provider === provider ? old.session ?? null : null };
+    });
+    const coordinators = agents.filter(agent => agent.coordinator);
+    if (coordinators.length > 1) fail('invalid', 'only one agent can be the coordinator');
+    if (!coordinators.length) agents[0].coordinator = true;
+    return [...agents.filter(agent => agent.coordinator), ...agents.filter(agent => !agent.coordinator)];
+  }
+
+  /** Create a stopped chat with its message store. Starting it is a separate call. */
+  async createChat({ projectId, name, agents } = {}) {
+    this.project(projectId);
+    const at = now();
+    const chat = { id: newId('c'), projectId, name: label(name, 'the chat name'), store: null, agents: this.team(agents), createdAt: at, updatedAt: at };
+    chat.store = this.storage.chatStore(chat.id);
+    const link = await this.openLink(chat);
+    this.chatRuntime(chat.id).link = link;
+    this.catalog.chats.push(chat);
+    this.storage.save();
+    this.changed(chat.id);
+    return this.viewChat(chat);
+  }
+
+  updateChat(id, { name = undefined, agents = undefined } = {}) {
+    const chat = this.chat(id);
+    const runtime = this.chatRuntime(id);
+    if (agents !== undefined) {
+      if (runtime.state !== 'stopped') fail('conflict', 'the team can be changed only while the chat is stopped');
+      chat.agents = this.team(agents, chat.agents);
+      for (const agentId of [...runtime.agents.keys()]) if (!chat.agents.some(a => a.id === agentId)) runtime.agents.delete(agentId);
+    }
+    if (name !== undefined) chat.name = label(name, 'the chat name');
+    chat.updatedAt = now();
+    this.storage.save();
+    this.changed(id);
+    return this.viewChat(chat);
+  }
+
+  deleteChat(id) {
+    this.chat(id);
+    if (this.chatRuntime(id).state !== 'stopped') fail('conflict', 'stop the chat before deleting it');
+    this.catalog.chats = this.catalog.chats.filter(chat => chat.id !== id);
+    this.runtime.delete(id);
+    this.storage.dropChatRecords(id);
+    this.storage.save();
+    this.changed(id);
+  }
+
+  // ---- running a chat ------------------------------------------------------------------------
+
+  /** Start or resume every agent of the chat. A failing agent shows in its own state, not as a rejection. */
+  startChat(id) {
+    if (this.closed) fail('conflict', 'the manager is closed');
+    const chat = this.chat(id);
+    const project = this.project(chat.projectId);
+    const runtime = this.chatRuntime(id);
+    if (runtime.pending) return runtime.pending;
+    runtime.state = 'starting';
+    this.changed(id);
+    runtime.pending = (async () => {
+      try {
+        runtime.link = await this.openLink(chat);
+        await this.discover();
+        await Promise.all(chat.agents.map(agent => this.startAgent(chat, project, agent, { fresh: false })));
+        runtime.timer ??= setInterval(() => this.tick(id), this.pollMs);
+        runtime.timer.unref?.();
+        runtime.state = 'running';
+      } catch (error) {
+        runtime.state = [...runtime.agents.values()].some(agent => agent.session) ? 'running' : 'stopped';
+        throw error;
+      } finally { runtime.pending = null; this.changed(id); }
+      return this.viewChat(chat);
+    })();
+    return runtime.pending;
+  }
+
+  setFailed(chatId, agentId, live, state, reason) {
+    live.session = null; live.state = state; live.error = reason;
+    this.record(chatId, agentId, 'session', { state, reason });
+    this.changed(chatId);
+  }
+
+  async startAgent(chat, project, agent, { fresh }) {
+    const live = this.agentRuntime(chat.id, agent.id);
+    if (live.session) return;
+    if (live.state === 'needs-recovery' && !fresh) return;       // only an explicit recover() starts anew
+    const link = this.chatRuntime(chat.id).link;
+    const driver = this.drivers[agent.provider];
+    live.state = 'starting'; live.error = null; live.closing = false; live.turn = null; live.approvals.clear();
+    live.permissionState = null;
+    this.changed(chat.id);
+
+    const provider = this.found?.[agent.provider];
+    if (!driver || !provider?.ok) {
+      return this.setFailed(chat.id, agent.id, live, 'failed', provider?.error ?? `provider ${agent.provider} is not available on this machine`);
+    }
+    const resume = fresh ? null : agent.session?.id ?? null;
+    const cwd = resume ? agent.session.cwd : project.paths[0];
+    if (!isDirectory(cwd)) {
+      return this.setFailed(chat.id, agent.id, live, resume ? 'needs-recovery' : 'failed', `the working folder is missing: ${cwd}`);
+    }
+    // The participant is registered in the chat while the provider process starts: both take seconds.
+    const joining = link.join(agent.id, { role: ChatLink.role(agent, driver.label), harness: `editor:${agent.provider}` }).then(() => null, error => error);
+    let session = null;
+    try {
+      mkdirSync(this.attachments(chat.id).root, { recursive: true });
+      session = driver.open({
+        executable: provider.executable, cwd, addDirs: [...project.paths.filter(dir => dir !== cwd), this.attachments(chat.id).root], model: agent.model, effort: agent.effort,
+        permissions: agent.permissions, instructions: link.instructions({ project, chat, agent }), resume,
+        env: providerEnv(this.env, { ACHAT_HOME: chat.store }), dataDir: this.storage.providerDir(driver.id),
+      }, (type, data) => this.onDriver(chat, agent, session, type, data));
+      live.session = session;
+      const [info, refused] = await Promise.all([session.ready, joining]);
+      if (live.session !== session) return;                       // stopped while starting
+      if (refused) {
+        await Promise.resolve(session.close()).catch(() => {});
+        return this.setFailed(chat.id, agent.id, live, 'failed', `the agent could not join the chat: ${refused.message}`);
+      }
+      live.inChat = true;
+      const origin = resume ? 'resumed' : fresh ? 'recovered' : 'new';
+      const previous = agent.session;
+      agent.session = { id: info.sessionId, model: info.model, cwd, origin, startedAt: resume ? previous.startedAt : now() };
+      this.storage.save();
+      live.state = 'idle';
+      this.record(chat.id, agent.id, 'session', { state: 'idle', origin, model: info.model, effort: agent.effort });
+      this.changed(chat.id);
+      if (origin === 'new' && agent.prompt.trim()) {
+        this.dispatch(chat.id, agent.id, { inputId: newId('in'), source: 'system', text: agent.prompt });
+      } else if (origin === 'recovered') {
+        this.dispatch(chat.id, agent.id, { inputId: newId('in'), source: 'system', text: this.recoveryText(chat, agent, link, previous) });
+      } else this.checkChat(chat, agent, true);
+    } catch (error) {
+      if (session && live.session !== session) return;
+      const lost = resume && error.code === 'resume-failed';
+      this.setFailed(chat.id, agent.id, live, lost ? 'needs-recovery' : 'failed', error.message);
+    }
+  }
+
+  recoveryText(chat, agent, link, previous) {
+    return [
+      `Прежняя сессия участника «${agent.id}» не восстановилась${previous?.id ? ` (её номер у провайдера: ${previous.id})` : ''}. Это новая сессия; ты продолжаешь его работу.`,
+      `Состояние возьми из чата: выполни ${link.launcher} join --as ${agent.id} --session ${SESSION} — команда покажет роль, непрочитанное и запросы без ответа.`,
+      `Журнал прежней сессии (ввод и вывод, по одной записи JSON в строке): ${this.storage.journalFile(chat.id, agent.id)}`,
+      ...(agent.prompt.trim() ? ['', 'Исходное поручение владельца:', agent.prompt] : []),
+    ].join('\n');
+  }
+
+  /** Events of a provider session. Events of a session that is no longer current are ignored. */
+  onDriver(chat, agent, session, type, data) {
+    const live = this.agentRuntime(chat.id, agent.id);
+    if (!session || live.session !== session) return;
+    switch (type) {
+      case 'permissions':
+        live.permissionState = clone(data);
+        this.changed(chat.id);
+        return;
+      case 'turn-started':
+        live.turn = data.turnId; live.state = 'busy';
+        this.record(chat.id, agent.id, type, data);
+        break;
+      case 'tool':
+        if (data.status === 'started') live.tools.set(data.itemId, { name: data.name, title: data.title });
+        else live.tools.delete(data.itemId);
+        this.record(chat.id, agent.id, type, data);
+        return;
+      case 'turn-completed':
+        this.closeTools(chat.id, agent.id, live);
+        live.turn = null; live.approvals.clear(); live.state = 'idle';
+        this.record(chat.id, agent.id, type, data);
+        this.changed(chat.id);
+        if (live.permissionTask) return;
+        if (!this.drainInput(chat.id, agent.id)) this.checkChat(chat, agent, true);
+        return;
+      case 'text':
+        if (data.done) this.record(chat.id, agent.id, type, data);
+        else this.events.emit('event', { seq: null, at: now(), chatId: chat.id, agentId: agent.id, type, data });
+        return;
+      case 'approval':
+        live.approvals.set(data.approvalId, { approvalId: data.approvalId, title: data.title, detail: data.detail });
+        live.state = 'waiting-approval';
+        this.record(chat.id, agent.id, type, data);
+        break;
+      case 'exit': {
+        if (live.state === 'starting') return;                    // the rejected `ready` reports this
+        live.session = null;
+        this.closeTools(chat.id, agent.id, live);
+        if (live.turn) this.record(chat.id, agent.id, 'turn-completed', { turnId: live.turn, outcome: 'failed', error: 'the provider process ended' });
+        live.turn = null; live.approvals.clear(); live.queue = [];
+        if (live.closing) { live.state = 'stopped'; this.record(chat.id, agent.id, 'session', { state: 'stopped' }); }
+        else {
+          live.state = 'failed';
+          live.error = `the provider process ended${data.code === null || data.code === undefined ? '' : ` with code ${data.code}`}`;
+          this.record(chat.id, agent.id, 'session', { state: 'failed', reason: live.error });
+        }
+        break;
+      }
+      default:
+        this.record(chat.id, agent.id, type, data);
+        return;
+    }
+    this.changed(chat.id);
+  }
+
+  /** A turn that ends leaves no tool call open in the feed: an interrupted provider may never report its end. */
+  closeTools(chatId, agentId, live) {
+    for (const [itemId, tool] of live.tools) {
+      this.record(chatId, agentId, 'tool', { itemId, ...tool, status: 'failed', output: 'Ход завершился раньше, чем инструмент сообщил результат.' });
+    }
+    live.tools.clear();
+  }
+
+  /** The one place where text goes to a session. An idle agent starts a turn; a busy one takes it into the turn. */
+  dispatch(chatId, agentId, { inputId, source, text, attachments = [] }) {
+    const live = this.agentRuntime(chatId, agentId);
+    const before = live.state;
+    if (attachments.length) attachments = this.attachments(chatId).resolve(attachments.map(file => file.id));
+    const delivery = live.state === 'idle' ? 'turn' : 'steer';
+    if (delivery === 'turn') live.state = 'busy';
+    this.record(chatId, agentId, 'input', { inputId, source, text, delivery, ...(attachments.length ? { attachments } : {}) });
+    try { live.session.send(text, attachments); }
+    catch (error) { live.state = before; this.changed(chatId); throw error; }
+    this.changed(chatId);
+  }
+
+  drainInput(chatId, agentId) {
+    const live = this.agentRuntime(chatId, agentId);
+    while (live.queue.length) {
+      const input = live.queue.shift();
+      try { this.dispatch(chatId, agentId, input); return true; }
+      catch (error) {
+        this.record(chatId, agentId, 'notice', { level: 'error', code: 'input-failed', text: `Сообщение из очереди не передано: ${error.message}\n${input.text}`, inputId: input.inputId });
+      }
+    }
+    return false;
+  }
+
+  tick(chatId) {
+    const chat = this.catalog.chats.find(c => c.id === chatId);
+    const runtime = this.chatRuntime(chatId);
+    if (!chat || runtime.state !== 'running') return;
+    // A change of the message store is a change of what the window shows in the conversation panel.
+    const signal = runtime.link?.signal() ?? null;
+    if (signal !== runtime.signal) { runtime.signal = signal; this.changed(chatId); }
+    for (const agent of chat.agents) this.checkChat(chat, agent, false);
+  }
+
+  /**
+   * Chat delivery for one agent. Idle: every message addressed to the agent is sent at once and starts a
+   * turn, whether or not it needs a reply (the owner's choice for sessions of the editor; only participant
+   * cards are kept out of it). During a turn: only urgent messages, into the turn. The text is asked from
+   * the core at this moment.
+   */
+  async checkChat(chat, agent, force) {
+    const live = this.agentRuntime(chat.id, agent.id);
+    const link = this.chatRuntime(chat.id).link;
+    if (!link || !live.session || !live.inChat || live.permissionTask) return;
+    if (live.checking) { live.recheck ||= force; return; }        // one question to the core at a time per agent
+    const boundary = live.state === 'idle' && !live.queue.length ? 'idle' : live.state === 'busy' && live.turn ? 'tool' : null;
+    if (!boundary || (!force && !link.due(agent.id))) return;
+    const session = live.session;
+    live.checking = true;
+    try {
+      const note = await link.pending(agent.id, boundary);
+      if (live.permissionTask) await live.permissionTask.catch(() => {});
+      // The answer took time. The batch is already recorded as offered, so it is handed over even if the
+      // agent has started a turn meanwhile: it enters that turn. Only a session that is gone gets nothing.
+      if (note && live.session === session && ['idle', 'busy', 'waiting-approval'].includes(live.state)) {
+        this.dispatch(chat.id, agent.id, { inputId: newId('in'), source: 'chat', text: note.text });
+        await link.delivered(agent.id, note);
+        this.changed(chat.id);
+      }
+    } catch (error) {
+      if (live.session === session) {
+        this.record(chat.id, agent.id, 'notice', { level: 'warning', code: 'chat-delivery', text: `Доставка из чата не удалась: ${error.message}` });
+      }
+    } finally {
+      live.checking = false;
+      if (live.recheck) { live.recheck = false; this.checkChat(chat, agent, true); }
+    }
+  }
+
+  /**
+   * The conversation of the chat for the owner: the latest messages, oldest first, and for every recipient
+   * whether the message has reached it.
+   *
+   *   { chatId, total, messages: [{ id, from, to[], thread, type, needsReply, urgent, at, inReplyTo, text, truncated,
+   *       recipients: [{ id, status, reason, at }] }] }
+   *
+   *   received  inline (handed to the session by the manager) | read, ack (the agent used a chat command)
+   *   pending   due | busy (a turn is running) | offered (a list was sent, the text is not read yet)
+   *             | stopped (the participant is not running)
+   *   skipped   superseded | withdrawn | before-join
+   *
+   * `received` says the text reached the session, not that the model understood it. Nothing is marked by
+   * this call, and it works for a stopped chat.
+   */
+  async delivery(chatId, { limit = 100 } = {}) {
+    const chat = this.chat(chatId);
+    const runtime = this.chatRuntime(chatId);
+    runtime.link ??= await this.openLink(chat);
+    const count = Number.isInteger(limit) ? Math.min(500, Math.max(1, limit)) : 100;
+    const data = await runtime.link.delivery(count);
+    for (const message of data.messages) {
+      for (const recipient of message.recipients) {
+        if (recipient.status !== 'pending') continue;
+        const live = chat.agents.some(agent => agent.id === recipient.id) ? this.agentRuntime(chatId, recipient.id) : null;
+        // What the core knows (offered) is kept; the manager adds what only it knows.
+        if (!live?.session || !live.inChat) recipient.reason = 'stopped';
+        else recipient.reason ??= live.state !== 'idle' && !message.urgent ? 'busy' : 'due';
+      }
+    }
+    return { chatId, ...data };
+  }
+
+  liveAgent(chatId, agentId) {
+    this.agent(this.chat(chatId), agentId);
+    const live = this.agentRuntime(chatId, agentId);
+    if (!live.session || !['idle', 'busy', 'waiting-approval'].includes(live.state)) fail('not-running', `agent ${agentId} has no live session`);
+    return live;
+  }
+
+  /** Change one participant without stopping the team or replacing its native session. */
+  async setPermissions(chatId, agentId, { permissions } = {}) {
+    const chat = this.chat(chatId), agent = this.agent(chat, agentId);
+    if (!validPermission(agent.provider, permissions)) fail('invalid', 'Режим не поддерживается этим провайдером');
+    const mode = canonicalPermission(agent.provider, permissions);
+    const live = this.agentRuntime(chatId, agentId);
+    if (live.permissionTask || ['starting', 'stopping'].includes(this.chatRuntime(chatId).state) || live.state === 'starting' || live.closing)
+      fail('conflict', 'Дождитесь завершения текущего изменения сессии');
+    const session = live.session;
+    if (session && !session.setPermissions) fail('unsupported', 'Этот провайдер не поддерживает переключение разрешений');
+    const task = (async () => {
+      if (session) {
+        await session.setPermissions(mode);
+        if (live.session !== session) fail('not-running', 'Сессия завершилась во время смены разрешений');
+      }
+      agent.permissions = mode; chat.updatedAt = now();
+      this.storage.save();
+      const label = permissionOptions(agent.provider).find(option => option.value === mode)?.label ?? mode;
+      this.record(chatId, agentId, 'notice', { level: 'info', code: 'permissions-changed',
+        text: `Разрешения: ${label}${!session ? ' · сохранено для запуска' : live.permissionState?.pending ? ' · со следующего хода' : ''}.` });
+    })();
+    live.permissionTask = task;
+    this.changed(chatId);
+    try { await task; }
+    finally {
+      live.permissionTask = null;
+      this.changed(chatId);
+      if (this.chatRuntime(chatId).state === 'running' && live.session === session && live.state === 'idle') {
+        if (!this.drainInput(chatId, agentId)) this.checkChat(chat, agent, true);
+      }
+    }
+    return this.viewChat(chat);
+  }
+
+  /** Text from the owner. `whenBusy`: steer (into the current turn), queue (after it), interrupt (stop it, then send). */
+  sendInput(chatId, agentId, { text = '', attachments: ids = [], whenBusy = 'steer' } = {}) {
+    const live = this.liveAgent(chatId, agentId);
+    const attachments = this.attachments(chatId).resolve(ids);
+    if (typeof text !== 'string' || (!text.trim() && !attachments.length)) fail('invalid', 'the input text is empty');
+    if (!WHEN_BUSY.includes(whenBusy)) fail('invalid', `whenBusy must be one of ${WHEN_BUSY.join(', ')}`);
+    const input = { inputId: newId('in'), source: 'owner', text, attachments };
+    if (live.permissionTask) { live.queue.push(input); return { inputId: input.inputId, queued: true }; }
+    if (live.state === 'idle' || whenBusy === 'steer') {
+      this.dispatch(chatId, agentId, input);
+      return { inputId: input.inputId, queued: false };
+    }
+    if (whenBusy === 'interrupt') { live.queue.unshift(input); Promise.resolve(live.session.interrupt()).catch(() => {}); }
+    else live.queue.push(input);
+    return { inputId: input.inputId, queued: true };
+  }
+
+  async interrupt(chatId, agentId) {
+    const live = this.liveAgent(chatId, agentId);
+    if (live.state !== 'idle') await live.session.interrupt();
+  }
+
+  resolveApproval(chatId, agentId, approvalId, { decision } = {}) {
+    const live = this.liveAgent(chatId, agentId);
+    if (!['allow', 'deny'].includes(decision)) fail('invalid', 'decision must be allow or deny');
+    const request = live.approvals.get(approvalId) ?? fail('not-found', `no pending approval ${approvalId}`);
+    live.approvals.delete(approvalId);
+    live.session.approve(approvalId, decision);
+    if (!live.approvals.size && live.state === 'waiting-approval') live.state = 'busy';
+    this.record(chatId, agentId, 'approval', { ...request, status: 'resolved', decision });
+    this.changed(chatId);
+  }
+
+  /** New session for an agent whose resume was refused. Never happens without this explicit call. */
+  async recover(chatId, agentId) {
+    const chat = this.chat(chatId);
+    const agent = this.agent(chat, agentId);
+    const runtime = this.chatRuntime(chatId);
+    if (this.agentRuntime(chatId, agentId).state !== 'needs-recovery') fail('conflict', `agent ${agentId} does not need recovery`);
+    if (runtime.state !== 'running') fail('not-running', 'start the chat first');
+    await this.startAgent(chat, this.project(chat.projectId), agent, { fresh: true });
+    return this.viewChat(chat);
+  }
+
+  /** Stop every agent of the chat. The provider sessions stay resumable. */
+  async stopChat(id) {
+    const chat = this.chat(id);
+    const runtime = this.chatRuntime(id);
+    if (runtime.pending) await runtime.pending.catch(() => {});
+    if (runtime.state === 'stopped') return this.viewChat(chat);
+    runtime.state = 'stopping';
+    clearInterval(runtime.timer); runtime.timer = null;
+    this.changed(id);
+    await Promise.all(chat.agents.map(async agent => {
+      const live = this.agentRuntime(id, agent.id);
+      if (live.permissionTask) await live.permissionTask.catch(() => {});
+      live.queue = [];
+      const session = live.session;
+      if (session) {
+        live.closing = true;
+        try { await session.close(); } catch { /* the process is gone either way */ }
+        if (live.session === session) { live.session = null; this.record(id, agent.id, 'session', { state: 'stopped' }); }
+      }
+      if (live.inChat) { live.inChat = false; await runtime.link?.leave(agent.id); }
+      Object.assign(live, { state: 'stopped', error: null, turn: null, closing: false, recheck: false });
+      live.approvals.clear();
+    }));
+    runtime.state = 'stopped';
+    this.changed(id);
+    return this.viewChat(chat);
+  }
+
+  /** Close the manager. Running chats are stopped only when asked: agents are never stopped silently. */
+  async close({ stopAgents = false } = {}) {
+    if (this.closed) return;
+    const running = [...this.runtime].filter(([, runtime]) => runtime.state !== 'stopped').map(([id]) => id);
+    if (running.length && !stopAgents) fail('conflict', 'chats are running; pass stopAgents: true to stop their agents', { chats: running });
+    for (const id of running) await this.stopChat(id);
+    this.closed = true;
+    await this.worker?.close();
+    this.storage.close();
+  }
+}

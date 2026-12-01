@@ -90,3 +90,40 @@ test('T14: the command line end to end in a path with spaces and Cyrillic', () =
     for (const r of [empty, bad, sent, notice, reading, doctor]) assert.notEqual(r.status, 2);
   } finally { cleanup(dir); }
 });
+
+test('recipients split by the shell all get the message; arguments that belong nowhere are refused, not ignored', () => {
+  const dir = scratch('cli');
+  const root = path.join(dir, 'chat');
+  try {
+    run(root, ['init']);
+    for (const id of ['alice', 'bob', 'carol']) assert.equal(run(root, ['join', '--as', id, '--session', `s-${id}`]).status, 0);
+    const recipients = id => /^to: (.*)$/m.exec(run(root, ['show', id]).stdout)[1];
+    const note = (...to) => run(root, ['send', '--as', 'alice', ...to, '--thread', 'team/news', '--type', 'note', '--body', 'Заметка.', '--json']);
+
+    // PowerShell turns an unquoted `--to bob,carol` into two arguments. Both are recipients.
+    const split = note('--to', 'bob', 'carol');
+    assert.equal(split.status, 0, split.stderr);
+    assert.equal(recipients(split.json.id), 'bob, carol');
+    assert.equal(recipients(note('--to', 'bob,carol').json.id), 'bob, carol');
+    assert.equal(recipients(note('--to', 'bob', '--to', 'carol').json.id), 'bob, carol');
+    assert.equal(recipients(note('--to=bob,carol').json.id), 'bob, carol');
+    assert.equal(recipients(note('--to', 'all').json.id), 'bob, carol');
+    assert.equal(run(root, ['status', '--as', 'carol', '--json']).json.unread, 5, 'all five notes reached the second recipient');
+    // The launchers append --chat after the caller's arguments: the list ends at the next option.
+    const last = run(root, ['send', '--as', 'alice', '--thread', 'team/news', '--type', 'note', '--body', 'В конце.', '--json', '--to', 'bob', 'carol']);
+    assert.equal(recipients(last.json.id), 'bob, carol');
+
+    const before = run(root, ['thread', 'team', '--json']).json.count;
+    const stray = run(root, ['send', '--as', 'alice', '--to', 'bob', '--thread', 'team/news', '--type', 'note', '--closes', 'x', 'y', '--body', 'Не должно уйти.']);
+    assert.equal(stray.status, 1);
+    assert.match(stray.stderr, /unexpected argument for send: y\. Nothing was done\./);
+    assert.match(stray.stderr, /--to 'id1,id2'/);
+    const unnamed = run(root, ['send', '--as', 'alice', '--to', 'bob', '--thread', 'team/news', '--type', 'note', '--body', 'Текст', 'без', 'кавычек']);
+    assert.equal(unnamed.status, 1);
+    assert.match(unnamed.stderr, /unexpected arguments for send: без кавычек/);
+    assert.equal(run(root, ['reply', split.json.id, 'лишнее', '--as', 'bob', '--body', 'x']).status, 1);
+    assert.equal(run(root, ['who', 'лишнее']).status, 1);
+    assert.equal(run(root, ['thread', 'team', '--json']).json.count, before, 'a refused command publishes nothing');
+    assert.match(run(root, ['help']).stdout, /--to 'id1,id2'/);
+  } finally { cleanup(dir); }
+});

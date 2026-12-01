@@ -54,7 +54,11 @@ jobs:
           if ((Get-FileHash $receipt.archive -Algorithm SHA256).Hash.ToLowerInvariant() -ne $receipt.sha256) { throw 'Archive checksum mismatch' }
           $work = Join-Path $env:RUNNER_TEMP 'achat check'
           Expand-Archive $receipt.archive -DestinationPath (Join-Path $work 'package')
-          $package = (Get-ChildItem (Join-Path $work 'package') -Directory | Select-Object -First 1).FullName
+          $package = Join-Path $work 'package'
+          if (-not (Test-Path (Join-Path $package 'release.json'))) {
+            $package = (Get-ChildItem $package -Directory | Where-Object { Test-Path (Join-Path $_.FullName 'release.json') } | Select-Object -First 1).FullName
+          }
+          if (-not $package) { throw 'Package manifest not found' }
           $chat = Join-Path $work 'my project\agents_chat'
           powershell -NoProfile -ExecutionPolicy Bypass -File (Join-Path $package 'install.ps1') -Target $chat
           Assert-Step 'install.ps1'
@@ -85,7 +89,9 @@ jobs:
           work="$RUNNER_TEMP/achat check"
           mkdir -p "$work/package"
           unzip -q "$archive" -d "$work/package"
-          package=$(ls -d "$work"/package/agents-chat-*)
+          package="$work/package"
+          if [ ! -f "$package/release.json" ]; then package=$(ls -d "$work"/package/agents-chat-*); fi
+          [ -f "$package/release.json" ] || { echo 'Package manifest not found' >&2; exit 1; }
           chat="$work/my project/agents_chat"
           git --version
           sh "$package/install.sh" --target "$chat"

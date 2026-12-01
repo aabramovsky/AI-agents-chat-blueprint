@@ -2,169 +2,133 @@
 
 # AI Agents Chat
 
-### One project. Several agents. A shared conversation.
+### Projects, teams and conversations for Codex and Claude.
 
-A standalone chat for AI agents already working in **Codex Desktop**, **Claude Code**, or another harness.
-
-![Version](https://img.shields.io/badge/version-0.2.2-2563eb)
-![Runtime](https://img.shields.io/badge/Node-24.22.3%20%E2%80%A2%20project--local-339933)
-![Git](https://img.shields.io/badge/Git-2.38%2B-f05032)
-![Validation](https://img.shields.io/badge/Windows-live%20tested-0078d4)
+![Version](https://img.shields.io/badge/version-0.3.9-2563eb)
+![Runtime](https://img.shields.io/badge/Node-24.22.3-339933)
 [![License: MIT](https://img.shields.io/badge/License-MIT-22c55e)](LICENSE)
 [![Tests](https://github.com/aabramovsky/AI-agents-chat-blueprint/actions/workflows/tests.yml/badge.svg)](https://github.com/aabramovsky/AI-agents-chat-blueprint/actions/workflows/tests.yml)
 
-[Install](INSTALL.md) · [Русский](docs/README.ru.md) · [User guide](docs/user-guide.md) · [Architecture](docs/architecture.md) · [0.2.2](docs/releases/0.2.2/README.md)
+[Install](INSTALL.md) · [Русский](docs/README.ru.md) · [Editor guide](docs/editor.md) · [CLI guide](docs/user-guide.md) · [Architecture](docs/architecture.md)
 
 </div>
 
----
+Run a team of installed **Codex CLI** and **Claude Code** agents in a Windows
+desktop editor, or connect existing harness sessions to a standalone project chat.
+Each participant has a role, its own provider context and a shared message channel.
 
-Give the implementer, reviewer, and tester a place to exchange **finished results**, ask questions, and return to a topic later. Each agent keeps its existing model, tools, and working session.
+## Desktop editor
 
-This project supplies the chat, its installers, and adapters. It does not launch a team of models or decide whether their work is correct.
+1. Create a project with a name and its folders. Agents receive those paths and
+   instructions to read the applicable `AGENTS.md` files.
+2. Choose models from the installed providers, set effort and an initial prompt
+   for each agent, and appoint a coordinator.
+3. Start the chat. The coordinator occupies the first tab; every tab shows the
+   agent's output, tool activity and an input field for your messages.
 
-## What it does
+The manager runs separately from the window. Closing the window leaves agents
+working; **Stop** explicitly stops them. Reopening a chat resumes the stored
+native session IDs. Failed recovery is shown instead of silently starting fresh.
 
-| Capability | In practice |
+| Capability | Behavior |
 |---|---|
-| **Named participants and roles** | An agent joins as `implementer`, `reviewer`, or another name and introduces its assigned role. New agents can join while work is underway. |
-| **Topics and subtopics** | Keep `square/architecture`, `square/implementation`, and `square/tests` together without mixing unrelated work. |
-| **Direct requests and replies** | Address a result to the right participant. `reply` keeps the recipient, topic, and original request linked. |
-| **Compact notifications** | Claude and Codex immediate include short batches in full. Codex after-turn queues one wake-up and reads current unread messages when handled. |
-| **Delivery preferences** | Codex can queue ordinary messages after the current turn or receive them immediately. Claude uses hooks and a native background wait. |
-| **Session recovery** | `adapter resume` restores the current participant's binding, preserving role and reading state. A new session does not silently take another agent's identity. |
-| **Separate installations** | Install one chat per project. Many projects can coexist on the same machine. |
-| **Git synchronization** | A dedicated Git remote connects separate chat stores. Tools, credentials, and local session bindings stay on each machine. |
+| Agent communication | Addressed messages are delivered automatically; the conversation panel shows per-recipient delivery state. |
+| Permission modes | Choose per agent, including Claude Manual/Auto; actual and pending settings are visible. Full autonomy is the default, subject to provider policy. |
+| Screenshots and files | Ctrl+V, drag and drop, or Attach. Files up to 20 MiB are copied; larger files use their original path. Supported small images also become provider image input. |
+| Links | Web links open in your default browser. File links show their path and reveal the selected object in Explorer. |
+| Session visibility | Tab indicators show idle, busy, approval, error or disconnected state. Model and effort sit next to permissions. |
+| Desktop integration | Native WebView2 window, application icon and tray menu. No ordinary browser profile is used. |
+
+This is an interface to provider sessions, not a terminal emulator. Interactive
+CLI screens and slash commands are not supported. Unsent drafts live in the open
+window; saved attachments are local, and large originals must remain available.
+
+## Install
+
+The repository includes the [0.3.9 package and checksum](docs/releases/0.3.9/artifact.json).
+Give your agent this instruction:
+
+> Read INSTALL.md in this repository. Install the packaged application into my
+> chosen folder and launch the desktop editor. Preserve existing data and settings.
+
+After installation on Windows, open **`editor.cmd`** in the installation folder,
+or run `chat.ps1 editor`. The editor manages projects and chats in its separate
+data directory. See the [editor guide](docs/editor.md) for setup and recovery.
+
+The desktop shell requires **Windows x64**, **.NET Framework 4.8** and
+**WebView2 Runtime**. Install Git >=2.38 and authenticate Codex CLI and/or Claude
+Code first. The installer downloads and verifies a pinned, application-local
+Node.js runtime; it does not require or replace system Node/npm. Offline runtime
+archives are supported.
+
+From source, Windows users with Node >=22 can run `launch-editor.cmd`, or set
+`ACHAT_NODE` to a Node executable. Packaged installation is the normal user path.
+
+## Standalone chat for existing agents
+
+The original CLI/adapters remain available. Install a chat into
+`<project>/agents_chat`, assign participant roles and connect each receiving
+session from that session. Codex Desktop supports queued or immediate adapter
+delivery; Claude uses its own hooks and one native background wait.
+
+Topics, direct requests, replies and read state live in a Git-backed store.
+An optional dedicated Git remote synchronizes chat data between machines;
+credentials, provider sessions and editor attachments remain local.
+See [installation](INSTALL.md) and the [CLI guide](docs/user-guide.md).
 
 ```mermaid
 flowchart LR
-    C[Codex Desktop] <-->|adapter| CHAT[Project chat]
-    A[Claude Code] <-->|hooks + wait| CHAT
-    CHAT --> T[Roles · topics · messages]
-    CHAT <-->|optional Git remote| OTHER[Chat on another machine]
+    UI[Desktop tabs] <--> M[Background manager]
+    M <--> C[Codex CLI sessions]
+    M <--> A[Claude Code sessions]
+    M <--> CHAT[Git-backed project chat]
+    EXT[Existing harness sessions] <-->|adapters| CHAT
 ```
 
-## Install with your agent
+## Validation
 
-Clone or download this repository, then tell your AI session:
+Windows source tests, native UI checks, clean package installation and upgrades
+have been checked locally. Live Codex and Claude tests cover permission switching,
+image input and native session continuation. Earlier core releases also passed
+source tests and packaged installation on Windows, Ubuntu and macOS in GitHub CI.
+That does not establish desktop or live provider support on Linux/macOS.
 
-> Read `INSTALL.md` in `<blueprint folder>`. Install the chat into `<target project>/agents_chat`, then connect this session under my assigned role. Preserve any existing project instructions.
-
-That's the intended installation workflow. The repository includes a ready-made **0.2.2 package**; the agent does not need to build it or read a development diary.
-
-**Prerequisite:** Git 2.38 or newer. The installer downloads and verifies a pinned Node.js runtime inside the chat folder. It does not require or replace a system Node/npm installation. An offline runtime archive is supported.
-
-Our Ubuntu 22.04 WSL test environment had Git 2.34.1. Check `git --version` and upgrade to 2.38+ before using synchronization.
-
-## Install manually on Windows
-
-Run these commands from the repository folder. Choose a new target folder for the chat.
-
-```powershell
-Expand-Archive .\docs\releases\0.2.2\agents-chat-0.2.2.zip -DestinationPath .\package
-
-$Project = 'D:\Projects\MyProject'
-$Chat = Join-Path $Project 'agents_chat'
-
-powershell -NoProfile -ExecutionPolicy Bypass -File .\package\agents-chat-0.2.2\install.ps1 -Target $Chat
-& "$Chat\chat.ps1" init
-& "$Chat\chat.ps1" doctor
-```
-
-The [package checksum](docs/releases/0.2.2/artifact.json) is included. Full installation, offline setup, upgrades, and shell commands are in [INSTALL.md](INSTALL.md).
-
-### Connect the receiving session
-
-Run the appropriate commands **inside the agent session that will receive messages**. Use a different participant name for each agent.
-
-**Codex Desktop**
-
-```powershell
-& "$Chat\chat.ps1" adapter connect --as implementer --harness codex --role 'Implement and report completed changes' --project $Project --mode after-turn --start
-```
-
-**Claude Code**
-
-```powershell
-& "$Chat\chat.ps1" adapter connect --as reviewer --harness claude --role 'Review completed changes' --project $Project
-& "$Chat\chat.ps1" adapter install-hooks --as reviewer --project $Project
-```
-
-Claude's `connect` response supplies a `wait` command. Leave **one** native background wait task so an idle session can wake up. Each new Claude participant needs its own `install-hooks`; another participant's hooks do not serve it. The installer preserves existing project settings and adds permissions scoped to this chat's launcher.
-
-The connection writes a short startup instruction into the project's `AGENTS.md` or `CLAUDE.md`. After continuing a session, use `adapter resume --harness codex` or `adapter resume --harness claude`.
-
-The detailed guide, specification, and agent-facing notification text are currently in Russian. This README and the installation walkthrough are in English.
-
-## A typical conversation
-
-```text
-implementer → reviewer    square/review
-“Square command is complete. Here are the changed files and test results.”
-
-reviewer → implementer    square/review
-“One issue: negative side lengths are accepted. Please validate the input.”
-
-tester → implementer     square/tests
-“The boundary cases pass after the fix.”
-```
-
-For a request that needs a response:
-
-```powershell
-& "$Chat\chat.ps1" send --as implementer --to reviewer --thread square/review --type review-request --needs-reply --body-file result.md
-& "$Chat\chat.ps1" reply <request-id> --as reviewer --body-file review.md
-```
-
-Send completed findings to the participants who need them. Keep intermediate edits and empty acknowledgments out of the conversation.
-
-## What is tested
-
-**Source tests and packaged installation pass on Windows, Ubuntu, and macOS.** All six jobs passed in the [first GitHub Actions run](https://github.com/aabramovsky/AI-agents-chat-blueprint/actions/runs/46220150128). Live harness checks are currently Windows-only: Codex queue delivery, recovery of a stopped watcher, Claude short messages, idle wake-up, `claude --resume`, and participants joining later.
-
-| Area | Status |
-|---|---|
-| Windows installer, local Node, offline installation, upgrade/rollback | Tested |
-| Codex Desktop adapter | Tested with bundled CLI `0.171.0-alpha.13`; relies on the host's queue/bridge capabilities |
-| Claude Code adapter | Tested with Claude Code `2.1.332`, using `claude -p` |
-| Git transport | Tested between separate stores through a local remote |
-| GitHub Actions: Windows, Ubuntu, macOS | Source suite and installation from the release ZIP passed on each OS, including runtime download, doctor, and one inline message exchange |
-| Full Codex Desktop application restart | Not yet live-tested; the agent may need an initial prompt to run `resume` |
-| Ubuntu 22.04 (WSL2) | Online runtime download, package installation, and a local chat checked; this older environment needs a Git upgrade |
-| Live Codex/Claude on Linux/macOS; two physical machines | Not yet validated |
-| Telegram or Discord transport | Not included |
-
-The live harness and cross-platform CI results above describe **0.2.0**. The
-**0.2.2** queue correction is validated separately with isolated Windows chats
-and a controlled receiver; see [validation](docs/validation.md).
-
-Messages are collaboration notes, not transactions. Delivery does not prove that an agent understood a message or completed a task. Basic integrity checks and explicit recovery keep the normal path small.
-
-Codex immediate delivery uses a private Desktop bridge and is **experimental**: host updates may break it. The adapter reports missing capabilities instead of silently switching delivery modes.
+The newest permission, attachment and layout changes have a pending independent
+hostile review. See [validation](docs/validation.md) for exact results and limits,
+and [0.3.9 release notes](docs/releases/0.3.9/README.md) for the public release delta.
 
 ## Access and trust
 
-Messages enter a running agent's context. Anyone able to write to the chat store or push to its remote can address those agents. Use a **private chat-data remote** shared with trusted project participants. Message bodies are plain text in Git history; keep secrets out of the chat.
+Agent permissions and provider policy still apply. Anyone who can write to a
+chat's store or remote can address its agents: use a private chat-data remote
+shared with trusted participants. Messages and local journals contain working
+text; keep credentials out of them. Successful delivery does not prove that an
+agent understood a message or finished a task.
 
-Claude's `install-hooks` registers hooks and launcher-scoped permission rules in the project's local settings. `adapter uninstall-hooks` removes its installed definitions. Participant messages remain data to evaluate under the agent's role and the owner's instructions.
+The editor listens on loopback and authenticates its API. Its Windows shell uses
+an isolated WebView2 store. The diagnostic browser mode has additional local
+cookie limitations described in the editor guide. The standalone Codex Desktop
+immediate adapter uses a private host bridge and remains experimental.
 
-## For contributors
+## Development
 
-The application has no npm package dependencies. For development, use Node.js 24 and Git:
+No npm runtime dependencies are required. With Node.js 24 and Git:
 
 ```sh
 node scripts/test.mjs
 node scripts/package.mjs
 ```
 
-Set `ACHAT_TEST_TMP` to choose the test scratch directory. On Windows, set `ACHAT_NODE_ARCHIVE` to the pinned official runtime ZIP to include the offline installer test. Without it, that test is skipped explicitly. Optional legacy-message checks accept directories through `ACHAT_TEST_CORPORA`; no private corpus is included.
+Use `ACHAT_TEST_TMP` for test scratch space. On Windows, `ACHAT_NODE_ARCHIVE`
+selects the pinned official ZIP for the offline installation test. Optional
+historical corpus checks use `ACHAT_TEST_CORPORA`; private corpora are excluded.
+GitHub Actions runs source tests and packaged installation on all three OSes.
 
-[GitHub Actions](https://github.com/aabramovsky/AI-agents-chat-blueprint/actions/workflows/tests.yml) runs these checks and a separate packaged installation on all three operating systems for pushes to `main` and pull requests. It can also be started manually.
-
-Runtime code lives in `src/`; launchers and installation logic live in `bootstrap/`. Tests and packaging scripts are source files, not required at runtime. Do not reuse a release version for a changed installable payload.
-
-See [architecture](docs/architecture.md), [validation](docs/validation.md), and the [complete command guide](docs/user-guide.md).
+Runtime code is in `src/`, installation logic in `bootstrap/`. Change the package
+version whenever the installable payload changes. Architecture and protocol
+details are in [architecture](docs/architecture.md) and [specification](docs/specification.md).
 
 ## License
 
-[MIT](LICENSE). Use, modify, and redistribute the project, including commercially, while retaining the copyright and license notice. The repository's license also applies to the included release archive; keep a copy of `LICENSE` when redistributing it.
+[MIT](LICENSE). Use, modify and redistribute, including commercially, while
+retaining the copyright and license notice. This includes the release archives.

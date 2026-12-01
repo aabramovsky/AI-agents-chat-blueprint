@@ -1,0 +1,53 @@
+<!doctype html>
+<html lang="ru">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <meta name="color-scheme" content="light dark" />
+    <title>Agents Chat — редактор чатов</title>
+    <link rel="icon" href="/favicon.ico" />
+    <link rel="stylesheet" href="/style.css" />
+    <script type="module" src="/app.js"></script>
+  </head>
+  <body>
+    <div id="app" class="app-shell">
+      <aside class="sidebar" aria-label="Проекты и чаты">
+        <a class="brand" href="#" id="home-link">
+          <img class="brand-mark" src="/icon.svg" alt="" aria-hidden="true" />
+          <span>Agents Chat<small>Рабочее пространство</small></span>
+        </a>
+        <div class="sidebar-heading">
+          <span>ПРОЕКТЫ</span
+          ><button
+            class="icon-button"
+            id="new-project"
+            aria-label="Создать проект"
+            title="Создать проект"
+          >
+            +
+          </button>
+        </div>
+        <nav
+          id="project-list"
+          class="project-list"
+          aria-label="Список проектов"
+        ></nav>
+        <div class="sidebar-bottom">
+          <button id="environment-button" class="environment-button">
+            <span class="status-dot" id="environment-dot"></span
+            ><span>Среда и модели</span><span class="arrow">↗</span>
+          </button>
+          <p>Закрытие окна не останавливает агентов.</p>
+        </div>
+      </aside>
+      <main class="main-pane" id="main" tabindex="-1">
+        <div class="loading-state">
+          <span class="spinner"></span>Подключаем рабочее пространство…
+        </div>
+      </main>
+    </div>
+    <div id="toast" role="status" aria-live="polite" class="toast" hidden></div>
+    <dialog id="editor-dialog" aria-labelledby="dialog-title"></dialog>
+    <noscript>Для редактора нужно включить JavaScript.</noscript>
+  </body>
+</html>

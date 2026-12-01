@@ -1,0 +1,313 @@
+using System;
+using System.Drawing;
+using System.IO;
+using System.Diagnostics;
+using System.Collections.Generic;
+using System.Runtime.InteropServices;
+using System.Web.Script.Serialization;
+using System.Threading.Tasks;
+using System.Windows.Forms;
+using Microsoft.Web.WebView2.Core;
+using Microsoft.Web.WebView2.WinForms;
+
+internal sealed class EditorWindow : Form
+{
+    private readonly WebView2 view = new WebView2();
+    private readonly Uri entry;
+    private readonly string dataDirectory;
+    private readonly string readyFile;
+    private readonly NotifyIcon tray = new NotifyIcon();
+    private readonly ContextMenuStrip trayMenu = new ContextMenuStrip();
+
+    public EditorWindow(Uri url, string data, string ready)
+    {
+        entry = url;
+        dataDirectory = data;
+        readyFile = ready;
+        Text = "Agents Chat — редактор чатов";
+        ClientSize = new Size(1280, 820);
+        MinimumSize = new Size(760, 560);
+        StartPosition = FormStartPosition.CenterScreen;
+        BackColor = Color.White;
+        using (var stream = typeof(EditorWindow).Assembly.GetManifestResourceStream("AgentsChat.Icon"))
+            Icon = new Icon(stream);
+        trayMenu.Items.Add("Показать окно", null, (sender, args) => RestoreWindow());
+        trayMenu.Items.Add("Закрыть окно", null, (sender, args) => Close());
+        tray.Icon = Icon;
+        tray.Text = "Agents Chat";
+        tray.ContextMenuStrip = trayMenu;
+        tray.DoubleClick += (sender, args) => RestoreWindow();
+        tray.Visible = true;
+        view.Dock = DockStyle.Fill;
+        Controls.Add(view);
+        Shown += async (sender, args) => await InitializeView();
+        FormClosed += (sender, args) => {
+            tray.Visible = false;
+            tray.Dispose();
+            trayMenu.Dispose();
+            view.Dispose();
+            Icon.Dispose();
+        };
+    }
+
+    private void RestoreWindow()
+    {
+        Show();
+        if (WindowState == FormWindowState.Minimized) WindowState = FormWindowState.Normal;
+        Activate();
+    }
+
+    private async Task InitializeView()
+    {
+        try
+        {
+            // This is an embedded runtime, never a normal Edge/Chrome browser profile.
+            var options = new CoreWebView2EnvironmentOptions();
+            options.AllowSingleSignOnUsingOSPrimaryAccount = false;
+            var environment = await CoreWebView2Environment.CreateAsync(null, dataDirectory, options);
+            await view.EnsureCoreWebView2Async(environment);
+            var settings = view.CoreWebView2.Settings;
+            settings.IsGeneralAutofillEnabled = false;
+            settings.IsPasswordAutosaveEnabled = false;
+            settings.AreDefaultContextMenusEnabled = false;
+            settings.AreDevToolsEnabled = false;
+            settings.IsStatusBarEnabled = false;
+            settings.AreBrowserAcceleratorKeysEnabled = false;
+            settings.IsWebMessageEnabled = true;
+            await view.CoreWebView2.AddScriptToExecuteOnDocumentCreatedAsync("window.__agentsChatReveal = true; window.__agentsChatAttachments = true;");
+            view.CoreWebView2.WebMessageReceived += async (sender, args) => {
+                Uri source;
+                if (!Uri.TryCreate(args.Source, UriKind.Absolute, out source) ||
+                    source.GetLeftPart(UriPartial.Authority) != entry.GetLeftPart(UriPartial.Authority)) return;
+                var json = new JavaScriptSerializer();
+                string id = null;
+                string responseType = "reveal-result";
+                try {
+                    var request = json.Deserialize<Dictionary<string, string>>(args.WebMessageAsJson);
+                    if (request == null || !request.ContainsKey("type") ||
+                        !request.TryGetValue("id", out id) || id == null || id.Length > 80) return;
+                    if (request["type"] == "clipboard" || request["type"] == "file-paths") {
+                        responseType = "attachment-result";
+                        object data;
+                        if (request["type"] == "clipboard") data = ReadClipboard();
+                        else {
+                            var paths = new List<string>();
+                            if (args.AdditionalObjects != null) foreach (var item in args.AdditionalObjects) {
+                                var file = item as CoreWebView2File;
+                                paths.Add(file == null ? "" : file.Path);
+                                if (paths.Count > 10) throw new InvalidOperationException("Можно прикрепить не больше 10 файлов за раз.");
+                            }
+                            data = new { paths };
+                        }
+                        view.CoreWebView2.PostWebMessageAsJson(json.Serialize(new { type = responseType, id, ok = true, data }));
+                        return;
+                    }
+                    if (request["type"] != "reveal-file") return;
+                    await DesktopLinks.Reveal(request["path"]);
+                    view.CoreWebView2.PostWebMessageAsJson(json.Serialize(new { type = "reveal-result", id, ok = true }));
+                } catch (Exception error) {
+                    if (id != null && !IsDisposed)
+                        view.CoreWebView2.PostWebMessageAsJson(json.Serialize(new { type = responseType, id, ok = false, error = error.Message }));
+                }
+            };
+            view.CoreWebView2.NavigationStarting += (sender, args) => {
+                Uri target;
+                if (!Uri.TryCreate(args.Uri, UriKind.Absolute, out target) ||
+                    target.Scheme != entry.Scheme || target.Host != entry.Host || target.Port != entry.Port)
+                    args.Cancel = true;
+            };
+            view.CoreWebView2.NewWindowRequested += (sender, args) => { args.Handled = true; };
+            view.CoreWebView2.PermissionRequested += (sender, args) => { args.State = CoreWebView2PermissionState.Deny; };
+            view.CoreWebView2.DownloadStarting += (sender, args) => { args.Cancel = true; };
+            view.CoreWebView2.NavigationCompleted += (sender, args) => {
+                if (args.IsSuccess) File.WriteAllText(readyFile, "ready");
+                else File.WriteAllText(readyFile, "error: Не удалось открыть интерфейс: " + args.WebErrorStatus);
+            };
+            view.CoreWebView2.Navigate(entry.AbsoluteUri);
+        }
+        catch (Exception error)
+        {
+            var message = "Не удалось открыть окно редактора. Требуется Microsoft Edge WebView2 Runtime.\n\n" + error.Message;
+            File.WriteAllText(readyFile, "error: " + message);
+            MessageBox.Show(this, message, "Agents Chat", MessageBoxButtons.OK, MessageBoxIcon.Error);
+            Close();
+        }
+    }
+
+    private object ReadClipboard()
+    {
+        if (Clipboard.ContainsFileDropList()) {
+            var paths = new List<string>();
+            foreach (string file in Clipboard.GetFileDropList()) {
+                paths.Add(file);
+                if (paths.Count > 10) throw new InvalidOperationException("Можно прикрепить не больше 10 файлов за раз.");
+            }
+            return new { paths };
+        }
+        if (Clipboard.ContainsImage()) {
+            using (var image = Clipboard.GetImage()) {
+                if (image == null) throw new InvalidOperationException("Не удалось прочитать изображение.");
+                if ((long)image.Width * image.Height > 100000000) throw new InvalidOperationException("Изображение слишком большое. Сохраните его в файл и прикрепите по пути.");
+                var folder = Path.Combine(Path.GetDirectoryName(dataDirectory), "clipboard");
+                Directory.CreateDirectory(folder);
+                var file = Path.Combine(folder, "Скриншот-" + DateTime.Now.ToString("yyyyMMdd-HHmmss") + "-" + Guid.NewGuid().ToString("N") + ".png");
+                image.Save(file, System.Drawing.Imaging.ImageFormat.Png);
+                return new { paths = new string[] { file } };
+            }
+        }
+        var text = Clipboard.ContainsText() ? Clipboard.GetText() : "";
+        if (text.Length > 1000000) throw new InvalidOperationException("Текст слишком большой. Прикрепите его файлом.");
+        return new { text };
+    }
+
+    [STAThread]
+    private static int Main(string[] args)
+    {
+        if (args.Length == 2 && (args[0] == "--open-web" || args[0] == "--reveal"))
+            return DesktopLinks.Open(args[0], args[1]);
+        Uri url;
+        if (args.Length != 3 || !Uri.TryCreate(args[0], UriKind.Absolute, out url) ||
+            url.Scheme != "http" || url.Host != "127.0.0.1" || url.UserInfo.Length != 0) return 2;
+        Directory.CreateDirectory(args[1]);
+        Application.EnableVisualStyles();
+        Application.SetCompatibleTextRenderingDefault(false);
+        Application.Run(new EditorWindow(url, args[1], args[2]));
+        return 0;
+    }
+}
+
+internal static class DesktopLinks
+{
+    [DllImport("ole32.dll")]
+    private static extern int CoInitializeEx(IntPtr reserved, uint concurrency);
+    [DllImport("ole32.dll")]
+    private static extern void CoUninitialize();
+    [DllImport("shell32.dll", CharSet = CharSet.Unicode)]
+    private static extern int SHParseDisplayName(string name, IntPtr bind, out IntPtr item, uint attributes, out uint found);
+    [DllImport("shell32.dll")]
+    private static extern int SHOpenFolderAndSelectItems(IntPtr item, uint count, IntPtr children, uint flags);
+    [DllImport("user32.dll")]
+    private static extern bool SetForegroundWindow(IntPtr window);
+    [DllImport("user32.dll")]
+    private static extern IntPtr GetForegroundWindow();
+    [DllImport("user32.dll")]
+    private static extern bool IsIconic(IntPtr window);
+    [DllImport("user32.dll")]
+    private static extern bool ShowWindow(IntPtr window, int command);
+
+    private static bool ValidTarget(string target)
+    {
+        return !String.IsNullOrEmpty(target) && target.Length <= 8192 && !Array.Exists(target.ToCharArray(), ch =>
+            Char.IsControl(ch) || (ch >= '\u202a' && ch <= '\u202e') || (ch >= '\u2066' && ch <= '\u2069'));
+    }
+
+    private static void Release(object value)
+    {
+        if (value != null && Marshal.IsComObject(value)) Marshal.ReleaseComObject(value);
+    }
+
+    internal static async Task Reveal(string target)
+    {
+        // Run from the foreground editor process, not its detached HTTP manager.
+        if (!ValidTarget(target)) throw new ArgumentException("Недопустимый путь.");
+        target = target.Replace('/', '\\');
+        if (!Path.IsPathRooted(target) || target.StartsWith(@"\\?\") || target.StartsWith(@"\\.\") ||
+            (!File.Exists(target) && !Directory.Exists(target)))
+            throw new ArgumentException("Файл или папка не найдены.");
+        target = Path.GetFullPath(target);
+        var parent = Path.GetDirectoryName(target.TrimEnd('\\'));
+        var folderPath = String.IsNullOrEmpty(parent) ? target : parent;
+        IntPtr item = IntPtr.Zero;
+        uint attributes;
+        Marshal.ThrowExceptionForHR(CoInitializeEx(IntPtr.Zero, 2));
+        object shell = null, windows = null;
+        try {
+            Marshal.ThrowExceptionForHR(SHParseDisplayName(target, IntPtr.Zero, out item, 0, out attributes));
+            Marshal.ThrowExceptionForHR(SHOpenFolderAndSelectItems(item, 0, IntPtr.Zero, 0));
+            shell = Activator.CreateInstance(Type.GetTypeFromProgID("Shell.Application"));
+            windows = ((dynamic)shell).Windows();
+            var watch = Stopwatch.StartNew();
+            bool fallbackOpened = false;
+            while (watch.ElapsedMilliseconds < 7000) {
+                for (int i = 0; i < (int)((dynamic)windows).Count; i++) {
+                    object window = null, document = null, folder = null, self = null, selected = null;
+                    try {
+                        window = ((dynamic)windows).Item(i);
+                        document = ((dynamic)window).Document;
+                        folder = ((dynamic)document).Folder;
+                        self = ((dynamic)folder).Self;
+                        string openedPath = ((dynamic)self).Path;
+                        if (!String.Equals(openedPath.TrimEnd('\\'), folderPath.TrimEnd('\\'), StringComparison.OrdinalIgnoreCase)) continue;
+                        if (!String.IsNullOrEmpty(parent)) {
+                            selected = ((dynamic)folder).ParseName(Path.GetFileName(target.TrimEnd('\\')));
+                            if (selected == null) continue;
+                            // Select, deselect others, scroll into view, and focus the item.
+                            ((dynamic)document).SelectItem(selected, 1 | 4 | 8 | 16);
+                        }
+                        IntPtr hwnd = new IntPtr((long)((dynamic)window).HWND);
+                        if (IsIconic(hwnd)) ShowWindow(hwnd, 9); // SW_RESTORE only if minimized
+                        SetForegroundWindow(hwnd);
+                        await Task.Delay(80);
+                        if (GetForegroundWindow() == hwnd) return;
+                    } catch (COMException) { // An Explorer window can close during enumeration.
+                    } catch (Microsoft.CSharp.RuntimeBinder.RuntimeBinderException) {
+                        // A new window may not yet have Document; non-folder shell windows have no Folder.
+                    } finally {
+                        Release(selected); Release(self); Release(folder); Release(document); Release(window);
+                    }
+                }
+                if (!fallbackOpened && watch.ElapsedMilliseconds >= 1800) {
+                    // A successful shell request is not proof that Explorer opened a window.
+                    ((dynamic)shell).Open(folderPath);
+                    fallbackOpened = true;
+                }
+                await Task.Delay(120);
+            }
+            throw new InvalidOperationException("Не удалось вывести нужную папку Проводника на передний план. Попробуйте ещё раз.");
+        } finally {
+            Release(windows); Release(shell);
+            if (item != IntPtr.Zero) Marshal.FreeCoTaskMem(item);
+            CoUninitialize();
+        }
+    }
+
+    internal static int Open(string action, string target)
+    {
+        try
+        {
+            if (!ValidTarget(target)) return 2;
+            if (action == "--open-web")
+            {
+                Uri url;
+                if (!Uri.TryCreate(target, UriKind.Absolute, out url) ||
+                    (url.Scheme != "http" && url.Scheme != "https") || url.Host.Length == 0 || url.UserInfo.Length != 0) return 2;
+                Process.Start(new ProcessStartInfo(url.AbsoluteUri) { UseShellExecute = true });
+            }
+            else
+            {
+                // Reveal an existing filesystem item; never execute the referenced file.
+                if (!Path.IsPathRooted(target) || target.StartsWith(@"\\?\") || target.StartsWith(@"\\.\") ||
+                    (!File.Exists(target) && !Directory.Exists(target))) return 2;
+                IntPtr item = IntPtr.Zero;
+                uint attributes;
+                var initialized = CoInitializeEx(IntPtr.Zero, 2);
+                Marshal.ThrowExceptionForHR(initialized);
+                try
+                {
+                    Marshal.ThrowExceptionForHR(SHParseDisplayName(Path.GetFullPath(target), IntPtr.Zero, out item, 0, out attributes));
+                    Marshal.ThrowExceptionForHR(SHOpenFolderAndSelectItems(item, 0, IntPtr.Zero, 0));
+                }
+                finally {
+                    if (item != IntPtr.Zero) Marshal.FreeCoTaskMem(item);
+                    CoUninitialize();
+                }
+            }
+            return 0;
+        }
+        catch (Exception error)
+        {
+            Console.Error.WriteLine(error.Message);
+            return 1;
+        }
+    }
+}
