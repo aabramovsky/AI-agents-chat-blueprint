@@ -1,6 +1,6 @@
 // Where the editor keeps its data, and how a data directory is recognised, created and taken.
 // Every path below the data directory is built here; no other module joins them by hand.
-// The agreed layout is described in dev-history/021 central_storage_agreed_plan.md.
+// For the user of the editor the layout is described in docs/editor.md.
 //
 //   <home>/storage.json            layout version and the id of this data directory; written last
 //   <home>/catalog.json            only a guard: the editor of 0.3.x refuses to open a catalog of schema 2

@@ -1,4 +1,4 @@
-// Editor data on disk (dev-history/021 central_storage_agreed_plan.md). Every fact has one home:
+// Editor data on disk, in the places named by layout.mjs. Every fact has one home:
 //
 //   config/settings.json                          settings of this installation
 //   projects/<project>/project.json               a project: id, name, source folders

@@ -5,6 +5,9 @@ This is the entry point for an AI session asked to install the chat from this bl
 For the desktop editor, install once into a central application folder, such as
 `D:\AgentsChat\Application`, then run its `chat.ps1 editor --home 'D:\AgentsChat\Editor'`.
 Create projects and teams in the GUI; this route does not need `init`. Editor
+data paths on Windows must be at most 79 UTF-16 units long; choose a short path.
+Long project/chat folder names are shortened as needed; GUI titles stay complete.
+Editor
 0.4 data is incompatible with 0.3.x: choose a new data directory. Existing editor
 data is not migrated or deleted. The standalone CLI workflow below remains available.
 
