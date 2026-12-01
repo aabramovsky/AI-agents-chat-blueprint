@@ -56,9 +56,18 @@ Give your agent this instruction:
 > Read INSTALL.md in this repository. Install the packaged application into my
 > chosen folder and launch the desktop editor. Preserve existing data and settings.
 
-After installation on Windows, open **`editor.cmd`** in the installation folder,
-or run `chat.ps1 editor`. The editor manages projects and chats in its separate
-data directory. See the [editor guide](docs/editor.md) for setup and recovery.
+If you omit the installation path, the agent must ask for it and explain that
+this repository is the installer/distribution. It also asks whether you want
+Desktop and Start menu shortcuts. It must not invent a destination or assume
+shortcut preferences.
+
+Your chosen root contains `Application` (program and runtime), `Editor` (projects
+and chat data), and **`Start Editor.cmd`**. Open that launcher on Windows; it uses
+the adjacent `Editor` directory explicitly. See [INSTALL.md](INSTALL.md) for the
+layout and the [editor guide](docs/editor.md) for setup and recovery.
+Use this root launcher or its shortcuts, even if the packaged guide says to use
+`editor.cmd`. `Application\editor.cmd` and `chat.ps1 editor` without `--home`
+may open a different data directory.
 
 The desktop shell requires **Windows x64**, **.NET Framework 4.8** and
 **WebView2 Runtime**. Install Git >=2.38 and authenticate Codex CLI and/or Claude

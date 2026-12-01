@@ -1,7 +1,11 @@
 # Agent entry point
 
-If asked to install this chat into another project, start with [INSTALL.md](INSTALL.md).
+If asked to install this application, start with [INSTALL.md](INSTALL.md).
 Use the included release package; the source tree alone is not an installable release.
+If the owner has not supplied an installation path, ask for it; never invent one.
+Explain that this folder is the installer/distribution, and the chosen root will
+contain Application (program/runtime), Editor (projects/chat data), and a launcher.
+Also ask whether to create Desktop and Start menu shortcuts, unless already specified.
 
 For changes to this product, read [README.md](README.md), [docs/architecture.md](docs/architecture.md),
 and the relevant part of [docs/user-guide.md](docs/user-guide.md). Run meaningful checks
