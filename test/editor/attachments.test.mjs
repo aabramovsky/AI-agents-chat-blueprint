@@ -147,6 +147,7 @@ test('attachments: a long Unicode filename still fits after both chat and projec
   const name = 'Очень длинное русское имя вложения '.repeat(5) + '.txt';
   const file = await attachmentStore.add({ name, bytes: Buffer.from('retained content') });
   assert.equal(file.name, name);
+  assert.ok(Buffer.byteLength(path.basename(file.path), 'utf8') <= 255);
   assert.ok(path.relative(chat.dir, file.path).length + 1 <= chatTail());
   const relative = path.relative(chat.dir, file.path);
   const removedChat = storage.removeChat(chat.id);

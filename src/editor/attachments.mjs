@@ -89,8 +89,14 @@ export class AttachmentStore {
       ? Math.min(PATH_BUDGET - this.root.length, chatTail() - (this.root.length - this.chatDir.length)) - 1 - id.length - 2
       : 160;
     if (available < 1) fail('invalid', 'Путь вложения слишком длинный. Выберите более короткую папку данных.');
-    let short = '';
-    for (const letter of name) { if (short.length + letter.length > available) break; short += letter; }
+    // Unix filesystems usually cap one filename at 255 UTF-8 bytes, not characters.
+    const byteBudget = 255 - Buffer.byteLength(`${id}--`, 'utf8');
+    let short = '', bytes = 0;
+    for (const letter of name) {
+      const size = Buffer.byteLength(letter, 'utf8');
+      if (short.length + letter.length > available || bytes + size > byteBudget) break;
+      short += letter; bytes += size;
+    }
     short = short.replace(/[. ]+$/g, '') || 'f';
     return `${id}--${short}`;
   }

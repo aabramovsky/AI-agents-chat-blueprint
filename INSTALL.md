@@ -20,7 +20,7 @@ Identify the target **Project** root separately: its `AGENTS.md` / `CLAUDE.md` a
 
 ## 1. Use the packaged release
 
-The current package is `docs/releases/0.4.0/agents-chat-0.4.0.zip`. Check its SHA-256 against `docs/releases/0.4.0/artifact.json`, then extract it into a suitable scratch or package folder. This archive has `release.json`, installers and its own `docs/user-guide.md` directly at its root, without an enclosing version folder.
+The current package is `docs/releases/0.4.1/agents-chat-0.4.1.zip`. Check its SHA-256 against `docs/releases/0.4.1/artifact.json`, then extract it into a suitable scratch or package folder. This archive has `release.json`, installers and its own `docs/user-guide.md` directly at its root, without an enclosing version folder.
 
 Read the packaged guide. The source checkout itself is not an installable release: its root has no `release.json`. No build or global Node/npm is needed for the packaged installation.
 
@@ -38,7 +38,7 @@ $Project = 'D:\Projects\Example'
 $Target = Join-Path $Project 'agents_chat'
 $PackageDir = Join-Path $Blueprint 'package'
 
-$Receipt = Get-Content (Join-Path $Blueprint 'docs\releases\0.4.0\artifact.json') -Raw | ConvertFrom-Json
+$Receipt = Get-Content (Join-Path $Blueprint 'docs\releases\0.4.1\artifact.json') -Raw | ConvertFrom-Json
 $Archive = Join-Path $Blueprint $Receipt.archive
 if ((Get-FileHash $Archive -Algorithm SHA256).Hash.ToLowerInvariant() -ne $Receipt.sha256) {
     throw 'Package checksum mismatch'
@@ -56,8 +56,8 @@ Choose another extraction folder if `package` already contains work. For offline
 Linux/macOS, from the repository folder (compare the printed SHA-256 with `artifact.json` before extracting):
 
 ```sh
-sha256sum docs/releases/0.4.0/agents-chat-0.4.0.zip  # macOS: shasum -a 256 <archive>
-unzip docs/releases/0.4.0/agents-chat-0.4.0.zip -d package
+sha256sum docs/releases/0.4.1/agents-chat-0.4.1.zip  # macOS: shasum -a 256 <archive>
+unzip docs/releases/0.4.1/agents-chat-0.4.1.zip -d package
 sh package/install.sh --target '/path/to/project/agents_chat'
 '/path/to/project/agents_chat/chat.sh' init
 ```

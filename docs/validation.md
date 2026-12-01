@@ -1,5 +1,14 @@
 # Validation and supported environments
 
+## 0.4.1 UTF-8 filename correction
+
+The first 0.4.0 CI run exposed a Linux failure in the long attachment filename
+test: a limit in characters exceeded the filesystem's UTF-8 byte limit. The
+copy-name allocator now enforces both limits. All nine attachment checks pass
+locally on Windows; the same regression is retained for Linux CI. The 0.4.0
+archive remains unchanged. Core and storage tests on Ubuntu and macOS passed;
+this does not establish support for native desktop GUI or live providers there.
+
 ## 0.4.0 central storage
 
 1 December 2026, Windows x64 / Node 24.22.3: **193 passed, 0 failed, 1 skipped**

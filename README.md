@@ -4,7 +4,7 @@
 
 ### Projects, teams and conversations for Codex and Claude.
 
-![Version](https://img.shields.io/badge/version-0.4.0-2563eb)
+![Version](https://img.shields.io/badge/version-0.4.1-2563eb)
 ![Runtime](https://img.shields.io/badge/Node-24.22.3-339933)
 [![License: MIT](https://img.shields.io/badge/License-MIT-22c55e)](LICENSE)
 [![Tests](https://github.com/aabramovsky/AI-agents-chat-blueprint/actions/workflows/tests.yml/badge.svg)](https://github.com/aabramovsky/AI-agents-chat-blueprint/actions/workflows/tests.yml)
@@ -50,7 +50,7 @@ window; saved attachments are local, and large originals must remain available.
 
 ## Install
 
-The repository includes the [0.4.0 package and checksum](docs/releases/0.4.0/artifact.json).
+The repository includes the [0.4.1 package and checksum](docs/releases/0.4.1/artifact.json).
 Give your agent this instruction:
 
 > Read INSTALL.md in this repository. Install the packaged application into my
@@ -100,7 +100,7 @@ That does not establish desktop or live provider support on Linux/macOS.
 
 The central storage change has completed independent code review.
 See [validation](docs/validation.md) for exact results and limits,
-and [0.4.0 release notes](docs/releases/0.4.0/README.md) for the public release delta.
+and [0.4.1 release notes](docs/releases/0.4.1/README.md) for the public release delta.
 
 ## Access and trust
 
