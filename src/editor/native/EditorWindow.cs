@@ -19,6 +19,7 @@ internal sealed class EditorWindow : Form
     private readonly NotifyIcon tray = new NotifyIcon();
     private readonly ContextMenuStrip trayMenu = new ContextMenuStrip();
     private readonly HashSet<string> clipboardFiles = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+    private bool folderPickerOpen;
 
     public EditorWindow(Uri url, string data, string ready)
     {
@@ -76,7 +77,7 @@ internal sealed class EditorWindow : Form
             settings.IsStatusBarEnabled = false;
             settings.AreBrowserAcceleratorKeysEnabled = false;
             settings.IsWebMessageEnabled = true;
-            await view.CoreWebView2.AddScriptToExecuteOnDocumentCreatedAsync("window.__agentsChatReveal = true; window.__agentsChatAttachments = true;");
+            await view.CoreWebView2.AddScriptToExecuteOnDocumentCreatedAsync("window.__agentsChatReveal = true; window.__agentsChatAttachments = true; window.__agentsChatFolders = true;");
             view.CoreWebView2.WebMessageReceived += async (sender, args) => {
                 Uri source;
                 if (!Uri.TryCreate(args.Source, UriKind.Absolute, out source) ||
@@ -88,6 +89,18 @@ internal sealed class EditorWindow : Form
                     var request = json.Deserialize<Dictionary<string, string>>(args.WebMessageAsJson);
                     if (request == null || !request.ContainsKey("type") ||
                         !request.TryGetValue("id", out id) || id == null || id.Length > 80) return;
+                    if (request["type"] == "pick-folder") {
+                        responseType = "folder-result";
+                        if (folderPickerOpen) throw new InvalidOperationException("Выбор папки уже открыт.");
+                        string initial;
+                        request.TryGetValue("path", out initial);
+                        folderPickerOpen = true;
+                        // Leave WebMessageReceived before entering a modal Windows message loop.
+                        // Keep it on this UI/STA thread and use the real editor as the owner.
+                        try { BeginInvoke(new Action(() => PickProjectFolder(id, initial))); }
+                        catch { folderPickerOpen = false; throw; }
+                        return;
+                    }
                     if (request["type"] == "clipboard-release" || request["type"] == "clipboard-keep") {
                         responseType = "attachment-result";
                         var file = request["path"];
@@ -141,6 +154,40 @@ internal sealed class EditorWindow : Form
             MessageBox.Show(this, message, "Agents Chat", MessageBoxButtons.OK, MessageBoxIcon.Error);
             Close();
         }
+    }
+
+    private void PickProjectFolder(string id, string initial)
+    {
+        var json = new JavaScriptSerializer();
+        try {
+            using (var dialog = new FolderBrowserDialog()) {
+                dialog.Description = "Выберите папку проекта";
+                dialog.ShowNewFolderButton = true;
+                var selected = InitialProjectFolder(initial);
+                if (selected != null) dialog.SelectedPath = selected;
+                var result = dialog.ShowDialog(this);
+                if (!IsDisposed)
+                    view.CoreWebView2.PostWebMessageAsJson(json.Serialize(new {
+                        type = "folder-result", id, ok = true,
+                        path = result == DialogResult.OK ? dialog.SelectedPath : null
+                    }));
+            }
+        } catch (Exception error) {
+            if (!IsDisposed)
+                view.CoreWebView2.PostWebMessageAsJson(json.Serialize(new { type = "folder-result", id, ok = false, error = error.Message }));
+        } finally { folderPickerOpen = false; }
+    }
+
+    public static string InitialProjectFolder(string value)
+    {
+        // This is only a hint. Invalid pasted text must never prevent opening the picker.
+        try {
+            if (String.IsNullOrWhiteSpace(value) || !Path.IsPathRooted(value) || !Directory.Exists(value)) return null;
+            return Path.GetFullPath(value);
+        } catch (ArgumentException) { return null; }
+          catch (NotSupportedException) { return null; }
+          catch (IOException) { return null; }
+          catch (System.Security.SecurityException) { return null; }
     }
 
     private object ReadClipboard()

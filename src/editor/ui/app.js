@@ -1,5 +1,5 @@
 import { parseLinks } from "./links.js";
-import { revealInDesktop, readClipboardInDesktop, filePathsInDesktop } from "./desktop.js";
+import { revealInDesktop, readClipboardInDesktop, filePathsInDesktop, pickFolderInDesktop } from "./desktop.js";
 import { AttachmentDrafts, attachmentCaption, previewUrl, setAttachmentKey } from "./attachments.js";
 import { canonicalPermission, permissionOptions } from "./permission-modes.js";
 
@@ -1334,24 +1334,43 @@ function editProject(p) {
     maxlength: 120,
   });
   const pathBox = el("div");
+  const pickerError = el("p", { class: "form-error", role: "alert", hidden: true });
+  const pickerButtons = new Set();
+  let selectingFolder = false;
   function pathRow(value = "") {
     const input = el("input", {
       value,
       placeholder: "P:\\Projects\\my-project",
       "aria-label": "Путь к папке проекта",
     });
+    const choose = button("Выбрать", async () => {
+      if (selectingFolder) return;
+      selectingFolder = true;
+      for (const b of pickerButtons) b.disabled = true;
+      choose.textContent = "Выбор папки…";
+      pickerError.hidden = true;
+      try {
+        const r = window.__agentsChatFolders && window.chrome?.webview
+          ? await pickFolderInDesktop(input.value)
+          : await api("/api/pick-folder", "POST", {});
+        if (r.path && input.isConnected) input.value = r.path;
+      } catch (e) {
+        pickerError.textContent = e.message;
+        pickerError.hidden = false;
+      } finally {
+        selectingFolder = false;
+        for (const b of pickerButtons) b.disabled = false;
+        choose.textContent = "Выбрать";
+        if (choose.isConnected) choose.focus();
+      }
+    });
+    pickerButtons.add(choose);
+    choose.disabled = selectingFolder;
     const row = el(
       "div",
       { class: "path-field-row" },
       input,
-      button("Выбрать", async () => {
-        try {
-          const r = await api("/api/pick-folder", "POST", {});
-          if (r.path) input.value = r.path;
-        } catch (e) {
-          showToast(e.message, true);
-        }
-      }),
+      choose,
       el(
         "button",
         {
@@ -1359,7 +1378,7 @@ function editProject(p) {
           class: "icon-button",
           "aria-label": "Убрать папку",
           onclick: () => {
-            if (pathBox.children.length > 1) row.remove();
+            if (pathBox.children.length > 1) { row.remove(); pickerButtons.delete(choose); }
             else input.value = "";
           },
         },
@@ -1378,6 +1397,7 @@ function editProject(p) {
       { class: "field" },
       el("span", {}, "Папки проекта"),
       pathBox,
+      pickerError,
       button("Добавить папку", () => pathRow(), "quiet", "plus"),
       el(
         "small",

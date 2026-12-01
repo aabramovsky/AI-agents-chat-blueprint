@@ -1,5 +1,21 @@
 # Validation and supported environments
 
+## 0.3.14 project folder picker
+
+Windows x64 / Node24.22.3: **17 focused checks passed** (native build, bridge,
+HTTP and actual WebView2 composer). A separate desktop instance confirmed that
+the picker was foreground, owned by the disabled editor window, and could select
+a child directory containing Cyrillic, spaces, parentheses and an ampersand.
+The selected path reached the form and persisted in the project catalog.
+Reopening and Cancel preserved the path. The HTTP fallback also came to the
+foreground and returned null on Cancel. A fresh candidate install, version check
+and init/doctor passed. The full suite was not repeated locally for this UI change.
+Independent review approved the change. Its invalid-initial-path finding was
+fixed before packaging: real .NET reflection tests cover quoted paths, tabs,
+newlines, invalid characters, relative paths and missing folders. All 17 checks
+passed again. A live dialog with quoted input opened successfully, Cancel kept
+the text, and pressing Space reopened it, confirming keyboard focus restoration.
+
 ## 0.3.13 Unicode topics
 
 1 December 2026, Windows x64 / Node24.22.3: **141 passed, 0 failed, 1 skipped**

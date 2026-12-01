@@ -1,6 +1,6 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import { revealInDesktop, readClipboardInDesktop, filePathsInDesktop } from "../../src/editor/ui/desktop.js";
+import { revealInDesktop, readClipboardInDesktop, filePathsInDesktop, pickFolderInDesktop } from "../../src/editor/ui/desktop.js";
 
 function bridge() {
   const listeners = new Set(), sent = [];
@@ -12,6 +12,36 @@ function bridge() {
     reply: data => { for (const listener of listeners) listener({ data }); },
   };
 }
+
+test('desktop folder picker: selected path and cancellation resolve only their own request', async () => {
+  const b = bridge();
+  const first = pickFolderInDesktop('P:\\проект (1)', { bridge: b });
+  const second = pickFolderInDesktop('', { bridge: b });
+  assert.equal(b.sent[0].type, 'pick-folder');
+  assert.equal(b.sent[0].path, 'P:\\проект (1)');
+  let completed = false;
+  first.then(() => { completed = true; });
+  b.reply({ type: 'reveal-result', id: b.sent[0].id, ok: true, path: 'wrong' });
+  b.reply({ type: 'folder-result', id: 'unrelated', ok: true, path: 'wrong' });
+  b.reply({ type: 'folder-result', id: b.sent[1].id, ok: true, path: null });
+  assert.deepEqual(await second, { path: null }, 'Cancel is a successful no-op');
+  assert.equal(completed, false);
+  b.reply({ type: 'folder-result', id: b.sent[0].id, ok: true, path: 'P:\\выбрано & папка' });
+  assert.deepEqual(await first, { path: 'P:\\выбрано & папка' });
+  assert.equal(b.listeners.size, 0);
+});
+
+test('desktop folder picker: native errors and failed dispatch release listeners without retrying', async () => {
+  const b = bridge();
+  const pending = pickFolderInDesktop('', { bridge: b });
+  b.reply({ type: 'folder-result', id: b.sent[0].id, ok: false, error: 'Выбор папки уже открыт.' });
+  await assert.rejects(pending, /уже открыт/);
+  await assert.rejects(pickFolderInDesktop('', { bridge: b, timeoutMs: 5 }), /не ответило/);
+  assert.equal(b.sent.length, 2);
+  b.postMessage = () => { throw new Error('Window closed'); };
+  await assert.rejects(pickFolderInDesktop('', { bridge: b }), /Window closed/);
+  assert.equal(b.listeners.size, 0);
+});
 
 test('desktop attachments: native clipboard and File objects use correlated responses and clean listeners', async () => {
   const b = bridge(), files = [{ name: 'large.bin', size: 1000000000 }];
