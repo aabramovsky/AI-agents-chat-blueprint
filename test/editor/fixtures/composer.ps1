@@ -1,17 +1,20 @@
 # Runs the real el() and retainComposer() from src/editor/ui/app.js in the WebView2 engine the product window uses
 # (vendored assemblies, single sign-on off, scratch data folder, window shown off-screen without activation).
 # Usage: composer-probe.ps1 -Root <blueprint root> -Scratch <scratch dir>
-param([Parameter(Mandatory)][string]$Root, [Parameter(Mandatory)][string]$Scratch)
+param([Parameter(Mandatory)][string]$Root, [Parameter(Mandatory)][string]$Scratch, [Parameter(Mandatory)][string]$Executable)
 $ErrorActionPreference = 'Stop'
 if (-not [Environment]::Is64BitProcess) { throw 'needs a 64-bit PowerShell' }
 Add-Type -AssemblyName System.Windows.Forms, System.Drawing
-Add-Type -Namespace Probe -Name Win -MemberDefinition '[DllImport("user32.dll")] public static extern bool ShowWindow(IntPtr hWnd, int nCmdShow);'
 $stage = Join-Path $Scratch 'bin'; $data = Join-Path $Scratch 'data'
 New-Item -ItemType Directory -Force $stage, $data | Out-Null
 Copy-Item (Join-Path $Root 'src\editor\native\vendor\*.dll') $stage -Force
 $env:PATH = "$stage;$env:PATH"
 [void][Reflection.Assembly]::LoadFrom((Join-Path $stage 'Microsoft.Web.WebView2.Core.dll'))
 [void][Reflection.Assembly]::LoadFrom((Join-Path $stage 'Microsoft.Web.WebView2.WinForms.dll'))
+# Reuse the compiled product's P/Invoke. PowerShell's separate CodeDOM compiler
+# fails with a Win32 path error on the hosted Windows runner's scratch directory.
+$native = [Reflection.Assembly]::LoadFrom($Executable).GetType('DesktopLinks').GetMethod('ShowWindow', [Reflection.BindingFlags]'NonPublic,Static')
+if (-not $native) { throw 'Product ShowWindow import unavailable' }
 try { [void][Microsoft.Web.WebView2.Core.CoreWebView2Environment]::GetAvailableBrowserVersionString($null) } catch { Write-Output 'WebView2 runtime unavailable'; exit 77 }
 function Wait-Task($task, $seconds = 40) {
   $end = (Get-Date).AddSeconds($seconds)
@@ -92,7 +95,9 @@ $form = New-Object Windows.Forms.Form
 $form.ShowInTaskbar = $false; $form.StartPosition = 'Manual'; $form.FormBorderStyle = 'None'
 $form.Location = New-Object Drawing.Point(-30000, -30000); $form.Size = New-Object Drawing.Size(800, 600)
 $view = New-Object Microsoft.Web.WebView2.WinForms.WebView2; $view.Dock = 'Fill'; $form.Controls.Add($view)
-[void][Probe.Win]::ShowWindow($form.Handle, 4)   # SW_SHOWNOACTIVATE: the owner's keyboard focus stays where it is
+$showArgs = New-Object object[] 2
+$showArgs[0] = $form.Handle; $showArgs[1] = [int]4
+[void]$native.Invoke($null, $showArgs)   # SW_SHOWNOACTIVATE: the owner's keyboard focus stays where it is
 try {
   # The constructor has only optional parameters; Windows PowerShell does not fill them in by itself.
   $ctor = [Microsoft.Web.WebView2.Core.CoreWebView2EnvironmentOptions].GetConstructors() | Sort-Object { $_.GetParameters().Count } | Select-Object -First 1

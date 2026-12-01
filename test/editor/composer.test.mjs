@@ -4,14 +4,16 @@ import { spawnSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 import path from 'node:path';
 import { scratch, cleanup } from '../core/helpers.mjs';
+import { prepareDesktop } from '../../src/editor/native/desktop.mjs';
 
 test('composer: actual WebView2 keeps selected permissions, input undo and pending-send focus through refresh', {
   skip: process.platform !== 'win32' || process.arch !== 'x64', timeout: 70000,
-}, t => {
+}, async t => {
   const root = fileURLToPath(new URL('../../', import.meta.url));
   const temp = scratch('achat-composer'); t.after(() => cleanup(temp));
+  const executable = await prepareDesktop(temp);
   const result = spawnSync('powershell.exe', ['-NoProfile', '-ExecutionPolicy', 'Bypass', '-File',
-    path.join(root, 'test/editor/fixtures/composer.ps1'), '-Root', root, '-Scratch', temp], {
+    path.join(root, 'test/editor/fixtures/composer.ps1'), '-Root', root, '-Scratch', temp, '-Executable', executable], {
     windowsHide: true, encoding: 'utf8', timeout: 60000, env: { ...process.env, TEMP: temp, TMP: temp },
   });
   if (result.status === 77) return t.skip('WebView2 runtime unavailable');
