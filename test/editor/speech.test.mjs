@@ -2,7 +2,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { mkdtempSync, mkdirSync, writeFileSync, readFileSync, readdirSync, rmSync, existsSync } from 'node:fs';
 import { tmpdir } from 'node:os';
-import { join } from 'node:path';
+import { join, resolve } from 'node:path';
 import { createSpeechRecognizer, runSpeechProcess, VOICE_LIMITS } from '../../src/editor/speech/recognizer.mjs';
 
 function wav(seconds = 0.1, amplitude = 1000) {
@@ -23,7 +23,7 @@ function fixture(t, { run, limits } = {}) {
   const launch = async (file, args, options) => {
     if (args[0] === '@arguments.txt') {
       args = readFileSync(join(options.cwd, 'arguments.txt'), 'utf8').trimEnd().split('\n');
-      for (const key of ['-m', '-vm']) assert.ok(existsSync(join(options.cwd, args[args.indexOf(key) + 1])));
+      for (const key of ['-m', '-vm']) assert.ok(existsSync(resolve(options.cwd, args[args.indexOf(key) + 1])));
       for (const key of ['-of', '-f']) args[args.indexOf(key) + 1] = join(options.cwd, args[args.indexOf(key) + 1]);
     }
     return run(file, args, options);
