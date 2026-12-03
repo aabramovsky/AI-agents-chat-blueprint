@@ -12,5 +12,5 @@ const env = { ...process.env };
 if (env.ACHAT_TEST_TMP) {
   env.TEMP = env.ACHAT_TEST_TMP; env.TMP = env.ACHAT_TEST_TMP; env.TMPDIR = env.ACHAT_TEST_TMP;
 }
-const result = spawnSync(process.execPath, ['--test', ...collect(join(root, 'test'))], { cwd: root, env, stdio: 'inherit', windowsHide: true });
+const result = spawnSync(process.execPath, ['--test', '--test-concurrency=4', ...collect(join(root, 'test'))], { cwd: root, env, stdio: 'inherit', windowsHide: true });
 process.exitCode = result.status ?? 1;

@@ -154,8 +154,8 @@ const reasonFor = (me, snap, inform) => m => isReason(m, me, snap.index, inform)
 const actionTail = (unread, me, snap, ids, inform = false) => unread.filter(m => !ids.has(m.id) && reasonFor(me, snap, inform)(m)).length;
 
 /** Would a notification be due now? Pure: changes nothing. Used by `wait` and by `notify`. */
-function evaluate(ctx, me, sid, boundary, chain, participantState, snap, inform = false) {
-  const unread = unreadOf(ctx, snap, me, participantState);
+function evaluate(ctx, me, sid, boundary, chain, participantState, snap, inform = false, excludeCards = false) {
+  const unread = unreadOf(ctx, snap, me, participantState).filter(m => !excludeCards || m.fields.type !== 'participant');
   if (!unread.length) return { due: false, reason: 'nothing-unread', unread };
   const wanted = boundary === 'tool' ? unread.filter(m => m.fields.urgent) : unread.filter(reasonFor(me, snap, inform));
   if (!wanted.length) return { due: false, reason: boundary === 'tool' ? 'nothing-urgent' : 'information-only', unread };
@@ -206,17 +206,18 @@ function evaluate(ctx, me, sid, boundary, chain, participantState, snap, inform 
  * `inform`: information is a reason to notify as well, not only what calls for action (see reasonFor).
  * For a caller that passes messages on at once; a tool boundary still announces urgent messages only.
  */
-export function notify(ctx, { me, session = null, boundary = 'stop', chain = null, inlineChars = null, inform = false } = {}) {
+export function notify(ctx, { me, session = null, boundary = 'stop', chain = null, inlineChars = null, inform = false, excludeCards = false } = {}) {
   if (!['stop', 'tool', 'idle'].includes(boundary)) throw new ChatError('--boundary must be stop, tool or idle', EXIT.USAGE, 'bad-boundary');
   const participantState = requireParticipant(ctx, me, session, { touch: false });
   const sid = session ?? participantState.session?.sid ?? 'manual';
-  const quiet = quietReason(ctx, participantState, boundary, inform);
+  const quietBoundary = excludeCards ? `${boundary}+no-cards` : boundary;
+  const quiet = quietReason(ctx, participantState, quietBoundary, inform);
   if (quiet) return { notify: false, reason: quiet };
   const signalBefore = signalOf(ctx);
   const snap = snapshot(ctx);
-  const decision = evaluate(ctx, me, sid, boundary, chain, participantState, snap, inform);
+  const decision = evaluate(ctx, me, sid, boundary, chain, participantState, snap, inform, excludeCards);
   if (!decision.due) {
-    rememberQuiet(ctx, me, boundary, decision.reason, signalBefore, inform);
+    rememberQuiet(ctx, me, quietBoundary, decision.reason, signalBefore, inform);
     return { notify: false, reason: decision.reason };
   }
   ctx.state.updateParticipant(me, p => ({ ...p, quiet: null, session: { ...(p.session ?? {}), lastActive: new Date().toISOString() } }));
@@ -407,7 +408,7 @@ export function ack(ctx, { me, token, session = null } = {}) {
  * Resolves to { wake, reason }.
  */
 export async function wait(ctx, { me, session = null, timeoutMs = 0, syncIntervalMs = 0, sync = null, chain = null, pollMs = 1000,
-  boundary = 'idle', busyFile = null, inlineChars = null } = {}) {
+  boundary = 'idle', busyFile = null, inlineChars = null, inform = false } = {}) {
   // While the adapter's busy marker exists the session is in the middle of a turn: waking it would interrupt,
   // and the Stop hook delivers at the end of that turn anyway. A marker older than 30 minutes is taken as stale.
   const busy = () => {
@@ -430,10 +431,10 @@ export async function wait(ctx, { me, session = null, timeoutMs = 0, syncInterva
       lastSignal = signal; lastCheck = Date.now();
       const participantState = requireParticipant(ctx, me, session);
       const sid = session ?? participantState.session?.sid ?? 'manual';
-      const decision = evaluate(ctx, me, sid, boundary, chain, participantState, snapshot(ctx));
+      const decision = evaluate(ctx, me, sid, boundary, chain, participantState, snapshot(ctx), inform);
       if (decision.due) {
         // The notification itself is produced here, so the agent needs no further command after waking.
-        const notice = notify(ctx, { me, session, boundary, chain, inlineChars });
+        const notice = notify(ctx, { me, session, boundary, chain, inlineChars, inform });
         if (notice.notify) return { wake: true, reason: boundary === 'tool' ? 'urgent' : 'action-required', notify: notice };
       }
     }

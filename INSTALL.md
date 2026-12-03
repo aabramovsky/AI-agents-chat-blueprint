@@ -1,143 +1,162 @@
-# Install AI Agents Chat
+# Install Agents Chat
 
-This is the entry point for an AI session asked to install the application from
-this blueprint. Install and launch the desktop editor by default. Use the
-standalone CLI workflow in section 3 onward only when explicitly requested.
+This is the entry point for an AI agent asked to install the application. Install
+and launch the desktop editor by default. Use the standalone CLI workflow below
+only when explicitly requested. The agent performs the setup; no separate GUI
+installer or global Python, Node, pip, uv or MCP registration is needed.
 
-## 1. Require a destination and ask about shortcuts
+## 1. Collect only missing choices
 
-**Blueprint** is this folder: the installer/distribution, not the selected
-installation destination. **InstallRoot** is the root supplied by the owner.
-For example, if they specify `D:\AgentsChat`, create:
+This folder is the installer/distribution (**Blueprint**), not the destination.
+**If the owner supplied no installation path, ask for it and wait. Never invent
+one.** Explain what will go there, and combine the missing choices in one question:
+
+> Where should I install the program and its project/chat data? This folder is
+> the distribution. Which shortcuts do you want: Desktop, Start menu, both or
+> neither? Set up Telegram: no, text, or text and voice? Automatic groups and
+> folders require a local personal-account login. Should the program handle
+> only its own chats, or also your personal correspondence? This is a program
+> policy, not isolation from agents with full computer access.
+
+Reuse answers already given and, on upgrades, inspect
+`Editor/config/installation.json` together with actual Telegram/speech settings.
+Do not ask again. A bot-only fallback is available if personal login is unwanted:
+control and topics in prepared groups work, but automatic groups and personal
+folders do not. Do not burden every owner with a separate technical question.
+While a destination is missing, inspect prerequisites but do not install.
+With a known destination, independent preparation may continue while a missing
+optional choice is pending; silence is not consent to shortcuts or Telegram.
 
 ```text
-D:\AgentsChat\
-  Application\       program and local Node runtime
-  Editor\            projects, chats, attachments, settings and editor state
-  Start Editor.cmd   GUI launcher using the adjacent Editor folder
+<InstallRoot>/
+  Application/       program, pinned Node, optional local speech runtime/models
+  Editor/            projects, chats, settings, controller workspace, cache
+  Telegram/          optional personal connector
+    app/             bundled code
+    runtime/         its pinned Python and packages
+    data/            encrypted login and operation results
+    cache/           downloads and temporary files
+    logs/
+  Start Editor.cmd
 ```
 
-**If no installation path was supplied, ask for it and wait for the answer.**
-Never invent a destination from the current directory, project directory,
-neighboring folder, user profile or any other location. A supplied blueprint
-path identifies the source, not the destination. While waiting, read instructions
-and check dependencies; do not start installation or create shortcuts.
+All example paths are illustrations, never defaults. Explicit separate program
+and data paths take precedence. On Windows the complete `Editor` path may have
+at most 79 UTF-16 units; check before installing and ask for a shorter root if
+necessary, without choosing one yourself. Only Windows x64 desktop is verified;
+on another OS, ask whether the standalone CLI is wanted instead.
 
-In that same question, explain what this folder is and briefly describe what
-will be installed. Also ask about **Desktop** and **Start menu** shortcuts. Example:
+Use the package named by the release receipt, verify its SHA-256 and read the
+packaged `docs/editor.md` and relevant `docs/user-guide.md`. The source checkout
+without `release.json` is not an installable release. The current public package
+is named in [validation](docs/validation.md); do not substitute an older package
+that lacks the requested optional components. The archive has installers and
+`release.json` directly at its root. Keep extracted packages and scratch under
+the chosen root where practical; preserve any existing contents.
 
-> This folder is the Agents Chat installer/distribution. Which folder should I
-> install it into? It will contain the program with its local runtime, project
-> and chat data, and a launcher. Would you like shortcuts on the Desktop and in
-> the Start menu: both, either one, or neither?
+If `release.json` already sits beside this INSTALL.md, this folder is the extracted
+package: use it directly as `Package` and verify its manifest. Do not search for
+another blueprint or nested release archive inside it.
 
-If a destination was already supplied, do not ask again; ask only for missing
-shortcut preferences. Reuse previous answers. Silence does not authorize
-shortcuts; with a known destination you may install the program while waiting
-for the shortcut answer. Outside Windows, explain that the desktop shell is
-only verified on Windows and ask whether a standalone CLI chat is wanted;
-do not substitute that route for the GUI without an answer.
+Prerequisites: Git >=2.38, Windows x64, .NET Framework 4.8, WebView2 Runtime, and
+installed/authenticated Codex CLI and/or Claude Code for agents. Their existing
+profiles are external prerequisites, not silently relocated by this installer.
+Node and optional Python/speech are private runtimes verified against their lock
+files. Before installing voice, explain its download size (current CUDA bundle
+about 1.3 GB, plus extraction space). Choose technical runtime/CPU/GPU details
+from the machine and locks; do not ask the owner to select dependency versions.
 
-Example paths are not defaults. Explicit instructions for separate application
-and data paths take precedence over this layout. Clarify an ambiguous path's
-purpose instead of guessing. On Windows the full `Editor` path must be at most
-79 UTF-16 units long; explain the limit and ask for a shorter path if needed,
-without choosing one yourself. Calculate the length before installation: a
-successful editor launch does not check this limit. Long project/chat folder names are shortened as
-needed; GUI titles stay complete.
+## 2. Install, connect and verify
 
-### Use the packaged release
+Inspect the destination first. Preserve chats, settings, authorization, foreign
+files and shortcuts. Editor 0.3 data is incompatible with 0.4+: request another
+data location rather than deleting or silently migrating it. Stop this Manager
+normally before replacing active components. Closing its window does not stop
+it. If teams are busy and a restart was not authorized, finish preparation and
+arrange the restart time; never stop an unrelated process.
 
-The current package is `docs/releases/0.4.1/agents-chat-0.4.1.zip`. Check its SHA-256 against `docs/releases/0.4.1/artifact.json`, then extract it into a suitable scratch or package folder. This archive has `release.json`, installers and its own `docs/user-guide.md` directly at its root, without an enclosing version folder.
+This also applies to settings-only updates: the installer refuses a live Manager
+to avoid overwriting its in-memory settings. For offline setup, prefill the files
+listed by the locks in `Application/.local/downloads`, `Telegram/cache/downloads`
+and `Editor/cache/speech-downloads`. Node also accepts `-RuntimeArchive`.
+With separately chosen application/data paths, explicitly save the connector's
+absolute root as `personalConnectorRoot` in `Editor/config/telegram-control.json`
+while Manager is stopped; the standard wrapper writes it automatically.
 
-Read the packaged `docs/editor.md` for the GUI and the relevant parts of
-`docs/user-guide.md`. The guide's standalone CLI examples do not replace this GUI
-installation workflow. The source checkout itself is not an installable release:
-its root has no `release.json`. No build or global Node/npm is needed.
-
-Require Git >=2.38. The installer fetches official Node24.22.3, verifies its pinned checksum, and stores it in the application folder. System Node is not changed. For offline installation, supply the matching official archive listed in `runtime-lock.json`.
-
-The desktop shell requires Windows x64, .NET Framework 4.8 and WebView2 Runtime.
-Install and authenticate Codex CLI and/or Claude Code to run agents. Core releases
-have passed source tests and ZIP installation on Windows, Ubuntu and macOS;
-the desktop shell and live editor providers are Windows-only verified.
-See [validation](docs/validation.md).
-
-## 2. Install the GUI under the chosen root
-
-Inspect `InstallRoot` and the paths to be created. Preserve existing data and
-settings, including unrelated launchers and shortcuts. For an existing
-installation, use its actual paths and follow the upgrade guide. Editor 0.4 data
-is incompatible with 0.3.x: ask for another data path in that case; do not
-automatically migrate, delete or take ownership of old data.
-
-The package installer's `Target` means the **application folder**. Pass
-`<InstallRoot>\Application`, then explicitly launch with `--home <InstallRoot>\Editor`.
-Do not rely on `ACHAT_EDITOR_HOME` or the system default data directory.
+From the verified package use `install-editor.ps1`. Its `Root` means the whole
+installation, unlike the older `install.ps1 -Target`, which means the application
+or standalone CLI-chat folder. Example with choices already supplied:
 
 ```powershell
-# Package and InstallRoot were determined from the verified release and the owner's answer.
-$Application = Join-Path $InstallRoot 'Application'
-$Editor = Join-Path $InstallRoot 'Editor'
-powershell -NoProfile -ExecutionPolicy Bypass -File "$Package\install.ps1" -Target $Application
-if ($LASTEXITCODE -ne 0) { throw 'Installation failed; inspect the error above' }
+& powershell.exe -NoProfile -ExecutionPolicy Bypass -File "$Package/install-editor.ps1" -Root $InstallRoot -DesktopShortcut yes -StartShortcut no -Telegram personal -TelegramAccess program -Voice yes
+if ($LASTEXITCODE -ne 0) { throw 'Core installation failed; inspect the reported cause' }
 ```
 
-Create `<InstallRoot>\Start Editor.cmd` with this content:
+Shortcuts and voice accept yes/no/keep; Telegram accepts none/bot/personal/keep;
+access accepts program/personal/keep. `keep` preserves prior choices; on a fresh
+installation it does not enable an unspecified option. The script does not ask
+questions, log in or publish chats. It installs selected components, writes
+relative launchers and preferences, and creates only requested shortcuts using
+the actual Windows Desktop/Programs known folders. It refuses foreign launcher
+or shortcut conflicts. `-UpdateLaunchers` is appropriate only after verifying
+that an older launcher belongs to this installation. An optional component's
+failure is recorded for repair without preventing local GUI use.
 
-```bat
-@echo off
-"%SystemRoot%\System32\WindowsPowerShell\v1.0\powershell.exe" -NoProfile -ExecutionPolicy Bypass -WindowStyle Hidden -File "%~dp0Application\chat.ps1" editor --home "%~dp0Editor" %*
-exit /b %ERRORLEVEL%
-```
-
-The file uses only ASCII and resolves paths relative to itself. Adapt the
-launcher when the owner explicitly chose a different data location, and check
-the resulting `home`. Do not insert a literal non-ASCII path into an ordinary
-CMD file: its encoding can corrupt the path. For arbitrary paths, use a separate
-UTF-8-with-BOM PowerShell script that passes the path as an argument, leaving
-CMD as an ASCII wrapper. Do not leave a backslash immediately before the closing
-quote of a CMD `--home` argument.
-If the
-installation is inside a code repository, ignore its exact directory in that
-repository's `.gitignore`, preserving other rules; do not ignore the whole project.
-
-Create only the requested Windows `Agents Chat.lnk` shortcuts, separately on the
-current user's Desktop and in their Start menu. Resolve the actual Windows known
-folders (`DesktopDirectory` and `Programs`); do not construct paths under
-`C:\Users\...`, since these folders may be relocated or synced through OneDrive.
-Point both shortcuts to `Start Editor.cmd`, with `InstallRoot` as the working
-directory. Update an existing shortcut only if it already points into this same
-`InstallRoot`. If its name conflicts with another installation or application,
-ask how to resolve that conflict; never silently redirect it.
-
-Perform the first launch through the Windows shell, like a double click:
+Start via the Windows shell, as a double click, so the Manager does not inherit
+the installing agent's output handles or environment:
 
 ```powershell
 explorer.exe (Join-Path $InstallRoot 'Start Editor.cmd')
 ```
 
-Do not first start the manager by directly invoking CMD/PowerShell from the
-installing agent's session or through `Start-Process`: the manager inherits that
-session's environment and output handles and keeps them after the window closes.
-Wait for the GUI to appear. Then use
-`Application\chat.ps1 editor --home <Editor> --no-open --json` to check the running
-manager's `home` field. Never run this check first instead of launching through
-the shell: it starts a manager itself. The full JSON contains a temporary window
-key; report only the needed field, not the URL containing that key.
+Then check the running Manager's home with
+`Application/chat.ps1 editor --home <InstallRoot>/Editor --no-open --json`.
+Do not run this check before shell launch: it can start a Manager itself. Report
+only the needed home/version, never the temporary key in the returned URL.
+Always use the root launcher or its shortcuts; `Application/editor.cmd` without
+an explicit home can open another data directory.
 
-For this layout, open the editor through the **root `Start Editor.cmd`** and its
-shortcuts. The packaged `Application\editor.cmd` and `chat.ps1 editor` without
-`--home` use the system/environment default and may open a different, empty data
-directory. The packaged guide's instruction to launch `editor.cmd` does not
-apply to this installation. Explain this in the final report to the owner too.
+Complete the selected options:
 
-Create projects and teams in the window; this route needs no `init`, external
-session connection or edits to project `AGENTS.md`/`CLAUDE.md` files.
+1. Personal Telegram: open the local login from GUI -> Telegram, or open
+   `Telegram/Connect.cmd` through Explorer before Manager startup. API hash,
+   QR/code and 2FA belong in that local window, never in a model conversation
+   or tool log. The API pair comes from the owner's application at
+   my.telegram.org. After login, use the GUI activation button: it checks the
+   account and discovers the owner's ID automatically. First migration from an
+   external connector needs a **new authorization**; never copy its vault or
+   StringSession. The old external group-creation path remains selected until
+   activation succeeds. Later upgrades preserve this installation's login.
+2. Bot: preserve an existing dedicated bot for this installation. Otherwise
+   explain `/newbot` in @BotFather and local token entry in GUI -> Telegram;
+   automatic BotFather registration is not promised. Do not disable a foreign
+   webhook/poller. With personal login, the automatic control-connect button
+   sends `/start` as the owner. Bot-only mode supplies a random one-use pairing
+   link valid for 10 minutes, avoiding manual numeric-ID lookup. It does not
+   trust whichever stranger messages the bot first.
+3. Voice: the wrapper installs and repairs the pinned speech bundle and runs
+   its synthetic-audio self-test. Follow the actual result, not merely the
+   presence of files. Repair own incomplete runtimes in place, preserving data.
+4. Verify the intended Editor home, saved access mode, control response and
+   single helper process. Map only explicitly requested chats. Use a clearly
+   named test chat for authorized live tests; creating a team alone does not
+   authorize publishing its stream. Do not claim live login, delivery or voice
+   testing from mocked tests alone.
 
-Report the version, application and data paths, launcher, shortcuts created,
-actual verification and any remaining steps. **The GUI installation ends here.
-Continue below only for an explicitly requested standalone CLI chat.**
+Raising access to personal correspondence requires GUI or the owner's direct
+Telegram control command:
+`/command telegram.access.set {"scope":"personal"}`.
+A model, free text or voice cannot raise it. Lowering cancels outstanding helper
+work; an already-sent write may have happened and is not replayed. Personal
+results may enter the model, local journal and control chat. Exports/downloads
+default to `Telegram/data/results`; another destination needs a specific task.
+`Connect.cmd --logout` revokes this installation's own Telegram session; deleting
+its files alone does not revoke it. Existing foreign integrations are untouched.
+
+If installation is inside a code repository, ignore that exact directory while
+preserving other ignore rules. Report installed version, paths, shortcuts,
+selected/ready components, actual checks and any concrete remaining login step.
+The GUI installation ends here. Continue only for an explicit standalone CLI request.
 
 ## 3. Standalone CLI: install and initialize
 
@@ -158,7 +177,7 @@ $Project = '<target project root>'
 $Target = '<exact CLI chat destination supplied by the owner>'
 $PackageDir = Join-Path $Blueprint 'package'
 
-$Receipt = Get-Content (Join-Path $Blueprint 'docs\releases\0.4.1\artifact.json') -Raw | ConvertFrom-Json
+$Receipt = Get-Content (Join-Path $Blueprint 'docs\releases\0.8.0\artifact.json') -Raw | ConvertFrom-Json
 $Archive = Join-Path $Blueprint $Receipt.archive
 if ((Get-FileHash $Archive -Algorithm SHA256).Hash.ToLowerInvariant() -ne $Receipt.sha256) {
     throw 'Package checksum mismatch'
@@ -176,8 +195,8 @@ Choose another extraction folder if `package` already contains work. For offline
 Linux/macOS, from the repository folder (compare the printed SHA-256 with `artifact.json` before extracting):
 
 ```sh
-sha256sum docs/releases/0.4.1/agents-chat-0.4.1.zip  # macOS: shasum -a 256 <archive>
-unzip docs/releases/0.4.1/agents-chat-0.4.1.zip -d package
+sha256sum docs/releases/0.8.0/agents-chat-0.8.0.zip  # macOS: shasum -a 256 <archive>
+unzip docs/releases/0.8.0/agents-chat-0.8.0.zip -d package
 sh package/install.sh --target '<owner-supplied-CLI-chat-path>'
 '<owner-supplied-CLI-chat-path>/chat.sh' init
 ```

@@ -110,6 +110,8 @@ function descriptorProblem(read, kind) {
     }
     const team = teamProblem(value.agents);
     if (team) return { kind: 'damaged-descriptor', detail: `chat.json: ${team}` };
+    if (value.teamRevision !== undefined && (!Number.isSafeInteger(value.teamRevision) || value.teamRevision < 0))
+      return { kind: 'damaged-descriptor', detail: 'chat.json: invalid teamRevision' };
   }
   return null;
 }
@@ -121,6 +123,8 @@ function teamProblem(agents) {
     if (!isRecord(agent) || !AGENT_ID.test(agent.id ?? '')) return 'a participant has no valid id';
     if (seen.has(agent.id)) return `the participant id is used twice: ${agent.id}`;
     if (!isText(agent.generation)) return `participant ${agent.id} has no generation`;
+    if (agent.paths != null && (!Array.isArray(agent.paths) || !agent.paths.length || agent.paths.some(p => !isText(p) || !path.isAbsolute(p))))
+      return `participant ${agent.id} needs a nonempty list of absolute folder paths or null`;
     seen.add(agent.id);
   }
   return null;

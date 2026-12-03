@@ -5,7 +5,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { Store, StoreError, sha256 } from './store.mjs';
 import { State } from './state.mjs';
-import { buildMessage, validateNew, parseMessage, localTimestamp } from './format.mjs';
+import { buildMessage, validateNew, parseMessage, localTimestamp, nameProblem } from './format.mjs';
 import { makeId, resolveRef, slugify, isValidNewId, parseId, PARTICIPANT_RE, RefError, normalizeThread } from './ids.mjs';
 import { buildIndex, owedBy, owedTo, isAddressedTo, requiresAction, currentSummaries, roster, withdrawnByAuthor,
   PARTICIPANTS_THREAD, RULES_THREAD } from './views.mjs';
@@ -71,7 +71,7 @@ export function sessionAlive(session, limits, now = Date.now()) {
 export function requireParticipant(ctx, me, session = null, { touch = true } = {}) {
   if (!PARTICIPANT_RE.test(me ?? '')) throw new ChatError('a participant id is required: --as <id>', EXIT.USAGE, 'no-participant');
   const current = ctx.state.participant(me);
-  if (!current) throw new ChatError(`participant ${me} has not joined on this machine: run join --as ${me}`, EXIT.CONFLICT, 'not-joined');
+  if (!current?.baseline) throw new ChatError(`participant ${me} has not completed joining on this machine: run join --as ${me}`, EXIT.CONFLICT, 'not-joined');
   if (session && !current.session?.sid) {
     throw new ChatError(`participant ${me} has no session bound: run join --as ${me} --session ${session}`, EXIT.CONFLICT, 'not-bound');
   }
@@ -87,6 +87,7 @@ const ageOf = (message, now = Date.now()) => {
   const at = Date.parse(message.fields.createdAt ?? '') || message.arrival.committedAt * 1000 || now;
   return Math.max(0, Math.round((now - at) / 1000));
 };
+
 export const brief = (m, extra = {}) => ({ id: m.id, from: m.fields.from, thread: m.fields.thread, type: m.fields.type,
   needs_reply: m.fields.needsReply, urgent: m.fields.urgent, bytes: m.bytes, first_line: m.firstLine, ...extra });
 
@@ -102,54 +103,68 @@ export function unreadOf(ctx, snap, me, participantState) {
 /**
  * Bind this session to a participant, publish or refresh the participant card, and report where things stand.
  */
-export function join(ctx, { me, session = 'manual', harness = null, roleFile = null, roleText = null, takeover = false } = {}) {
+export function join(ctx, { me, session = 'manual', harness = null, roleFile = null, roleText = null, name = null, takeover = false } = {}) {
   if (!PARTICIPANT_RE.test(me ?? '')) throw new ChatError('a valid participant id is required: --as <id>', EXIT.USAGE, 'no-participant');
-  const existing = ctx.state.participant(me);
-  if (existing?.session?.sid && existing.session.sid !== session && sessionAlive(existing.session, ctx.limits) && !takeover) {
-    throw new ChatError(`participant ${me} is already served by a live session (${existing.session.sid}, ${existing.session.harness ?? 'unknown harness'}); `
-      + 'use --takeover to replace it', EXIT.CONFLICT, 'occupied');
+  if (name !== null && nameProblem(name)) throw new ChatError(nameProblem(name), EXIT.USAGE, 'invalid-name');
+  if (name !== null) name = name.trim().normalize('NFC');
+  const joinedAt = new Date().toISOString();
+  let existing;
+  ctx.state.updateParticipant(me, p => {
+    if (p?.session?.sid && p.session.sid !== session && sessionAlive(p.session, ctx.limits) && !takeover)
+      throw new ChatError(`participant ${me} is already served by a live session (${p.session.sid}, ${p.session.harness ?? 'unknown harness'}); use --takeover to replace it`, EXIT.CONFLICT, 'occupied');
+    existing = p;
+    return { v: 1, participant: me, ...(p ?? {}),
+      session: { sid: session, harness, joinedAt, lastActive: joinedAt } };
+  });
+  try {
+    let snap = snapshot(ctx);
+    let role = roleText ?? (roleFile ? readFileSync(roleFile, 'utf8') : null);
+    const mine = (snap.index.cards.get(me) ?? []).filter(card => card.fields.from === me);
+    const current = mine[mine.length - 1] ?? null;
+    const currentBody = current ? parseMessage(ctx.store.readMessageBytes(current.id)).body : null;
+    const displayName = name ?? current?.fields.displayName ?? null;
+    let published = null;
+    if (!current || displayName !== current.fields.displayName || (role !== null && normalizeBody(role) !== normalizeBody(currentBody))) {
+      const body = role ?? currentBody ?? `Участник ${me}.`;
+      const fields = { createdAt: localTimestamp(), from: me, to: snap.index.rosterIds.filter(id => id !== me), thread: PARTICIPANTS_THREAD,
+        type: 'participant', needsReply: false, participant: me, displayName, supersedes: current?.id ?? null };
+      const id = makeId({ from: me, slug: 'participant', existingIds: snap.messages.map(m => m.id) });
+      ctx.store.publish({ id, bytes: buildMessage(fields, body), author: me, subject: `${me}: participant card` });
+      published = id;
+      snap = snapshot(ctx);
+    }
+    const firstTime = !existing?.baseline;
+    const hadHistory = snap.messages.some(m => m.fields.type !== 'participant');
+    const next = ctx.state.updateParticipant(me, p => {
+      if (p?.session?.sid !== session) throw new ChatError('session binding changed during join', EXIT.CONFLICT, 'occupied');
+      return { v: 1, participant: me, read: {}, chains: {}, ...p,
+        baseline: p.baseline ?? snap.head, baselineAt: p.baselineAt ?? new Date().toISOString() };
+    });
+    const unread = unreadOf(ctx, snap, me, next);
+    const card = (snap.index.cards.get(me) ?? []).at(-1);
+    const rules = currentSummaries(snap.index, RULES_THREAD).at(-1);
+    const now = Date.now();
+    return {
+      participant: me, name: displayName ?? me, session, joined_first_time: firstTime, card: card?.id ?? null, card_published: published,
+      role: card ? parseMessage(ctx.store.readMessageBytes(card.id)).body.trim() : null,
+      rules: rules ? parseMessage(ctx.store.readMessageBytes(rules.id)).body.trim() : null,
+      unread: unread.length, action: unread.filter(m => requiresAction(m, me, snap.index)).length,
+      owed_by_me: owedBy(me, snap.index).map(m => brief(m, { age_seconds: ageOf(m, now) })),
+      owed_to_me: owedTo(me, snap.index).map(o => brief(o.message, { waiting_for: o.waitingFor, age_seconds: ageOf(o.message, now) })),
+      // A participant who joins a chat already in progress gets the current summaries of all threads as a way in.
+      summaries: firstTime
+        ? currentSummaries(snap.index, '').filter(s => s.fields.thread !== RULES_THREAD).slice(-5).map(s => ({ thread: s.fields.thread, id: s.id, first_line: s.firstLine }))
+        : activeThreadSummaries(snap, me),
+      // After a lost state nothing is replayed automatically: the open requests are listed for the agent to judge.
+      recovery: firstTime && hadHistory,
+      history_count: snap.messages.filter(m => m.fields.type !== 'participant').length,
+      roster: snap.index.rosterIds,
+    };
+  } catch (error) {
+    ctx.state.updateParticipant(me, p => p?.session?.sid === session && p.session.joinedAt === joinedAt
+      ? { ...p, session: existing?.session ?? null } : null);
+    throw error;
   }
-  let snap = snapshot(ctx);
-  const role = roleText ?? (roleFile ? readFileSync(roleFile, 'utf8') : null);
-  const mine = (snap.index.cards.get(me) ?? []).filter(card => card.fields.from === me);
-  const current = mine[mine.length - 1] ?? null;
-  const currentBody = current ? parseMessage(ctx.store.readMessageBytes(current.id)).body : null;
-  let published = null;
-  if (!current || (role !== null && normalizeBody(role) !== normalizeBody(currentBody))) {
-    const body = role ?? `Участник ${me}.`;
-    const fields = { createdAt: localTimestamp(), from: me, to: snap.index.rosterIds.filter(id => id !== me), thread: PARTICIPANTS_THREAD,
-      type: 'participant', needsReply: false, participant: me, supersedes: current?.id ?? null };
-    const id = makeId({ from: me, slug: 'participant', existingIds: snap.messages.map(m => m.id) });
-    ctx.store.publish({ id, bytes: buildMessage(fields, body), author: me, subject: `${me}: participant card` });
-    published = id;
-    snap = snapshot(ctx);
-  }
-  const firstTime = !existing;
-  const hadHistory = snap.messages.some(m => m.fields.type !== 'participant');
-  const next = ctx.state.updateParticipant(me, p => ({
-    v: 1, participant: me, read: {}, chains: {}, ...(p ?? {}),
-    baseline: p ? p.baseline : snap.head, baselineAt: p ? p.baselineAt : new Date().toISOString(),
-    session: { sid: session, harness, joinedAt: new Date().toISOString(), lastActive: new Date().toISOString() },
-  }));
-  const unread = unreadOf(ctx, snap, me, next);
-  const card = (snap.index.cards.get(me) ?? []).at(-1);
-  const rules = currentSummaries(snap.index, RULES_THREAD).at(-1);
-  const now = Date.now();
-  return {
-    participant: me, session, joined_first_time: firstTime, card: card?.id ?? null, card_published: published,
-    role: card ? parseMessage(ctx.store.readMessageBytes(card.id)).body.trim() : null,
-    rules: rules ? parseMessage(ctx.store.readMessageBytes(rules.id)).body.trim() : null,
-    unread: unread.length, action: unread.filter(m => requiresAction(m, me, snap.index)).length,
-    owed_by_me: owedBy(me, snap.index).map(m => brief(m, { age_seconds: ageOf(m, now) })),
-    owed_to_me: owedTo(me, snap.index).map(o => brief(o.message, { waiting_for: o.waitingFor, age_seconds: ageOf(o.message, now) })),
-    // A participant who joins a chat already in progress gets the current summaries of all threads as a way in.
-    summaries: firstTime
-      ? currentSummaries(snap.index, '').filter(s => s.fields.thread !== RULES_THREAD).slice(-5).map(s => ({ thread: s.fields.thread, id: s.id, first_line: s.firstLine }))
-      : activeThreadSummaries(snap, me),
-    // After a lost state nothing is replayed automatically: the open requests are listed for the agent to judge.
-    recovery: firstTime && hadHistory,
-    roster: snap.index.rosterIds,
-  };
 }
 
 /**
@@ -322,7 +337,8 @@ export function who(ctx) {
   const local = new Map(ctx.state.participants().map(id => [id, ctx.state.participant(id)]));
   return roster(snap.index).map(row => {
     const state = local.get(row.id);
-    return { id: row.id, cards: row.cards.map(c => c.id), last_message_at: row.lastMessageAt,
+    const card = row.cards.filter(c => c.fields.from === row.id).at(-1);
+    return { id: row.id, name: card?.fields.displayName ?? row.id, cards: row.cards.map(c => c.id), last_message_at: row.lastMessageAt,
       local_session: state?.session ? { sid: state.session.sid, harness: state.session.harness ?? null,
         last_active: state.session.lastActive, alive: sessionAlive(state.session, ctx.limits) } : null };
   });

@@ -11,11 +11,12 @@ import { currentSession, bindings, launchCommand, installProjectInstructions, wa
 import { openChat } from '../core/chat.mjs';
 import { notify, markInline } from '../core/delivery.mjs';
 import { pendingWake, prepareWake, receiveWake, receiveCommand } from './codex-wake.mjs';
+import { queueCli, queueCommand } from './codex-runtime.mjs';
 
 function parse(argv) {
   const options = { command: argv.shift() };
-  const flags = new Set(['--takeover', '--start', '--once', '--json', '--isolated-env']);
-  const fields = new Set(['--chat', '--as', '--harness', '--session', '--mode', '--project', '--interval', '--role-file', '--role', '--wake']);
+  const flags = new Set(['--takeover', '--start', '--once', '--json', '--isolated-env', '--guest', '--inform']);
+  const fields = new Set(['--chat', '--as', '--harness', '--session', '--mode', '--project', '--interval', '--role-file', '--role', '--name', '--name-base64', '--wake', '--cli']);
   for (let i = 0; i < argv.length; i++) {
     if (flags.has(argv[i])) options[argv[i].slice(2)] = true;
     else if (fields.has(argv[i]) && argv[i + 1]) options[argv[i++].slice(2)] = argv[i];
@@ -77,6 +78,8 @@ export async function deliver(root, id, binding, notice, { queue = enqueue, imme
 
 export async function connect(options, { env = process.env, bridgeCheck = checkConnection, queueCheck = null, startWatcher = start } = {}) {
   const root = options.chat, id = options.as, dir = local(root, id);
+  if (options.name !== undefined && options['name-base64'] !== undefined) throw new Error('Choose --name or --name-base64, not both');
+  const name = options['name-base64'] === undefined ? options.name : Buffer.from(options['name-base64'], 'base64').toString('utf8');
   if (options.role !== undefined && options['role-file']) throw new Error('Choose --role or --role-file, not both');
   if (!['codex', 'claude'].includes(options.harness)) throw new Error('--harness codex|claude required');
   const session = options.session ?? currentSession(options.harness, env).session;
@@ -84,46 +87,56 @@ export async function connect(options, { env = process.env, bridgeCheck = checkC
   const previous = load(join(dir, 'binding.json'));
   const mode = options.mode ?? previous?.mode ?? 'after-turn';
   if (options.harness === 'claude' && options.start) throw new Error('Claude uses hooks or one native background wait task, not a Codex watcher');
-  if (!['after-turn', 'immediate'].includes(mode)) throw new Error('--mode after-turn|immediate required');
+  if (!['after-turn', 'immediate', 'manual'].includes(mode)) throw new Error('--mode after-turn|immediate|manual required');
+  const guest = openChat(root).config.editorManaged === true || Boolean(options.guest ?? previous?.guest);
+  if (guest && mode === 'immediate') throw new Error('Editor guests use after-turn or manual delivery');
+  if (mode === 'manual' && options.start) throw new Error('Manual mode does not start a notification watcher');
   if (previous?.enabled && !previous.endedAt && previous.session !== session && !options.takeover) throw new Error('A different session is bound; choose a new participant or use explicit --takeover to continue its role');
-  const binding = { harness: options.harness, session, mode, enabled: true,
+  const binding = { harness: options.harness, session, mode, enabled: true, guest,
+    inform: Boolean(options.inform ?? previous?.inform),
     project: options.project ? resolve(options.project) : previous?.project ?? null,
     generation: previous?.session === session ? previous.generation : randomUUID() };
   if (options.harness === 'codex') {
     binding.threadId = session; binding.callerThreadId = env.CODEX_THREAD_ID;
     binding.pipe = env.CODEX_APP_TOOLS_PIPE_PATH;
-    binding.cli = env.CODEX_APP_RUNTIME_CLI_PATH;
+    binding.cli = mode === 'after-turn' ? queueCli(options.cli ?? env.CODEX_APP_RUNTIME_CLI_PATH ?? previous?.cli, env) : options.cli ?? env.CODEX_APP_RUNTIME_CLI_PATH;
     binding.codexHome = env.CODEX_HOME;
-    if (!binding.callerThreadId) throw new Error('Run connect from the target Codex Desktop chat');
-    if (session !== binding.callerThreadId) throw new Error('Connect from the session that will receive messages');
+    if (binding.callerThreadId && session !== binding.callerThreadId) throw new Error('Connect from the session that will receive messages');
     if (binding.pipe) {
       try { await bridgeCheck(binding.pipe); }
       catch (error) { if (mode === 'immediate') throw error; binding.pipe = null; }
     }
     if (mode === 'immediate' && !binding.pipe) throw new Error('Immediate mode needs a working Desktop bridge; choose after-turn when queue is available');
+    if (guest) binding.pipe = null; // guest receipts require their own receive, including urgent messages
     if (mode === 'after-turn') {
-      if (!binding.cli) throw new Error('Bundled CLI unavailable; explicitly select immediate mode or reconnect in a supported Desktop');
       if (queueCheck) await queueCheck(binding.cli);
       else {
-        const help = spawnSync(binding.cli, ['queue', '--help'], { encoding: 'utf8', env: cleanEnv(), windowsHide: true, timeout: 10000 });
-        if (help.status !== 0 || !help.stdout.includes('--thread')) throw new Error('Bundled CLI queue unavailable; no automatic fallback to immediate');
+        const [file, args] = queueCommand(binding.cli, ['queue', '--help']);
+        const help = spawnSync(file, args, { encoding: 'utf8', env: cleanEnv(), windowsHide: true, timeout: 10000 });
+        if (help.status !== 0 || !help.stdout?.includes('--thread') || !help.stdout?.includes('--message'))
+          throw new Error('This Codex CLI does not support queue delivery. Update the receiving CLI or explicitly connect with --mode manual.');
       }
     }
   }
   const joined = core(root, ['join', '--as', id, '--session', session, '--harness', options.harness,
+    ...(name !== undefined ? ['--name', name] : []),
     ...(options.role !== undefined ? ['--role', options.role] : []),
     ...(options['role-file'] ? ['--role-file', resolve(options['role-file'])] : []), ...(options.takeover ? ['--takeover'] : [])]);
   save(join(dir, 'binding.json'), binding);
-  const instructions = binding.project ? installProjectInstructions(root, id, binding.project) : null;
+  const instructions = !guest && binding.project ? installProjectInstructions(root, id, binding.project) : null;
   const wake = binding.harness === 'codex' ? pendingWake(root, id, binding) : null;
   return { participant: id, harness: binding.harness, session, mode, generation: binding.generation,
     context: joined, instructions,
     ...(binding.harness === 'codex' ? { pendingWake: wake?.token ?? null, unread: joined.unread,
       ...(wake ? { receive: receiveCommand(root, id, wake.token) } : {}) } : {}),
-    ...(binding.harness === 'claude' ? { nextStep: hookInstallCommand(root, id, binding.project),
-      wait: waitCommand(root, id, session), note: 'Install hooks for this participant, then leave one native background wait task if none is running.' } : {}),
+    ...(binding.harness === 'claude' && mode !== 'manual' ? {
+      ...(!guest ? { nextStep: hookInstallCommand(root, id, binding.project) } : {}),
+      wait: waitCommand(root, id, session), note: guest
+        ? 'Leave one native background wait task if none is running; after handling its output, start one again. Do not install project hooks or edit project instructions for this invitation.'
+        : 'Install hooks for this participant, then leave one native background wait task if none is running.' } : {}),
+    delivery: mode === 'manual' ? 'manual: read messages explicitly; no automatic notifications' : 'subscription configured; queue acceptance is not a reading receipt',
     ownerInstruction: `Ты участник агентского чата ${root} под именем ${id}. Читай входящие по уведомлениям, отвечай через команды чата в рамках своей роли и моего поручения. Отправляй законченные результаты этапов, не поток промежуточных действий.`,
-    urgent: binding.harness === 'codex' ? binding.pipe ? 'immediate' : 'queued' : 'tool-boundary', watcher: options.start ? startWatcher(root, id) : null };
+    urgent: mode === 'manual' ? 'manual' : binding.harness === 'codex' ? binding.pipe && !guest ? 'immediate' : 'queued' : guest ? 'background-task' : 'tool-boundary', watcher: options.start ? startWatcher(root, id) : null };
 }
 
 export async function resume(options, dependencies = {}) {
@@ -138,15 +151,16 @@ export async function resume(options, dependencies = {}) {
   }
   if (!chosen) return { resumed: false, reason: options.as ? 'no-binding' : 'no-unique-session-binding',
     available: candidates.slice(0, 20).map(({ id, binding }) => ({ id, harness: binding.harness, enabled: binding.enabled, ended: Boolean(binding.endedAt) })),
-    hint: `New participant: ${launchCommand(options.chat)} adapter connect --as <new-id> --harness ${identity.harness ?? '<codex|claude>'} --role "<assigned role>" --project <project>${identity.harness === 'codex' ? ' --start' : ''}. Codex needs --start; Claude needs install-hooks from nextStep and one background wait. To continue an existing role, specify resume --as <id>.` };
+    hint: options.guest ? 'No matching guest binding. Use a new invitation from the editor; do not install hooks or modify project instructions.'
+      : `New participant: ${launchCommand(options.chat)} adapter connect --as <new-id> --harness ${identity.harness ?? '<codex|claude>'} --role "<assigned role>" --project <project>${identity.harness === 'codex' ? ' --start' : ''}. Codex needs --start; Claude needs install-hooks from nextStep and one background wait. To continue an existing role, specify resume --as <id>.` };
   if (!chosen.binding.enabled) return { resumed: false, participant: chosen.id, reason: 'disabled', hint: 'The subscription was disconnected; use explicit connect to enable it.' };
   if (!session) throw new Error('Current session is unknown; specify --session from your harness');
   const result = await connect({ ...options, as: chosen.id, harness: chosen.binding.harness, session,
-    mode: options.mode ?? chosen.binding.mode, start: chosen.binding.harness === 'codex' }, dependencies);
+    mode: options.mode ?? chosen.binding.mode, start: chosen.binding.harness === 'codex' && (options.mode ?? chosen.binding.mode) !== 'manual' }, dependencies);
   if (chosen.binding.harness === 'claude') {
     delete result.nextStep; // Resume preserves an explicit uninstall; connect is the setup flow.
     const record = load(join(local(options.chat, chosen.id), 'hooks-installation.json'));
-    if (record?.entries?.length) result.hooks = installHooks(options.chat, chosen.id, resolve(record.configFile, '../..'), { isolatedEnv: record.isolatedEnv ?? false });
+    if (!chosen.binding.guest && record?.entries?.length) result.hooks = installHooks(options.chat, chosen.id, resolve(record.configFile, '../..'), { isolatedEnv: record.isolatedEnv ?? false });
     result.wait = waitCommand(options.chat, chosen.id, session);
     result.note = 'Leave one native background wait task if none is running; it is needed to wake an idle Claude session.';
   }
@@ -187,7 +201,12 @@ async function watch(options) {
   try {
     do {
       const binding = load(join(dir, 'binding.json'));
-      if (!binding?.enabled) break;
+      if (!binding?.enabled || binding.endedAt || binding.mode === 'manual') break;
+      const participant = openChat(root).state.participant(id);
+      if (participant?.session?.sid !== binding.session) {
+        save(join(dir, 'binding.json'), { ...binding, enabled: false, stoppedReason: 'session-unbound' });
+        break;
+      }
       try {
         if (!syncing && Date.now() - lastSync > 15000) {
           lastSync = Date.now();
@@ -218,7 +237,7 @@ async function watch(options) {
           for (const boundary of ['tool', 'idle']) {
             if (boundary === 'idle' && binding.mode === 'after-turn' && pendingWake(root, id, binding)) continue;
             const inlineChars = binding.mode === 'immediate' || (boundary === 'tool' && binding.pipe) ? 3000 : 0;
-            const notice = notify(openChat(root), { me: id, session: binding.session, boundary, inlineChars });
+            const notice = notify(openChat(root), { me: id, session: binding.session, boundary, inlineChars, inform: binding.inform });
             if (notice.notify) {
               const sent = await dispatch(root, id, binding, notice);
               // Receive may consume the signal before the next poll. Remember

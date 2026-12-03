@@ -2,8 +2,9 @@
 // call works only on a store that is there and holds the chat the editor expects.
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { existsSync, readFileSync, mkdirSync, readdirSync, renameSync, rmSync } from 'node:fs';
+import { existsSync, readFileSync, mkdirSync, readdirSync, renameSync, rmSync, cpSync, copyFileSync } from 'node:fs';
 import path from 'node:path';
+import { spawnSync } from 'node:child_process';
 import { core, ChatLink, ChatWorker } from '../../src/editor/chat-bridge.mjs';
 import { Storage } from '../../src/editor/storage.mjs';
 import { Store } from '../../src/core/store.mjs';
@@ -22,6 +23,22 @@ function root(t, name = 'conversation') {
   return dir;
 }
 const chatIdOf = dir => new Store(path.join(dir, 'store.git')).chatInfo().chat_id;
+
+test('bridge: managed launchers route adapter commands with spaces and Cyrillic in both program and chat roots', t => {
+  const dir = root(t);
+  const program = path.join(dir, 'Программа');
+  cpSync(new URL('../../src/', import.meta.url), path.join(program, 'src'), { recursive: true });
+  copyFileSync(new URL('../../package.json', import.meta.url), path.join(program, 'package.json'));
+  core.create(dir, { chatId: ID_A, cli: path.join(program, 'src/cli/achat.mjs') });
+  const windows = process.platform === 'win32';
+  const result = spawnSync(windows ? 'powershell.exe' : 'sh', windows
+    ? ['-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', path.join(dir, 'chat.ps1'), 'adapter', 'status', '--as', 'guest']
+    : [path.join(dir, 'chat.sh'), 'adapter', 'status', '--as', 'guest'],
+  { encoding: 'utf8', windowsHide: true, timeout: 15000 });
+  assert.equal(result.status, 0, result.stderr || result.error?.message);
+  assert.doesNotMatch(result.stdout, /unknown command/i);
+  assert.deepEqual(JSON.parse(result.stdout), { binding: null, pendingWake: null, watcher: null, attempts: [] });
+});
 
 test('bridge: create makes the store with the chat id of the editor, once, inside an existing folder', t => {
   const dir = root(t);

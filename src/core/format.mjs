@@ -9,7 +9,7 @@ export const STATUSES = ['in-progress', 'blocked', 'closed', 'cancelled'];
 const NON_ANSWER_STATUSES = new Set(['in-progress', 'blocked']);
 const CLOSING_STATUSES = new Set(['closed', 'cancelled']);
 const HEADER_ORDER = ['schema-version', 'created-at', 'from', 'to', 'thread', 'type', 'needs-reply', 'status',
-  'urgent', 'in-reply-to', 'closes', 'supersedes', 'participant', 'attachments'];
+  'urgent', 'in-reply-to', 'closes', 'supersedes', 'participant', 'display-name', 'attachments'];
 
 const diag = (level, code, message) => ({ level, code, message });
 
@@ -94,6 +94,11 @@ export function parseMessage(input) {
   const closes = get('closes');
   fields.closes = closes ? splitList(closes, legacy).filter(id => refOrNull(id)) : [];
   fields.participant = get('participant') ?? null;
+  if (raw['display-name'] !== undefined) {
+    try { fields.displayName = JSON.parse(raw['display-name']); }
+    catch { fields.displayName = get('display-name'); }
+    if (typeof fields.displayName !== 'string') fields.displayName = null;
+  }
   const attachments = get('attachments');
   if (attachments) {
     for (const item of splitList(attachments, false)) {
@@ -111,7 +116,7 @@ export function parseMessage(input) {
 function emptyFields() {
   return { createdAt: null, from: null, to: [], toAll: false, thread: '', type: 'note', typeRaw: null,
     needsReply: false, urgent: false, status: null, inReplyTo: null, closes: [], supersedes: null,
-    participant: null, attachments: [] };
+    participant: null, displayName: null, attachments: [] };
 }
 
 function firstLineOf(body) {
@@ -125,6 +130,11 @@ function firstLineOf(body) {
 /** Is this message a reply that settles a request, as opposed to "working on it"? */
 export const isProgressStatus = fields => fields.type === 'status' && NON_ANSWER_STATUSES.has(fields.status ?? '');
 export const isClosingStatus = fields => fields.type === 'status' && CLOSING_STATUSES.has(fields.status ?? '');
+
+export function nameProblem(value) {
+  return typeof value !== 'string' || !value.trim() || value.length > 80 || /[\u0000-\u001f\u007f]/.test(value)
+    ? 'name must be 1–80 characters on one line' : null;
+}
 
 /** Problems that prevent publishing a new version-3 message; an empty array means it may be sent. */
 export function validateNew(fields, body, { roster } = {}) {
@@ -143,6 +153,8 @@ export function validateNew(fields, body, { roster } = {}) {
   if (fields.type === 'status' && !STATUSES.includes(fields.status)) errors.push(`status: must be one of ${STATUSES.join(', ')}`);
   if (fields.type !== 'status' && fields.status) errors.push('status: only allowed with type status');
   if (fields.type === 'participant' && !PARTICIPANT_RE.test(fields.participant ?? '')) errors.push('participant: a valid participant id is required for a card');
+  if (fields.displayName !== null && fields.displayName !== undefined && (fields.type !== 'participant' || nameProblem(fields.displayName)))
+    errors.push('display-name: only a participant card with a valid name is allowed');
   for (const a of fields.attachments ?? []) {
     if (!ATTACHMENT_NAME_RE.test(a.name)) errors.push(`attachments: invalid file name "${a.name}"`);
     if (!/^[0-9a-f]{64}$/.test(a.sha256 ?? '')) errors.push(`attachments: missing sha256 for "${a.name}"`);
@@ -170,6 +182,7 @@ export function buildMessage(fields, body) {
     closes: fields.closes?.length ? fields.closes.join(', ') : undefined,
     supersedes: fields.supersedes || undefined,
     participant: fields.participant || undefined,
+    'display-name': fields.displayName === null || fields.displayName === undefined ? undefined : JSON.stringify(fields.displayName),
     attachments: fields.attachments?.length ? fields.attachments.map(a => `${a.name}:${a.sha256}`).join(', ') : undefined,
   };
   const lines = ['---'];

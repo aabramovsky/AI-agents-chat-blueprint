@@ -21,6 +21,7 @@ import { codexDriver } from './providers/codex.mjs';
 import { fakeDriver } from './providers/fake.mjs';
 import { resumeProblem, sessionBinding, samePath } from './session-binding.mjs';
 import { StorageHealth } from './storage-health.mjs';
+import { agentFolders, folderListProblem } from './agent-folders.mjs';
 
 export { EditorError };
 
@@ -61,14 +62,28 @@ class Manager {
     this.found = null;                       // discovery result by provider id
     this.worker = null;                      // thread for the chat core, started with the first chat
     this.closed = false;
+    this.inputContexts = new Map();
+  }
+
+  // A component may attach revised instructions to the next actual input, including
+  // queued and GUI input. This never starts a model turn by itself.
+  setInputContext(chatId, agentId, provider) {
+    const key = `${chatId}/${agentId}`;
+    if (provider) this.inputContexts.set(key, provider); else this.inputContexts.delete(key);
   }
 
   get catalog() { return this.storage.catalog; }
 
-  openLink(chat) { return ChatLink.open(this.worker ??= new ChatWorker(), chat.store,
+  openLink(chat) {
+    const runtime = this.chatRuntime(chat.id);
+    if (runtime.linkOpening) return runtime.linkOpening;
+    const task = ChatLink.open(this.worker ??= new ChatWorker(), chat.store,
     { chatId: chat.id, guard: () => this.health(chat.id).require() }).catch(error => {
       this.coreFailure(chat.id, error); throw error;
-    }); }
+    });
+    runtime.linkOpening = task;
+    return task.finally(() => { if (runtime.linkOpening === task) runtime.linkOpening = null; });
+  }
 
   coreFailure(chatId, error) {
     if (!['store-missing', 'store-mismatch', 'store-unreadable'].includes(error.kind)) return;
@@ -85,7 +100,7 @@ class Manager {
   agent(chat, id) { return chat.agents.find(a => a.id === id) ?? fail('not-found', `no such agent in chat ${chat.id}: ${id}`); }
 
   chatRuntime(chatId) {
-    if (!this.runtime.has(chatId)) this.runtime.set(chatId, { state: 'stopped', link: null, timer: null, pending: null, agents: new Map() });
+    if (!this.runtime.has(chatId)) this.runtime.set(chatId, { state: 'stopped', link: null, timer: null, pending: null, membershipTask: null, stopTask: null, agents: new Map() });
     return this.runtime.get(chatId);
   }
 
@@ -93,7 +108,7 @@ class Manager {
     const agents = this.chatRuntime(chatId).agents;
     if (!agents.has(agentId)) {
       agents.set(agentId, { state: 'stopped', session: null, turn: null, approvals: new Map(), tools: new Map(), queue: [], inChat: false, error: null,
-        closing: false, checking: false, recheck: false, permissionState: null, permissionTask: null });
+        closing: false, checking: false, recheck: false, permissionState: null, permissionTask: null, startTask: null });
     }
     return agents.get(agentId);
   }
@@ -192,6 +207,7 @@ class Manager {
     return {
       id: chat.id, projectId: chat.projectId, name: chat.name, store: chat.store, state: runtime.state,
       createdAt: chat.createdAt, updatedAt: chat.updatedAt, storageFault: runtime.health?.view() ?? null,
+      teamRevision: chat.teamRevision ?? 0,
       agents: chat.agents.map(agent => {
         const live = this.agentRuntime(chat.id, agent.id);
         return { ...clone(agent), state: live.state, inChat: live.inChat, error: live.error, approvals: [...live.approvals.values()].map(clone),
@@ -315,8 +331,16 @@ class Manager {
       const permissions = raw.permissions ?? 'full';
       if (!validPermission(provider, permissions)) fail('invalid', `agent ${id}: unsupported permissions for ${provider}`);
       const old = previous.find(agent => agent.id === id);
+      let paths = null;
+      if (raw.paths != null) {
+        const problem = folderListProblem(raw.paths);
+        if (problem) fail('invalid', `Папки агента «${raw.name || id}»: ${problem}`, { agentId: id });
+        paths = [...new Set(raw.paths.map(p => path.resolve(label(p, 'a folder path', 1000))))];
+        const missing = paths.filter(dir => !isDirectory(dir));
+        if (missing.length) fail('invalid', `Папки агента «${raw.name || id}» недоступны: ${missing.join(', ')}`, { agentId: id, missing });
+      }
       return { id, name: String(raw.name ?? '').trim() || id, provider, model, effort: raw.effort ? String(raw.effort) : null,
-        prompt: String(raw.prompt ?? ''), coordinator: Boolean(raw.coordinator), permissions,
+        prompt: String(raw.prompt ?? ''), coordinator: Boolean(raw.coordinator), permissions, paths,
         generation: old && old.provider === provider ? old.generation ?? randomUUID() : randomUUID(),
         session: old?.session ?? null };
     });
@@ -337,14 +361,23 @@ class Manager {
     return this.viewChat(chat);
   }
 
-  updateChat(id, { name = undefined, agents = undefined } = {}) {
+  updateChat(id, { name = undefined, agents = undefined, teamRevision = undefined } = {}) {
+    if (agents !== undefined && this.chatRuntime(id).state !== 'stopped') fail('conflict', 'the team can be changed only while the chat is stopped');
+    if (agents !== undefined) return this.changeTeam(id, async (chat, runtime, link) => {
+      if (teamRevision !== undefined && teamRevision !== (chat.teamRevision ?? 0)) fail('conflict', 'Состав уже изменился в другом окне. Откройте форму заново.');
+      if (runtime.state !== 'stopped') fail('conflict', 'the team can be changed only while the chat is stopped');
+      const next = this.team(agents, chat.agents);
+      for (const agent of next) if (!chat.agents.some(old => old.id === agent.id)) this.requireNewId(chat, agent.id);
+      const previous = { ...chat, teamRevision: chat.teamRevision ?? 0 }, removed = chat.agents.filter(a => !next.some(kept => kept.id === a.id));
+      chat.agents = next; if (name !== undefined) chat.name = label(name, 'the chat name'); chat.updatedAt = now();
+      chat.teamRevision = (chat.teamRevision ?? 0) + 1;
+      try { this.storage.saveChat(id); } catch (error) { Object.assign(chat, previous); throw error; }
+      for (const agent of removed) runtime.agents.delete(agent.id);
+      this.changed(id); return this.viewChat(chat);
+    });
     const chat = this.chat(id);
     const runtime = this.chatRuntime(id);
     const previous = { ...chat };
-    if (agents !== undefined) {
-      if (runtime.state !== 'stopped') fail('conflict', 'the team can be changed only while the chat is stopped');
-      chat.agents = this.team(agents, chat.agents);
-    }
     if (name !== undefined) chat.name = label(name, 'the chat name');
     chat.updatedAt = now();
     try { this.storage.saveChat(id); } catch (error) { Object.assign(chat, previous); throw error; }
@@ -354,9 +387,86 @@ class Manager {
     return this.viewChat(chat);
   }
 
+  requireTeamChange(chat, runtime) {
+    if (this.closed || this.closing || this.chat(chat.id) !== chat) fail('conflict', 'the manager or chat is closing');
+    this.health(chat.id).require();
+    if (!['stopped', 'running'].includes(runtime.state)) fail('conflict', 'Дождитесь завершения запуска или остановки чата');
+  }
+
+  requireNewId(chat, id) {
+    if (chat.agents.some(a => a.id === id) || this.storage.bindingOf(chat.id, id) || this.storage.hasJournal(chat.id, id))
+      fail('conflict', `Адрес ${id} уже используется вкладкой этого чата. Выберите новый адрес для нового агента.`);
+  }
+
+  changeTeam(id, operation) {
+    const chat = this.chat(id), runtime = this.chatRuntime(id);
+    this.requireTeamChange(chat, runtime);
+    if (runtime.membershipTask) fail('conflict', 'Состав команды уже изменяется');
+    const task = (async () => {
+      const link = runtime.link ??= await this.openLink(chat);
+      this.requireTeamChange(chat, runtime);
+      return operation(chat, runtime, link);
+    })();
+    runtime.membershipTask = task;
+    return task.finally(() => { if (runtime.membershipTask === task) runtime.membershipTask = null; this.changed(id); });
+  }
+
+  addAgent(id, spec) {
+    return this.changeTeam(id, async (chat, runtime, link) => {
+      if (spec?.coordinator) fail('invalid', 'Новый участник не заменяет координатора');
+      const agent = this.team([spec])[0]; agent.coordinator = false;
+      this.requireNewId(chat, agent.id);
+      const before = chat.updatedAt, revision = chat.teamRevision ?? 0;
+      chat.agents.push(agent); chat.updatedAt = now(); chat.teamRevision = revision + 1;
+      try { this.storage.saveChat(id); }
+      catch (error) { chat.agents.pop(); chat.updatedAt = before; chat.teamRevision = revision; throw error; }
+      if (runtime.state === 'running') void this.startAgent(chat, this.project(chat.projectId), agent, { fresh: false });
+      this.changed(id);
+      return this.viewChat(chat);
+    });
+  }
+
+  startMember(chatId, agentId) {
+    const chat = this.chat(chatId), runtime = this.chatRuntime(chatId), agent = this.agent(chat, agentId);
+    this.health(chatId).require();
+    if (runtime.state !== 'running') fail('not-running', 'Сначала запустите чат');
+    const live = this.agentRuntime(chatId, agentId);
+    if (live.state === 'needs-recovery') fail('conflict', 'Сессия требует явного восстановления');
+    if (!['failed', 'stopped'].includes(live.state) || live.session || live.startTask) fail('conflict', 'Участник уже запущен или запускается');
+    void this.startAgent(chat, this.project(chat.projectId), agent, { fresh: false });
+    return this.viewChat(chat);
+  }
+
+  async guests(chatId) {
+    const chat = this.chat(chatId), runtime = this.chatRuntime(chatId);
+    const link = runtime.link ??= await this.openLink(chat);
+    return { guests: (await link.guests()).filter(row => !row.managed && !chat.agents.some(agent => agent.id === row.id)) };
+  }
+
+  async inviteGuest(chatId, { name } = {}) {
+    const chat = this.chat(chatId), runtime = this.chatRuntime(chatId);
+    const link = runtime.link ??= await this.openLink(chat);
+    name = label(name, 'имя внешнего участника').normalize('NFC');
+    if (name.length > 80 || /[\x00-\x1f\x7f]/.test(name)) fail('invalid', 'Имя должно быть одной строкой до 80 символов.');
+    // Generating instructions does not join or launch a session.
+    const ids = new Set((await link.participants()).map(row => row.id));
+    const preferred = name.toLowerCase();
+    let id = AGENT_ID.test(preferred) && !ids.has(preferred) && !chat.agents.some(agent => agent.id === preferred) ? preferred : null;
+    if (!id) do { id = newId('guest'); } while (ids.has(id) || chat.agents.some(agent => agent.id === id));
+    return { id, name, text: link.invitation({ project: this.project(chat.projectId), chat, id, name }), stopped: runtime.state === 'stopped' };
+  }
+
+  async disconnectGuest(chatId, id) {
+    const chat = this.chat(chatId), runtime = this.chatRuntime(chatId);
+    if (!AGENT_ID.test(id) || chat.agents.some(agent => agent.id === id)) fail('invalid', 'Это не внешний участник');
+    const link = runtime.link ??= await this.openLink(chat);
+    const result = await link.disconnectGuest(id);
+    this.changed(chatId); return result;
+  }
+
   deleteChat(id) {
     this.chat(id);
-    if (this.chatRuntime(id).state !== 'stopped') fail('conflict', 'stop the chat before deleting it');
+    if (this.chatRuntime(id).state !== 'stopped' || this.chatRuntime(id).membershipTask) fail('conflict', 'stop the chat and finish changing its team before deleting it');
     const removed = this.storage.removeChat(id);
     this.chatRuntime(id).health?.close();
     this.runtime.delete(id);
@@ -368,11 +478,13 @@ class Manager {
 
   /** Start or resume every agent of the chat. A failing agent shows in its own state, not as a rejection. */
   startChat(id) {
-    if (this.closed) fail('conflict', 'the manager is closed');
+    if (this.closed || this.closing) fail('conflict', 'the manager is closed');
     const chat = this.chat(id);
     const project = this.project(chat.projectId);
     const runtime = this.chatRuntime(id);
+    if (runtime.state === 'stopping' || runtime.membershipTask) fail('conflict', 'Дождитесь завершения текущей операции с чатом');
     if (runtime.pending) return runtime.pending;
+    if (runtime.state === 'running') return Promise.resolve(this.viewChat(chat));
     runtime.state = 'starting';
     this.changed(id);
     runtime.pending = (async () => {
@@ -405,8 +517,18 @@ class Manager {
     this.changed(chatId);
   }
 
-  async startAgent(chat, project, agent, { fresh }) {
+  startAgent(chat, project, agent, options) {
     const live = this.agentRuntime(chat.id, agent.id);
+    if (live.startTask) return live.startTask;
+    const task = this.openAgent(chat, project, agent, options);
+    live.startTask = task;
+    task.finally(() => { if (live.startTask === task) live.startTask = null; }).catch(() => {});
+    return task;
+  }
+
+  async openAgent(chat, project, agent, { fresh }) {
+    const live = this.agentRuntime(chat.id, agent.id);
+    if (this.closed || this.closing || !['starting', 'running'].includes(this.chatRuntime(chat.id).state)) return;
     if (live.session) return;
     if (live.state === 'needs-recovery' && !fresh) return;       // only an explicit recover() starts anew
     const link = this.chatRuntime(chat.id).link;
@@ -415,6 +537,7 @@ class Manager {
     live.permissionState = null;
     this.changed(chat.id);
 
+
     const provider = this.found?.[agent.provider];
     if (!driver || !provider?.ok) {
       return this.setFailed(chat.id, agent.id, live, 'failed', provider?.error ?? `provider ${agent.provider} is not available on this machine`);
@@ -422,35 +545,43 @@ class Manager {
     const resume = fresh ? null : agent.session?.id ?? null;
     const bindingProblem = fresh ? null : resumeProblem(chat, project, agent, this.storage.chatDir(chat.id));
     if (bindingProblem) return this.setFailed(chat.id, agent.id, live, 'needs-recovery', bindingProblem);
-    const cwd = resume ? agent.session.cwd : project.paths[0];
-    if (!isDirectory(cwd)) {
-      return this.setFailed(chat.id, agent.id, live, resume ? 'needs-recovery' : 'failed', `the working folder is missing: ${cwd}`);
+    const folders = agentFolders(project, agent);
+    const cwd = resume ? agent.session.cwd : folders[0];
+    const missing = folders.filter(dir => !isDirectory(dir));
+    if (missing.length) {
+      return this.setFailed(chat.id, agent.id, live, 'failed', `Папки агента недоступны: ${missing.join(', ')}. Верните папки или измените список в остановленной команде, затем повторите запуск. Сохранённая сессия не сброшена.`);
     }
     // The participant is registered in the chat while the provider process starts: both take seconds.
-    const joining = link.join(agent.id, { role: ChatLink.role(agent, driver.label), harness: `editor:${agent.provider}` }).then(() => null, error => error);
+    const joining = link.join(agent.id, { name: agent.name, role: ChatLink.role(agent, driver.label), harness: `editor:${agent.provider}` }).then(value => ({ value }), error => ({ error }));
     let session = null;
     try {
       session = driver.open({
-        executable: provider.executable, cwd, addDirs: [...new Set([...project.paths.filter(dir => !samePath(dir, cwd)), chat.store])], model: agent.model, effort: agent.effort,
-        permissions: agent.permissions, instructions: link.instructions({ project, chat, agent }), resume,
+        executable: provider.executable, cwd, addDirs: [...new Set([...folders.filter(dir => !samePath(dir, cwd)), chat.store])], model: agent.model, effort: agent.effort,
+        permissions: agent.permissions, instructions: link.instructions({ project, chat, agent, cwd }), resume,
         env: providerEnv(this.env, { ACHAT_HOME: chat.store }), dataDir: this.storage.providerDir(driver.id),
       }, (type, data) => this.onDriver(chat, agent, session, type, data));
       live.session = session;
-      const [info, refused] = await Promise.all([session.ready, joining]);
+      const [info, joined] = await Promise.all([session.ready, joining]);
       if (live.session !== session) return;                       // stopped while starting
+      if (live.closing || !['starting', 'running'].includes(this.chatRuntime(chat.id).state)) return;
       if (!info.sessionId || (resume && info.sessionId !== resume)) {
         await Promise.resolve(session.close()).catch(() => {});
         return this.setFailed(chat.id, agent.id, live, 'needs-recovery', 'Провайдер вернул другой номер сессии. Требуется явное восстановление.');
       }
-      if (refused) {
-        this.coreFailure(chat.id, refused);
+      if (joined.error) {
+        this.coreFailure(chat.id, joined.error);
         await Promise.resolve(session.close()).catch(() => {});
-        return this.setFailed(chat.id, agent.id, live, 'failed', `the agent could not join the chat: ${refused.message}`);
+        return this.setFailed(chat.id, agent.id, live, 'failed', `the agent could not join the chat: ${joined.error.message}`);
       }
       live.inChat = true;
+      // Prepare the first context during startup, never on the owner's input path.
+      await link.membership(agent.id);
+      if (live.session !== session || live.closing) return;
       const origin = resume ? 'resumed' : fresh ? 'recovered' : 'new';
       const previous = agent.session;
       agent.session = sessionBinding({ chat, project, agent, root: this.storage.chatDir(chat.id), cwd, info, origin, previous });
+      if (joined.value.hasHistory) agent.session.contextPending = `Чат уже идёт: до подключения было сообщений: ${joined.value.historyCount}. Они не являются новыми поручениями тебе. История: ${link.launcher} thread --limit 30; ${link.launcher} show <id>; ${link.launcher} thread --summary. Старые поручения выполняй только после согласования с координатором.`;
+      live.rosterContext = true;
       try { this.storage.saveBindings(chat.id, { recover: fresh }); }
       catch (error) {
         agent.session = previous;
@@ -461,13 +592,14 @@ class Manager {
       live.state = 'idle';
       this.record(chat.id, agent.id, 'session', { state: 'idle', origin, model: info.model, effort: agent.effort });
       this.changed(chat.id);
-      if (origin === 'new' && agent.prompt.trim()) {
-        this.dispatch(chat.id, agent.id, { inputId: newId('in'), source: 'system', text: agent.prompt });
+      if (agent.session.initialInputPending && agent.prompt.trim()) {
+        await this.dispatch(chat.id, agent.id, { inputId: newId('in'), source: 'system', text: agent.prompt });
       } else if (origin === 'recovered') {
-        this.dispatch(chat.id, agent.id, { inputId: newId('in'), source: 'system', text: this.recoveryText(chat, agent, link, previous) });
+        await this.dispatch(chat.id, agent.id, { inputId: newId('in'), source: 'system', text: this.recoveryText(chat, agent, link, previous) });
       } else this.checkChat(chat, agent, true);
     } catch (error) {
       if (session && live.session !== session) return;
+      if (live.closing || this.chatRuntime(chat.id).state === 'stopping') return;
       if (session) {
         live.closing = true;
         await Promise.resolve(session.close()).catch(() => {});
@@ -560,29 +692,56 @@ class Manager {
   }
 
   /** The one place where text goes to a session. An idle agent starts a turn; a busy one takes it into the turn. */
-  dispatch(chatId, agentId, { inputId, source, text, attachments = [] }) {
+  dispatch(chatId, agentId, { inputId, source, text, attachments = [], origin }) {
     this.health(chatId).require();
     const live = this.agentRuntime(chatId, agentId);
-    const before = live.state;
+    const session = live.session;
+    if (!session) fail('not-running', 'Сессия остановлена');
+    const chat = this.chat(chatId), agent = this.agent(chat, agentId), link = this.chatRuntime(chatId).link;
+    const { cards, roster } = link.cachedMembership(agentId);
+    this.health(chatId).require();
+    if (live.session !== session || live.closing || !['running', 'starting'].includes(this.chatRuntime(chatId).state))
+      fail('not-running', 'Сессия остановилась до передачи ввода');
     if (attachments.length) attachments = this.attachments(chatId, agentId).resolve(attachments.map(file => file.id));
-    const delivery = live.state === 'idle' ? 'turn' : 'steer';
+    const componentContext = this.inputContexts.get(`${chatId}/${agentId}`)?.();
+    const supplement = [componentContext?.text, agent.session?.contextPending, live.rosterContext && roster
+      ? `Текущие участники общего чата: ${(roster ?? []).map(p => `${p.name} (${p.id})`).join(', ')}. Актуальный список — ${link.launcher} who.` : null,
+      cards.length ? 'Сведения об участниках (справка, сама по себе не требует ответа):\n' + cards.map(card =>
+        `- ${card.name} (${card.participant}): ${card.text}`).join('\n') : null].filter(Boolean).join('\n');
+    const sentText = supplement ? `${text}\n\n[agents-chat: состав и контекст]\n${supplement}` : text;
+    const delivery = live.turn ? 'steer' : 'turn';
     const references = attachments.map(({ id, name, size, mode, mime }) => ({ id, name, size, mode, mime }));
-    this.record(chatId, agentId, 'input', { inputId, source, text, delivery, ...(references.length ? { attachments: references } : {}) }, { required: true });
-    if (delivery === 'turn') live.state = 'busy';
-    try { live.session.send(text, attachments); }
-    catch (error) { live.state = before; this.changed(chatId); throw error; }
+    this.record(chatId, agentId, 'input', { inputId, source, text, delivery, ...(origin ? { origin } : {}), ...(supplement ? { membershipContext: supplement } : {}), ...(references.length ? { attachments: references } : {}) }, { required: true });
+    live.state = live.state === 'waiting-approval' ? live.state : 'busy';
+    try { session.send(sentText, attachments); }
+    catch (error) { if (!live.turn) live.state = 'idle'; throw error; }
+    try { componentContext?.delivered?.(); }
+    catch (error) { this.record(chatId, agentId, 'notice', { level: 'warning', code: 'instruction-receipt', text: `Инструкции переданы, отметка доставки не сохранена: ${error.message}` }); }
+    if (roster) live.rosterContext = null;
+    if (agent.session?.contextPending || (source === 'system' && agent.session?.initialInputPending)) {
+      agent.session.contextPending = null;
+      if (source === 'system') agent.session.initialInputPending = false;
+      try { this.storage.saveBindings(chatId); }
+      catch (error) { this.health(chatId).fail({ kind: 'unreadable', detail: error.message }); }
+    }
+    if (cards.length) {
+      void link.membershipDelivered(agentId, cards).catch(error => {
+        this.record(chatId, agentId, 'notice', { level: 'warning', code: 'membership-receipt', text: `Состав передан, отметка чтения не сохранена: ${error.message}` });
+      });
+    }
     this.changed(chatId);
   }
 
   drainInput(chatId, agentId) {
     const live = this.agentRuntime(chatId, agentId);
     if (this.health(chatId).fault || live.state !== 'idle' || !live.session) return false;
-    while (live.queue.length) {
+    if (live.queue.length) {
       const input = live.queue.shift();
-      try { this.dispatch(chatId, agentId, input); return true; }
-      catch (error) {
+      Promise.resolve().then(() => this.dispatch(chatId, agentId, input)).catch(error => {
         this.record(chatId, agentId, 'notice', { level: 'error', code: 'input-failed', text: `Сообщение из очереди не передано: ${error.message}\n${input.text}`, inputId: input.inputId });
-      }
+        if (!this.drainInput(chatId, agentId) && live.session) this.checkChat(this.chat(chatId), this.agent(this.chat(chatId), agentId), true);
+      });
+      return true;
     }
     return false;
   }
@@ -620,7 +779,7 @@ class Manager {
       // The answer took time. The batch is already recorded as offered, so it is handed over even if the
       // agent has started a turn meanwhile: it enters that turn. Only a session that is gone gets nothing.
       if (note && live.session === session && ['idle', 'busy', 'waiting-approval'].includes(live.state)) {
-        this.dispatch(chat.id, agent.id, { inputId: newId('in'), source: 'chat', text: note.text });
+        await this.dispatch(chat.id, agent.id, { inputId: newId('in'), source: 'chat', text: note.text });
         await link.delivered(agent.id, note);
         this.changed(chat.id);
       }
@@ -663,7 +822,8 @@ class Manager {
         if (recipient.status !== 'pending') continue;
         const live = chat.agents.some(agent => agent.id === recipient.id) ? this.agentRuntime(chatId, recipient.id) : null;
         // What the core knows (offered) is kept; the manager adds what only it knows.
-        if (!live?.session || !live.inChat) recipient.reason = 'stopped';
+        if (!live) recipient.reason = 'external';
+        else if (!live.session || !live.inChat) recipient.reason = 'stopped';
         else recipient.reason ??= live.state !== 'idle' && !message.urgent ? 'busy' : 'due';
       }
     }
@@ -713,26 +873,30 @@ class Manager {
   }
 
   /** Text from the owner. `whenBusy`: steer (into the current turn), queue (after it), interrupt (stop it, then send). */
-  sendInput(chatId, agentId, { text = '', attachments: ids = [], whenBusy = 'steer' } = {}) {
+  sendInput(chatId, agentId, { text = '', attachments: ids = [], whenBusy = 'steer', origin = null } = {}) {
     this.health(chatId).require();
     const live = this.liveAgent(chatId, agentId);
     const attachments = this.attachments(chatId, agentId).resolve(ids);
     if (typeof text !== 'string' || (!text.trim() && !attachments.length)) fail('invalid', 'the input text is empty');
     if (!WHEN_BUSY.includes(whenBusy)) fail('invalid', `whenBusy must be one of ${WHEN_BUSY.join(', ')}`);
-    const input = { inputId: newId('in'), source: 'owner', text, attachments };
+    const provenance = origin && typeof origin === 'object' && !Array.isArray(origin)
+      ? Object.fromEntries(['source', 'channel', 'place', 'chatId', 'agentId', 'telegramChatId', 'threadId', 'messageId', 'updateId', 'at', 'input', 'speechEngine', 'speechLanguage', 'speechSeconds'].filter(key => origin[key] != null)
+        .map(key => [key, String(origin[key]).slice(0, 200)])) : null;
+    const input = { inputId: newId('in'), source: 'owner', text, attachments, ...(provenance ? { origin: provenance } : {}) };
     if (live.permissionTask) { live.queue.push(input); return { inputId: input.inputId, queued: true }; }
     if (live.state === 'idle' || whenBusy === 'steer') {
       this.dispatch(chatId, agentId, input);
       return { inputId: input.inputId, queued: false };
     }
-    if (whenBusy === 'interrupt') { live.queue.unshift(input); Promise.resolve(live.session.interrupt()).catch(() => {}); }
+    if (whenBusy === 'interrupt') { live.queue.unshift(input); this.interrupt(chatId, agentId).catch(() => {}); }
     else live.queue.push(input);
     return { inputId: input.inputId, queued: true };
   }
 
   async interrupt(chatId, agentId) {
     const live = this.liveAgent(chatId, agentId);
-    if (live.state !== 'idle') await live.session.interrupt();
+    const session = live.session;
+    if (live.session === session && live.state !== 'idle') await session.interrupt();
   }
 
   resolveApproval(chatId, agentId, approvalId, { decision } = {}) {
@@ -760,7 +924,15 @@ class Manager {
   }
 
   /** Stop every agent of the chat. The provider sessions stay resumable. */
-  async stopChat(id) {
+  stopChat(id) {
+    const runtime = this.chatRuntime(id);
+    if (runtime.stopTask) return runtime.stopTask;
+    const task = this.stopChatSessions(id);
+    runtime.stopTask = task;
+    return task.finally(() => { if (runtime.stopTask === task) runtime.stopTask = null; });
+  }
+
+  async stopChatSessions(id) {
     const chat = this.chat(id);
     const runtime = this.chatRuntime(id);
     if (runtime.pending) await runtime.pending.catch(() => {});
@@ -770,6 +942,7 @@ class Manager {
     this.changed(id);
     await Promise.all(chat.agents.map(async agent => {
       const live = this.agentRuntime(id, agent.id);
+      live.closing = true;
       if (live.permissionTask) await live.permissionTask.catch(() => {});
       live.queue = [];
       const session = live.session;
@@ -778,10 +951,9 @@ class Manager {
         try { await session.close(); } catch { /* the process is gone either way */ }
         if (live.session === session) { live.session = null; this.record(id, agent.id, 'session', { state: 'stopped' }); }
       }
-      if (live.inChat) {
-        live.inChat = false;
-        try { if (!this.health(id).fault) await runtime.link?.leave(agent.id); } catch { /* local stop still completes */ }
-      }
+      await live.startTask?.catch(() => {});
+      live.inChat = false;
+      try { if (!this.health(id).fault) await runtime.link?.leave(agent.id); } catch { /* local stop still completes */ }
       Object.assign(live, { state: 'stopped', error: null, turn: null, closing: false, recheck: false });
       live.approvals.clear();
     }));
@@ -796,6 +968,8 @@ class Manager {
     if (this.closed) return;
     const running = [...this.runtime].filter(([, runtime]) => runtime.state !== 'stopped').map(([id]) => id);
     if (running.length && !stopAgents) fail('conflict', 'chats are running; pass stopAgents: true to stop their agents', { chats: running });
+    this.closing = true;
+    await Promise.all([...this.runtime.values()].map(runtime => runtime.membershipTask?.catch(() => {})));
     for (const id of running) await this.stopChat(id);
     this.closed = true;
     for (const runtime of this.runtime.values()) runtime.health?.close();

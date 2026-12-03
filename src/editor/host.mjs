@@ -2,6 +2,7 @@ import { resolve } from "node:path";
 import { pathToFileURL } from "node:url";
 import { startServer, findHost } from "./server.mjs";
 import { prepareHome } from "./layout.mjs";
+import { createTelegramService } from './telegram/service.mjs';
 
 export function parseHostArgs(args) {
   const result = {};
@@ -36,9 +37,17 @@ export async function runHost(options) {
   const { openManager } = await import("./manager.mjs");
   const manager = await openManager({ home: resolve(options.home) });
   let app;
+  let telegramService;
   try {
-    app = await startServer({ ...options, manager });
+    telegramService = createTelegramService({ home: resolve(options.home), manager });
+    app = await startServer({ ...options, manager, telegramService });
+    if (telegramService.status().enabled) {
+      // Telegram connectivity must not take the local editor or its agents down.
+      void telegramService.start().catch(() => process.stderr.write('Telegram: connection unavailable; open its settings in the editor.\n'));
+    }
   } catch (error) {
+    await telegramService?.close();
+    if (app) await app.close({ stopAgents: true });
     await manager.close({ stopAgents: true });
     throw error;
   }

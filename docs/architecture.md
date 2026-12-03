@@ -13,6 +13,8 @@ running agent session. It has no hosted service or npm runtime dependencies.
 | Delivery | Prepare notifications, bound their size, read a batch, record local handover | `src/core/delivery.mjs` |
 | Harness adapters | Connect a participant to Codex or Claude; wake it at a supported boundary | `src/adapters/` |
 | Desktop editor | Project/team catalog, provider sessions, delivery pump, authenticated local API, WebView2 tabs | `src/editor/` |
+| Telegram | Bot control, opt-in topic mapping, scope enforcement, one personal-account helper | `src/editor/telegram/`, `src/telegram-control/` |
+| Voice input | Local transcription before normal text delivery | `src/editor/speech/` |
 | Installation | Pinned runtime, release verification, launchers, upgrade and rollback | `bootstrap/`, `install.ps1`, `install.sh` |
 
 The test-only transport `src/transport/faulty.mjs` is excluded from installable packages.
@@ -95,7 +97,8 @@ Updates install beside the previous version; rollback selects that previous rele
 See the [full specification](specification.md) and [adapter contract](adapters-and-installation.md)
 for implementation details, the [user guide](user-guide.md) for commands, and [validation](validation.md) for
 tested platforms and concrete limitations. The Git transport interface is available
-for future implementations; no Telegram or Discord integration is included today.
+for future implementations. Telegram is supported by the application layer;
+Discord and multi-machine GUI federation are not implemented.
 
 ## Desktop editor and session manager
 
@@ -144,3 +147,39 @@ Core Git synchronization transfers chat
 messages; it does not transfer provider sessions or editor attachment files.
 Permission choices are stored per agent, and requested, actual and pending values
 remain distinct. See [the editor guide](editor.md) for operational limits.
+
+## Membership and workspaces
+
+Adding an agent goes through the same Manager lifecycle used to start a team.
+Running teams start the new agent immediately; existing agents learn the updated
+roster with their next input, without a separate model turn. An external peer
+uses its existing harness session and a user-chosen name. It does not need to
+become a permanent team member. Occasional disconnects are normal chat events.
+An agent's custom folder list overrides inherited project folders and supplies
+its working directory and startup context.
+
+## Telegram and local speech
+
+Telegram input enters the same application commands and provider-input path as
+the GUI. A dedicated control agent interprets free text; explicit commands are
+parsed directly. Bot input verifies the owner and destination. Forwarded and
+inline-bot messages remain data, not direct slash commands. Only requested chats
+are mapped; local sessions, state and credentials are not synchronized by Git.
+
+Manager owns one long-lived Python helper through bounded NDJSON requests.
+It serves named application operations and, in personal mode, the account tool
+catalog and file jobs. Python/Telethon are bundled as pinned install-time downloads
+inside `Telegram/`. A root lock excludes another helper, login or installer.
+EOF stops the helper; uncertain writes are not replayed, and file jobs do not
+survive a restart. Login is local and separate from other Telegram integrations.
+
+Manager enforces program/personal scope. GUI and direct owner slash commands can
+raise it; the model cannot. This is not a security boundary against a process
+with full access to the same user's files. Personal results can enter model input,
+local journals and the control chat. Credentials stay in the connector's local
+encrypted storage. Bot polling and personal account operations remain separate.
+
+Voice input is downloaded, decoded and transcribed locally by the optional
+Whisper/VAD bundle, then passed as text through the ordinary delivery path.
+Speech binaries, models, caches and temporary files live under the installation.
+The current native shell, personal connector and speech installation target Windows.

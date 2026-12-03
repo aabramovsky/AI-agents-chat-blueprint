@@ -52,18 +52,18 @@ test('attachments persist in journal and provider input; queued missing referenc
   await s.manager.startChat(chat.id);
   assert.deepEqual(s.manager.agentRuntime(chat.id, 'lead').session.options.addDirs, [s.folders[1], chat.store], 'only this conversation is granted in addition to project roots');
   assert.throws(() => s.manager.sendInput(chat.id, 'worker', { attachments: [file.id] }), /другому участнику/);
-  s.manager.sendInput(chat.id, 'lead', { attachments: [file.id] });
+  await s.manager.sendInput(chat.id, 'lead', { attachments: [file.id] });
   await s.idle(chat.id, 'lead');
   assert.ok(s.texts(chat.id, 'lead').at(-1).includes(JSON.stringify(file.path)));
   const input = s.log(chat.id, 'lead').find(e => e.type === 'input' && e.data.attachments);
   assert.deepEqual(input.data.attachments, [{ id: file.id, name: file.name, size: file.size, mode: file.mode, mime: file.mime }]);
   const bigPath = path.join(s.root, 'large.bin'), fd = openSync(bigPath, 'w'); ftruncateSync(fd, 21 * 1024 * 1024); closeSync(fd);
   const big = await store.add({ path: bigPath });
-  s.manager.sendInput(chat.id, 'lead', { text: '/hold' });
-  s.manager.sendInput(chat.id, 'lead', { text: 'missing attachment', attachments: [big.id], whenBusy: 'queue' });
-  s.manager.sendInput(chat.id, 'lead', { text: 'next valid input', attachments: [file.id], whenBusy: 'queue' });
+  await s.manager.sendInput(chat.id, 'lead', { text: '/hold' });
+  await s.manager.sendInput(chat.id, 'lead', { text: 'missing attachment', attachments: [big.id], whenBusy: 'queue' });
+  await s.manager.sendInput(chat.id, 'lead', { text: 'next valid input', attachments: [file.id], whenBusy: 'queue' });
   unlinkSync(bigPath);
-  s.manager.sendInput(chat.id, 'lead', { text: 'release' });
+  await s.manager.sendInput(chat.id, 'lead', { text: 'release' });
   await until(() => s.texts(chat.id, 'lead').some(text => text.includes('next valid input')), 'next queued input');
   await s.idle(chat.id, 'lead');
   assert.ok(s.log(chat.id, 'lead').some(e => e.type === 'notice' && e.data.code === 'input-failed' && e.data.text.includes('large.bin')));
@@ -83,7 +83,7 @@ test('permission changes persist per participant across stop/resume, with the sa
   const view = () => s.manager.snapshot().chats.find(c => c.id === chat.id);
   const before = view().agents.map(a => a.session.id);
   assert.equal(view().agents[0].permissionState.effective, 'ask');
-  s.manager.sendInput(chat.id, 'lead', { text: '/ask' });
+  await s.manager.sendInput(chat.id, 'lead', { text: '/ask' });
   await until(() => s.stateOf(chat.id, 'lead') === 'waiting-approval', 'approval');
   const approvalId = view().agents[0].approvals[0].approvalId;
   await s.manager.setPermissions(chat.id, 'lead', { permissions: 'full' });
@@ -218,7 +218,7 @@ test('editing a stopped team: an agent that keeps its id and provider keeps its 
   const sessions = Object.fromEntries(manager.snapshot().chats[0].agents.map(a => [a.id, a.session.id]));
   await manager.stopChat(chat.id);
 
-  const edited = manager.updateChat(chat.id, { name: 'Чат, второй состав', agents: [
+  const edited = await manager.updateChat(chat.id, { name: 'Чат, второй состав', agents: [
     { id: 'worker', name: 'Новый координатор', provider: 'fake', model: 'large', coordinator: true },   // renamed, another model, now first
     { id: 'lead', provider: 'other', model: 'large' },                                                   // another provider
     { id: 'fresh', provider: 'fake', model: 'small' }] });                                                // new; `extra` is gone
@@ -262,7 +262,8 @@ test('starting a chat opens the sessions, sends the entry prompt and journals th
   assert.deepEqual(events.map(e => e.type), ['session', 'input', 'turn-started', 'text', 'turn-completed']);
   assert.deepEqual(events[0].data, { state: 'idle', origin: 'new', model: 'fake-large-1', effort: 'high' });
   assert.deepEqual([events[1].data.source, events[1].data.delivery, events[1].data.text], ['system', 'turn', 'Веди команду.']);
-  assert.deepEqual(events[3].data.text, 'Эхо: Веди команду.');
+  assert.ok(events[3].data.text.startsWith('Эхо: Веди команду.'));
+  assert.match(events[1].data.membershipContext, /worker/);
   assert.equal(events[4].data.outcome, 'ok');
   // An agent without an entry prompt is not given a turn of its own.
   assert.deepEqual(s.log(chat.id, 'worker').map(e => e.type), ['session']);
@@ -270,7 +271,7 @@ test('starting a chat opens the sessions, sends the entry prompt and journals th
   // Increments are shown live and are not stored; the stored result replaces them.
   const partial = s.seen.filter(e => e.agentId === 'lead' && e.type === 'text' && e.seq === null);
   assert.ok(partial.length > 1);
-  assert.equal(partial.map(e => e.data.delta).join(''), 'Эхо: Веди команду.');
+  assert.equal(partial.map(e => e.data.delta).join(''), events[3].data.text);
   assert.equal(new Set(partial.map(e => e.data.itemId)).size, 1);
   assert.equal(partial[0].data.itemId, events[3].data.itemId);
 
@@ -290,15 +291,15 @@ test('owner input while a turn runs: into the turn, after it, or instead of it',
   const turns = () => s.log(chat.id, 'solo').filter(e => e.type === 'turn-completed').map(e => e.data.outcome);
   const inputs = () => s.log(chat.id, 'solo').filter(e => e.type === 'input').map(e => [e.data.source, e.data.delivery, e.data.text]);
 
-  s.manager.sendInput(chat.id, 'solo', { text: '/slow' });
+  await s.manager.sendInput(chat.id, 'solo', { text: '/slow' });
   assert.equal(s.stateOf(chat.id, 'solo'), 'busy', 'the agent is busy from the moment the input is sent');
-  assert.deepEqual(s.manager.sendInput(chat.id, 'solo', { text: 'поправка' }).queued, false);
+  assert.deepEqual((await s.manager.sendInput(chat.id, 'solo', { text: 'поправка' })).queued, false);
   await s.idle(chat.id, 'solo');
   assert.deepEqual(turns(), ['ok'], 'one input is not one turn: both went into a single turn');
   assert.deepEqual(inputs(), [['owner', 'turn', '/slow'], ['owner', 'steer', 'поправка']]);
   assert.equal(s.texts(chat.id, 'solo').at(-1), 'Учтено по ходу: поправка');
 
-  s.manager.sendInput(chat.id, 'solo', { text: '/slow' });
+  await s.manager.sendInput(chat.id, 'solo', { text: '/slow' });
   assert.deepEqual(s.manager.sendInput(chat.id, 'solo', { text: 'после', whenBusy: 'queue' }).queued, true);
   await until(() => turns().length === 3, 'the queued turn');
   await s.idle(chat.id, 'solo');
@@ -306,18 +307,18 @@ test('owner input while a turn runs: into the turn, after it, or instead of it',
   assert.deepEqual(inputs().at(-1), ['owner', 'turn', 'после']);
   assert.equal(s.texts(chat.id, 'solo').at(-1), 'Эхо: после');
 
-  s.manager.sendInput(chat.id, 'solo', { text: '/slow' });
-  s.manager.sendInput(chat.id, 'solo', { text: 'вместо', whenBusy: 'interrupt' });
+  await s.manager.sendInput(chat.id, 'solo', { text: '/slow' });
+  await s.manager.sendInput(chat.id, 'solo', { text: 'вместо', whenBusy: 'interrupt' });
   await until(() => turns().length === 5, 'the turn after the interrupt');
   await s.idle(chat.id, 'solo');
   assert.deepEqual(turns().slice(-2), ['interrupted', 'ok']);
   assert.equal(s.texts(chat.id, 'solo').at(-1), 'Эхо: вместо');
 
-  s.manager.sendInput(chat.id, 'solo', { text: '/slow' });
+  await s.manager.sendInput(chat.id, 'solo', { text: '/slow' });
   await s.manager.interrupt(chat.id, 'solo');
   await s.idle(chat.id, 'solo');
   assert.equal(turns().at(-1), 'interrupted');
-  s.manager.sendInput(chat.id, 'solo', { text: '/fail' });
+  await s.manager.sendInput(chat.id, 'solo', { text: '/fail' });
   await s.idle(chat.id, 'solo');
   assert.deepEqual([turns().at(-1), s.log(chat.id, 'solo').at(-1).data.error], ['failed', 'simulated provider failure']);
 });
@@ -330,7 +331,7 @@ test('an approval request waits for the owner; deny and allow both reach the age
   await s.idle(chat.id, 'solo');
   const agent = () => s.manager.snapshot().chats[0].agents[0];
 
-  s.manager.sendInput(chat.id, 'solo', { text: '/ask' });
+  await s.manager.sendInput(chat.id, 'solo', { text: '/ask' });
   await until(() => agent().state === 'waiting-approval', 'the approval request');
   const [request] = agent().approvals;
   assert.equal(request.title, 'Shell: remove-item demo.txt');
@@ -341,7 +342,7 @@ test('an approval request waits for the owner; deny and allow both reach the age
   assert.equal(s.texts(chat.id, 'solo').at(-1), 'Действие отклонено.');
   assert.deepEqual(agent().approvals, []);
 
-  s.manager.sendInput(chat.id, 'solo', { text: '/ask' });
+  await s.manager.sendInput(chat.id, 'solo', { text: '/ask' });
   await until(() => agent().state === 'waiting-approval', 'the second approval request');
   s.manager.resolveApproval(chat.id, 'solo', agent().approvals[0].approvalId, { decision: 'allow' });
   await s.idle(chat.id, 'solo');
@@ -358,7 +359,7 @@ test('stop keeps the provider sessions; start resumes them, also in a new manage
   const chat = await s.manager.createChat({ projectId: project.id, name: 'Чат', agents: [{ id: 'solo', provider: 'fake', model: 'large', prompt: 'первое' }] });
   await s.manager.startChat(chat.id);
   await s.idle(chat.id, 'solo');
-  s.manager.sendInput(chat.id, 'solo', { text: 'второе' });
+  await s.manager.sendInput(chat.id, 'solo', { text: 'второе' });
   await s.idle(chat.id, 'solo');
   const sessionId = s.manager.snapshot().chats[0].agents[0].session.id;
 
@@ -371,7 +372,7 @@ test('stop keeps the provider sessions; start resumes them, also in a new manage
   let agent = s.manager.snapshot().chats[0].agents[0];
   assert.deepEqual([agent.session.id, agent.session.origin], [sessionId, 'resumed']);
   assert.equal(s.log(chat.id, 'solo').filter(e => e.type === 'input' && e.data.source === 'system').length, 1, 'the entry prompt is not sent again');
-  s.manager.sendInput(chat.id, 'solo', { text: '/recall' });
+  await s.manager.sendInput(chat.id, 'solo', { text: '/recall' });
   await s.idle(chat.id, 'solo');
   assert.equal(s.texts(chat.id, 'solo').at(-1), 'В этой сессии получено вводов: 3.');
   const before = s.log(chat.id, 'solo').length;
@@ -426,19 +427,19 @@ test('a refused resume asks for recovery; a new session starts only by an explic
   await assert.rejects(s.manager.recover(chat.id, 'solo'), error => error.code === 'conflict');
 });
 
-test('a provider process that ends is reported; starting the chat again resumes the agent', async t => {
+test('a provider process that ends is reported; retrying that participant resumes the agent', async t => {
   const s = await setup(t);
   const project = s.manager.saveProject({ name: 'Проект', paths: s.folders });
   const chat = await s.manager.createChat({ projectId: project.id, name: 'Чат', agents: [{ id: 'solo', provider: 'fake', model: 'large' }] });
   await s.manager.startChat(chat.id);
   await s.idle(chat.id, 'solo');
-  s.manager.sendInput(chat.id, 'solo', { text: '/crash' });
+  await s.manager.sendInput(chat.id, 'solo', { text: '/crash' });
   await until(() => s.stateOf(chat.id, 'solo') === 'failed', 'the failure');
   const agent = s.manager.snapshot().chats[0].agents[0];
   assert.match(agent.error, /ended with code 1/);
   assert.deepEqual(s.log(chat.id, 'solo').slice(-2).map(e => [e.type, e.data.outcome ?? e.data.state]), [['turn-completed', 'failed'], ['session', 'failed']]);
   assert.equal(s.manager.snapshot().chats[0].state, 'running');
-  await s.manager.startChat(chat.id);
+  await s.manager.startMember(chat.id, 'solo');
   await s.idle(chat.id, 'solo');
   assert.equal(s.manager.snapshot().chats[0].agents[0].session.origin, 'resumed');
 });
@@ -490,7 +491,7 @@ test('chat delivery: a request reaches the other agent as input once; an urgent 
   await s.idle(chat.id, 'worker');
 
   // During a turn only an urgent message is passed on, into that turn.
-  s.manager.sendInput(chat.id, 'worker', { text: '/hold' });
+  await s.manager.sendInput(chat.id, 'worker', { text: '/hold' });
   await until(() => s.manager.agentRuntime(chat.id, 'worker').turn, 'the held turn');
   send(ctx, { me: 'lead', to: ['worker'], thread: 'work/plan', type: 'question', needsReply: true, body: 'Обычный вопрос подождёт.' });
   send(ctx, { me: 'lead', to: ['worker'], thread: 'work/plan', type: 'note', body: 'И заметка подождёт.' });
@@ -548,7 +549,7 @@ test('the conversation panel: every message with its recipients, what reached th
     { id: 'lead', provider: 'fake', model: 'large', coordinator: true }, { id: 'worker', provider: 'fake', model: 'small' },
     // The last to join: its card, with the whole role text, is unread for the two who joined before it.
     { id: 'tester', provider: 'fake', model: 'small', prompt: 'Длинная роль проверяющего. '.repeat(120) }] });
-  assert.deepEqual(await s.manager.delivery(chat.id), { chatId: chat.id, total: 0, messages: [] }, 'cards are not part of the conversation');
+  assert.deepEqual(await s.manager.delivery(chat.id), { chatId: chat.id, total: 0, messages: [], participants: [] }, 'cards are not part of the conversation');
   await s.manager.startChat(chat.id);
   for (const id of ['lead', 'worker', 'tester']) await s.idle(chat.id, id);
   const ctx = openChat(chat.store);
@@ -565,7 +566,7 @@ test('the conversation panel: every message with its recipients, what reached th
     await s.idle(chat.id, id);
   }
   assert.equal(openChat(chat.store).state.participant('worker').read[
-    snapshot(ctx).messages.find(m => m.fields.type === 'participant' && m.fields.from === 'tester').id].by, 'roster', 'the card is settled, not left unread');
+    snapshot(ctx).messages.find(m => m.fields.type === 'participant' && m.fields.from === 'tester').id].by, 'membership-context', 'the card is read after handing its context to the agent');
   await until(() => s.manager.agentRuntime(chat.id, 'worker').checking === false && s.manager.agentRuntime(chat.id, 'tester').checking === false, 'the marks');
   let view = await s.manager.delivery(chat.id);
   assert.equal(view.total, 1);

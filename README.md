@@ -4,7 +4,7 @@
 
 ### Projects, teams and conversations for Codex and Claude.
 
-![Version](https://img.shields.io/badge/version-0.4.1-2563eb)
+![Version](https://img.shields.io/badge/version-0.8.0-2563eb)
 ![Runtime](https://img.shields.io/badge/Node-24.22.3-339933)
 [![License: MIT](https://img.shields.io/badge/License-MIT-22c55e)](LICENSE)
 [![Tests](https://github.com/aabramovsky/AI-agents-chat-blueprint/actions/workflows/tests.yml/badge.svg)](https://github.com/aabramovsky/AI-agents-chat-blueprint/actions/workflows/tests.yml)
@@ -16,6 +16,8 @@
 Run a team of installed **Codex CLI** and **Claude Code** agents in a Windows
 desktop editor, or connect existing harness sessions to a standalone project chat.
 Each participant has a role, its own provider context and a shared message channel.
+Optionally control the application from **Telegram**, mirror selected chats into
+agent topics, and send **voice messages** transcribed locally on your computer.
 
 ## Desktop editor
 
@@ -31,6 +33,11 @@ is not migrated or deleted.
 3. Start the chat. The coordinator occupies the first tab; every tab shows the
    agent's output, tool activity and an input field for your messages.
 
+Use **+** beside the agent tabs to add a participant; it starts immediately when
+the team is running. Each agent can inherit project folders or use its own set.
+You can also invite an existing external Codex or Claude session with a chosen
+name by copying its connection instructions; no duplicate model session is created.
+
 The manager runs separately from the window. Closing the window leaves agents
 working; **Stop** explicitly stops them. Reopening a chat resumes the stored
 native session IDs. Failed recovery is shown instead of silently starting fresh.
@@ -45,12 +52,34 @@ native session IDs. Failed recovery is shown instead of silently starting fresh.
 | Desktop integration | Native WebView2 window, application icon and tray menu. No ordinary browser profile is used. |
 
 This is an interface to provider sessions, not a terminal emulator. Interactive
-CLI screens and slash commands are not supported. Unsent drafts live in the open
+CLI screens and provider-terminal slash commands are not supported. Unsent drafts live in the open
 window; saved attachments are local, and large originals must remain available.
+
+## Telegram and voice
+
+The optional control chat accepts explicit application commands or ordinary text
+for a dedicated control agent (Astra, extra-high effort by default). The agent can
+create projects and teams, start them, and connect requested chats to Telegram.
+Mapping is **opt-in**: one forum group per selected chat, with topics for agents.
+Topics carry replies, tool activity and approval state, with Telegram-sized updates.
+
+The bundled personal connector can create groups and place them in your Telegram
+folders. Choose **program chats only** or **also personal correspondence** during
+setup. The latter exposes supported account tools to the control agent for your
+requests. Raising this scope later requires the GUI or a direct owner slash
+command; a model, voice recording or forwarded message cannot raise it.
+This is an application policy, not OS isolation from a full-access agent.
+
+Voice messages work in control and mapped agent topics. The optional local
+Whisper large-v3-turbo/VAD bundle transcribes them before delivery to the agent;
+audio is not sent to a separate transcription service. Telegram still transports
+the original recording, and the provider receives the resulting text.
+The current speech download is about 1.3 GB. A bot-only fallback is available
+without personal login, with manual group preparation and no personal folders.
 
 ## Install
 
-The repository includes the [0.4.1 package and checksum](docs/releases/0.4.1/artifact.json).
+The repository includes the [0.8.0 package and checksum](docs/releases/0.8.0/artifact.json).
 Give your agent this instruction:
 
 > Read INSTALL.md in this repository. Install the packaged application into my
@@ -58,11 +87,13 @@ Give your agent this instruction:
 
 If you omit the installation path, the agent must ask for it and explain that
 this repository is the installer/distribution. It also asks whether you want
-Desktop and Start menu shortcuts. It must not invent a destination or assume
-shortcut preferences.
+Desktop/Start shortcuts, Telegram, voice and account scope in one set of missing
+questions. Existing choices are preserved on upgrades. It must not invent a
+destination or assume optional preferences.
 
 Your chosen root contains `Application` (program and runtime), `Editor` (projects
-and chat data), and **`Start Editor.cmd`**. Open that launcher on Windows; it uses
+and chat data), optional `Telegram` (connector, private runtime and login), and
+**`Start Editor.cmd`**. Open that launcher on Windows; it uses
 the adjacent `Editor` directory explicitly. See [INSTALL.md](INSTALL.md) for the
 layout and the [editor guide](docs/editor.md) for setup and recovery.
 Use this root launcher or its shortcuts, even if the packaged guide says to use
@@ -74,6 +105,10 @@ The desktop shell requires **Windows x64**, **.NET Framework 4.8** and
 Code first. The installer downloads and verifies a pinned, application-local
 Node.js runtime; it does not require or replace system Node/npm. Offline runtime
 archives are supported.
+Optional Python, Telegram packages, speech binaries and models also stay under
+the chosen root with pinned checksums. No global Python/pip/uv or per-agent MCP
+registration is needed. Telegram login and BotFather setup require local user
+interaction; existing integrations keep their own sessions and are not overwritten.
 
 From source, Windows users with Node >=22 can run `launch-editor.cmd`, or set
 `ACHAT_NODE` to a Node executable. Packaged installation is the normal user path.
@@ -90,9 +125,17 @@ An optional dedicated Git remote synchronizes chat data between machines;
 credentials, provider sessions and editor attachments remain local.
 See [installation](INSTALL.md) and the [CLI guide](docs/user-guide.md).
 
+Windows desktop, live providers and Telegram have been tested locally. The
+standalone core has cross-platform CI; this is not a claim of macOS/Linux GUI
+support. Multi-machine GUI federation, restart-proof model jobs and unattended
+boot startup are future work. See [validation](docs/validation.md) and
+[what changed since 0.4.1](docs/releases/0.8.0/README.md).
+
 ```mermaid
 flowchart LR
     UI[Desktop tabs] <--> M[Background manager]
+    TG[Telegram control and agent topics] <--> M
+    M <--> TC[Bundled personal connector]
     M <--> C[Codex CLI sessions]
     M <--> A[Claude Code sessions]
     M <--> CHAT[Git-backed project chat]
@@ -109,7 +152,7 @@ That does not establish desktop or live provider support on Linux/macOS.
 
 The central storage change has completed independent code review.
 See [validation](docs/validation.md) for exact results and limits,
-and [0.4.1 release notes](docs/releases/0.4.1/README.md) for the public release delta.
+and [0.8.0 release notes](docs/releases/0.8.0/README.md) for the public release delta.
 
 ## Access and trust
 

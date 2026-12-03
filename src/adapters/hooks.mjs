@@ -99,7 +99,7 @@ export function hook(root, id, event, { invoke = notifyInProcess, acknowledgeInl
       if (!stop && event.hook_event_name !== 'PostToolUse') return null;
       if (!stop) { state.busy = true; writeFileSync(busyFile, binding.session); }
       if (stop && state.continuations >= 3) { state.busy = false; rmSync(busyFile, { force: true }); save(file, state); return null; }
-      const notice = invoke(root, ['notify', '--as', id, '--session', binding.session, '--boundary', stop ? 'stop' : binding.mode === 'immediate' ? 'idle' : 'tool']);
+      const notice = invoke(root, ['notify', '--as', id, '--session', binding.session, '--boundary', stop ? 'stop' : binding.mode === 'immediate' ? 'idle' : 'tool', ...(binding.inform ? ['--inform'] : [])]);
       if (!notice.notify) { if (stop) { state.busy = false; rmSync(busyFile, { force: true }); } save(file, state); return null; }
       if (typeof notice.text !== 'string' || notice.text.length > 3000 || !notice.token) throw new Error('Invalid notification from core');
       let output;

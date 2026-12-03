@@ -1,19 +1,21 @@
 import { spawn } from 'node:child_process';
 import { cleanEnv } from './common.mjs';
+import { queueCommand } from './codex-runtime.mjs';
 
 export class QueueError extends Error {
   constructor(message, outcome) { super(message); this.outcome = outcome; }
 }
-// Uses the CLI shipped with the active Desktop, not an arbitrary `codex` on PATH.
+// Uses the exact CLI selected and capability-checked at connect time.
 // A receipt means queued, not read by the model. The caller decides whether an
 // ambiguous signal can be retried; message bodies are never retried ambiguously.
 export function enqueue(binding, text, { timeout = 20000, spawnProcess = spawn } = {}) {
   return new Promise((resolve, reject) => {
-    if (!binding.cli) return reject(new QueueError('No bundled CLI binding; reconnect from Codex Desktop', 'not_sent'));
+    if (!binding.cli) return reject(new QueueError('No queue-capable Codex CLI binding; reconnect from the receiving session', 'not_sent'));
     const env = cleanEnv();
     if (binding.codexHome) env.CODEX_HOME = binding.codexHome;
     let child;
-    try { child = spawnProcess(binding.cli, ['queue', '--thread', binding.threadId, '--message', text], {
+    const [file, args] = queueCommand(binding.cli, ['queue', '--thread', binding.threadId, '--message', text]);
+    try { child = spawnProcess(file, args, {
       env, windowsHide: true, stdio: ['ignore', 'pipe', 'pipe'],
     }); } catch (error) { return reject(new QueueError(error.message, 'not_sent')); }
     let stdout = '', stderr = '', settled = false;

@@ -218,6 +218,20 @@ test("HTTP: permission switches are authenticated and target only the named part
   assert.match(await module.text(), /canonicalPermission/);
 });
 
+test('HTTP: full team edits require a revision and invitations pass the owner name', async t => {
+  const x = await setup(t);
+  x.manager.updateChat = (...args) => { x.manager.calls.push(args); return { id: args[0] }; };
+  x.manager.inviteGuest = (...args) => { x.manager.calls.push(args); return { id: args[0] }; };
+  assert.equal((await x.api('/api/chats/chat-one', 'PATCH', { agents: [] })).status, 409);
+  assert.equal(x.manager.calls.length, 0);
+  assert.equal((await x.api('/api/chats/chat-one', 'PATCH', { agents: [], teamRevision: 2 })).status, 200);
+  assert.deepEqual(x.manager.calls[0], ['chat-one', { agents: [], teamRevision: 2 }]);
+  const route = '/api/chats/chat-one/invitation';
+  assert.equal((await x.request(route, 'POST', {})).status, 401);
+  assert.equal((await x.api(route, 'POST', { name: 'Ревьюер' })).status, 200);
+  assert.deepEqual(x.manager.calls[1], ['chat-one', { name: 'Ревьюер' }]);
+});
+
 test("HTTP: validated JSON routes preserve text and dispatch approval to its participant", async (t) => {
   const x = await setup(t);
   const input = "/api/chats/chat-one/agents/a/input";
@@ -301,6 +315,13 @@ test("HTTP: one SSE replays per-agent cursors, carries deltas and cleans listene
   x.manager.events.emit("event", event("b", null, { delta: "streaming" }));
   const delta = await readUntil(reader, (s) => s.includes("streaming"));
   assert.doesNotMatch(delta, /^id:/m);
+  // The owner adds a participant after opening the window. Its first event must
+  // arrive on the existing stream; events from another chat must not leak.
+  x.manager.events.emit("event", { ...event("newcomer", 1), chatId: "other-chat" });
+  x.manager.events.emit("event", event("newcomer", 1, { text: "joined-here" }));
+  const added = await readUntil(reader, s => s.includes('joined-here'));
+  assert.match(added, /id: a:2,b:2,newcomer:1/);
+  assert.doesNotMatch(added, /other-chat/);
   // User input is usable while the stream stays open.
   assert.equal(
     (

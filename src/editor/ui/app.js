@@ -40,7 +40,7 @@ function el(tag, attrs = {}, ...children) {
     else if (k === "text") n.textContent = v;
     else if (k.startsWith("on")) n[k] = v;
     else if (k === "value") n.value = v;
-    else if (k === "checked" || k === "disabled") n[k] = v;
+    else if (["checked", "disabled", "selected", "readOnly"].includes(k)) n[k] = v;
     else n.setAttribute(k, v);
   }
   for (const x of children.flat(Infinity)) {
@@ -221,7 +221,7 @@ async function api(path, method = "GET", body, options = {}) {
   });
   const data = await r.json().catch(() => ({ error: `HTTP ${r.status}` }));
   if (!r.ok)
-    throw new Error(data.error?.message || data.error || `HTTP ${r.status}`);
+    throw Object.assign(new Error(data.error?.message || data.error || `HTTP ${r.status}`), { details: data.error?.details });
   return data;
 }
 async function act(path, body = {}, success) {
@@ -701,7 +701,9 @@ function renderChat(main) {
       [p?.name || "Проект", c.name],
       [
         button("Переписка", () => openDelivery(c), "quiet", "chat"),
+        button("Подключить внешнего агента", () => openInvitation(c), "quiet", "plus"),
         button("Команда", () => editChat(c), "quiet", "settings"),
+        button("Telegram", () => mapTelegramChat(c), "quiet", "external"),
         button(
           "Копировать состав",
           () => editChat(null, c.projectId, c),
@@ -724,7 +726,9 @@ function renderChat(main) {
       ],
     ),
   );
-  main.append(
+  const tabRow = el("div", { class: "agent-tabs-row" });
+  main.append(tabRow);
+  tabRow.append(
     el(
       "div",
       { class: "agent-tabs", role: "tablist", "aria-label": "Агенты" },
@@ -765,12 +769,21 @@ function renderChat(main) {
       ),
     ),
   );
+  const add = button("", () => editChat(c, c.projectId, null, true), "agent-tab-add", "plus");
+  add.setAttribute("aria-label", "Добавить агента в команду");
+  add.title = "Добавить агента в команду";
+  add.disabled = !!c.storageFault || !["running", "stopped"].includes(c.state);
+  tabRow.append(add);
   const s = agentState(a, c);
   let session = el("section", {
     class: "session",
     role: "tabpanel",
     "aria-label": `Сессия ${a.name}`,
   });
+  if (c.state === "running" && ["failed", "stopped"].includes(s.status))
+    session.append(el("div", { class: "approval-card" },
+      el("p", {}, s.error || "Участник сейчас не запущен. Остальная команда продолжает работу."),
+      button("Запустить участника", () => act(`/api/chats/${c.id}/agents/${a.id}/start`), "small", "play")));
   if (c.storageFault) session.append(el('div', { class: 'approval-card', role: 'alert' },
     el('strong', {}, c.storageFault.phase === 'stopped' ? 'Хранилище пропало или заменено — этот чат остановлен' : 'Хранилище недоступно — ввод и доставка приостановлены'),
     el('p', {}, c.storageFault.detail || 'Проверьте доступность папки чата.'),
@@ -980,6 +993,7 @@ function openDelivery(c) {
   const reasons = {
     due: "Ожидает передачи", busy: "После текущего хода", offered: "Ожидает чтения агентом",
     stopped: "Агент остановлен",
+    external: "Внешний участник — доставка в его сессии",
     superseded: "Заменено новым сообщением", withdrawn: "Отозвано автором", "before-join": "До подключения участника",
     inline: "Передано в сессию", read: "Прочитано командой чата", ack: "Отмечено полученным",
   };
@@ -1019,6 +1033,7 @@ function openDelivery(c) {
       if (fingerprint !== previous) {
         previous = fingerprint;
         const top = list.scrollTop;
+        for (const person of data.participants ?? []) if (person.name) names.set(person.id, person.name);
         const cards = [...data.messages].reverse().map((message) => {
           const types = { question: "Вопрос", answer: "Ответ", note: "Информация", status: "Статус", "review-request": "Запрос проверки", review: "Проверка", summary: "Итог" };
           return el("article", { class: "delivery-message" },
@@ -1280,24 +1295,65 @@ function dialog(
   onSave,
   saveLabel = "Сохранить",
   note = "",
+  { nested = false, refreshAfterSave = true } = {},
 ) {
-  const d = $("#editor-dialog");
+  const d = nested ? el("dialog", { class: "folders-dialog" }) : $("#editor-dialog");
+  const dialogId = nested ? `dialog-${crypto.randomUUID()}` : "dialog";
+  d.setAttribute("aria-labelledby", `${dialogId}-title`);
+  if (nested) {
+    document.body.append(d);
+    d.addEventListener("close", () => d.remove(), { once: true });
+  }
   d.replaceChildren();
-  const error = el("div", { class: "form-error", role: "alert", hidden: "" });
+  const error = el("div", { id: `${dialogId}-form-error`, class: "form-error", role: "alert", hidden: "" });
+  let invalidField;
+  let previousDescription;
+  function clearError() {
+    if (invalidField) {
+      invalidField.removeAttribute("aria-invalid");
+      if (previousDescription === null) invalidField.removeAttribute("aria-describedby");
+      else invalidField.setAttribute("aria-describedby", previousDescription);
+      invalidField = null;
+    }
+    error.hidden = true;
+  }
+  const scrollBody = el("div", { class: "dialog-body", oninput: (e) => {
+    if (e.target === invalidField) clearError();
+  }, onchange: (e) => {
+    if (e.target === invalidField) clearError();
+  } }, error, body);
   const save = button(
     saveLabel,
     async () => {
       if (modalBusy) return;
       modalBusy = true;
       save.disabled = true;
-      error.hidden = true;
+      clearError();
       try {
+        // DOM order matches the visible order, including dynamically added agents.
+        const first = [...body.querySelectorAll("[data-required-message]")]
+          .find(input => !input.disabled && !input.value.trim());
+        if (first) throw Object.assign(new Error(first.dataset.requiredMessage), { field: first });
         await onSave();
         d.close();
-        await refresh();
+        if (refreshAfterSave) await refresh();
       } catch (e) {
         error.textContent = e.message;
         error.hidden = false;
+        if (e.field?.isConnected) {
+          invalidField = e.field;
+          previousDescription = invalidField.getAttribute("aria-describedby");
+          invalidField.setAttribute("aria-invalid", "true");
+          invalidField.setAttribute("aria-describedby", [previousDescription, error.id].filter(Boolean).join(" "));
+          const group = invalidField.closest(".path-field-row, .field") || invalidField;
+          group.after(error);
+          invalidField.focus({ preventScroll: true });
+          group.scrollIntoView({ block: "center", behavior: "instant" });
+          error.scrollIntoView({ block: "nearest", behavior: "instant" });
+        } else {
+          scrollBody.prepend(error);
+          error.scrollIntoView({ block: "center", behavior: "instant" });
+        }
       } finally {
         modalBusy = false;
         save.disabled = false;
@@ -1312,7 +1368,7 @@ function dialog(
       el(
         "div",
         {},
-        el("h2", { id: "dialog-title" }, title),
+        el("h2", { id: `${dialogId}-title` }, title),
         el("p", {}, description),
       ),
       el(
@@ -1326,7 +1382,7 @@ function dialog(
         icon("close"),
       ),
     ),
-    el("div", { class: "dialog-body" }, error, body),
+    scrollBody,
     el(
       "div",
       { class: "dialog-footer" },
@@ -1361,6 +1417,7 @@ function editProject(p) {
     value: p?.name || "",
     placeholder: "Например, новый продукт",
     maxlength: 120,
+    "data-required-message": "Укажите название проекта.",
   });
   const pathBox = el("div");
   const pickerError = el("p", { class: "form-error", role: "alert", hidden: true });
@@ -1451,9 +1508,8 @@ function editProject(p) {
       const paths = [...pathBox.querySelectorAll("input")]
         .map((x) => x.value.trim())
         .filter(Boolean);
-      if (!name.value.trim()) throw new Error("Укажите название проекта.");
       if (!paths.length)
-        throw new Error("Добавьте хотя бы одну папку проекта.");
+        throw Object.assign(new Error("Добавьте хотя бы одну папку проекта."), { field: pathBox.querySelector("input") });
       const r = await api("/api/projects", "POST", {
         ...(p ? { id: p.id } : {}),
         name: name.value.trim(),
@@ -1469,15 +1525,131 @@ function editProject(p) {
 function providerOptions() {
   return state.providers.filter((p) => p.available);
 }
-function editChat(c, projectId = selectedProject, copy) {
+function editAgentFolders(member, project, onApply, session) {
+  // Work on a draft: Cancel/Escape must not change the team behind this dialog.
+  let paths = [...(member.paths ?? project.paths)];
+  let picking = false;
+  const inherited = el("input", { type: "checkbox", checked: member.paths == null, onchange: draw });
+  const rows = el("div");
+  const pickerError = el("p", { class: "form-error", role: "alert", hidden: "" });
+  const add = button("Добавить папку", () => { paths.push(""); draw(); rows.lastElementChild.querySelector("input").focus(); }, "quiet", "plus");
+  function draw() {
+    rows.replaceChildren();
+    const shown = inherited.checked ? project.paths : paths;
+    const disabled = inherited.checked || picking;
+    inherited.disabled = picking;
+    add.disabled = disabled;
+    shown.forEach((value, index) => {
+      const input = el("input", { value, placeholder: "Полный путь к папке", disabled,
+        "aria-label": index === 0 ? "Рабочая папка агента" : `Дополнительная папка ${index}`,
+        "data-required-message": "Укажите путь или удалите пустую строку.",
+        oninput: e => { paths[index] = e.target.value; } });
+      const choose = button("Выбрать", async () => {
+        if (picking) return;
+        picking = true; pickerError.hidden = true; draw();
+        try {
+          const result = window.__agentsChatFolders && window.chrome?.webview
+            ? await pickFolderInDesktop(paths[index]) : await api("/api/pick-folder", "POST", {});
+          if (result.path) paths[index] = result.path;
+        } catch (error) { pickerError.textContent = error.message; pickerError.hidden = false; }
+        finally { picking = false; draw(); }
+      });
+      choose.disabled = disabled;
+      const remove = button("", () => { if (paths.length > 1) paths.splice(index, 1); else paths[0] = ""; draw(); }, "icon-button", "close");
+      remove.setAttribute("aria-label", `Убрать папку ${index + 1}`); remove.disabled = disabled;
+      const first = index > 0 ? button("Сделать рабочей", () => { paths.unshift(...paths.splice(index, 1)); draw(); }, "quiet") : null;
+      if (first) first.disabled = disabled;
+      rows.append(el("div", { class: "field" },
+        el("div", { class: "folder-row-label" }, index === 0 ? "Рабочая папка" : "Дополнительная папка", first),
+        el("div", { class: "path-field-row" }, input, choose, remove)));
+    });
+  }
+  draw();
+  dialog(`Папки агента: ${member.name || "участник"}`,
+    "Первая папка — рабочая для новой сессии. Агент получит все выбранные пути и инструкцию прочитать в них AGENTS.md.",
+    el("div", {}, el("label", { class: "inherit-folders" }, inherited, "Использовать папки проекта"),
+      session?.cwd ? el("p", { class: "help saved-agent-folder" }, "Рабочая папка сохранённой сессии: ", el("code", {}, session.cwd)) : null,
+      rows, pickerError, add),
+    async () => {
+      if (picking) throw new Error("Закончите выбор папки.");
+      onApply(inherited.checked ? null : paths.map(p => p.trim()));
+    }, "Применить",
+    session ? "Свои папки: смена первой требует новой сессии. При наследовании прежняя рабочая папка сохраняется, пока есть в списке проекта." : "Свои папки заменяют список проекта только для этого агента.",
+    { nested: true, refreshAfterSave: false });
+}
+async function openInvitation(c) {
+  const name = el("input", { placeholder: "Например, Фейбл или Ревьюер", maxlength: 80,
+    "aria-label": "Имя или псевдоним внешнего агента" });
+  const error = el("p", { class: "form-error", role: "alert", hidden: true });
+  const instruction = el("textarea", { class: "guest-instruction", readOnly: true, hidden: true,
+    "aria-label": "Инструкция подключения внешнего агента" });
+  const copy = button("Копировать инструкцию", async () => {
+    try { await navigator.clipboard.writeText(instruction.value); showToast("Инструкция скопирована"); }
+    catch { instruction.focus(); instruction.select(); showToast("Нажмите Ctrl+C, чтобы скопировать выделенную инструкцию"); }
+  }, "", "copy");
+  copy.hidden = true;
+  name.addEventListener("input", () => { instruction.hidden = copy.hidden = error.hidden = true; error.textContent = ""; });
+  const generate = button("Создать инструкцию", async () => {
+    if (!name.value.trim()) { error.hidden = false; error.textContent = "Укажите имя или псевдоним."; name.focus(); return; }
+    generate.disabled = true;
+    const requestedName = name.value.trim();
+    try {
+      const invitation = await api(`/api/chats/${c.id}/invitation`, "POST", { name: requestedName });
+      if (name.value.trim() !== requestedName) return;
+      instruction.value = invitation.text;
+      instruction.hidden = copy.hidden = false; error.textContent = ""; error.hidden = true;
+    } catch (e) { error.hidden = false; error.textContent = e.message; }
+    finally { generate.disabled = false; }
+  }, "primary");
+  const list = el("div", { class: "guest-list", "aria-live": "polite" });
+  const labels = { off: "Подписка выключена", manual: "Ручное чтение", "external-wait": "Ожидание в терминале Claude", watching: "Подписка запущена" };
+  async function reload() {
+    const { guests } = await api(`/api/chats/${c.id}/external`);
+    list.replaceChildren(el("h3", {}, "Внешние участники"));
+    if (!guests.length) list.append(el("p", {}, "Пока никто не подключился."));
+    for (const guest of guests) {
+      const row = el("div", { class: "guest-row" },
+        el("strong", { title: `Адрес: ${guest.id}` }, guest.name || guest.id),
+        el("p", {}, `${guest.harness || "среда не указана"} · ${labels[guest.subscription] || guest.subscription}`),
+        el("p", {}, `Последняя активность: ${guest.lastActivity ? new Date(guest.lastActivity).toLocaleString() : "неизвестна"}.`));
+      if (guest.subscription !== "off") {
+        const disconnect = button("Отключить подписку", async () => {
+          disconnect.disabled = true;
+          try { await api(`/api/chats/${c.id}/external/${guest.id}/disconnect`, "POST", {}); await reload(); }
+          catch (e) { showToast(e.message, true); disconnect.disabled = false; }
+        }, "small");
+        row.append(disconnect);
+      }
+      list.append(row);
+    }
+  }
+  const body = el("div", {},
+    el("p", {}, "Задайте имя и передайте инструкцию уже открытому агенту. Его окном управляете вы."),
+    field("Имя / псевдоним", name, "Это имя увидят координатор и остальные участники."), error, generate,
+    c.state === "stopped" ? el("p", { class: "help" }, "Команда остановлена. Она получит сообщения после запуска.") : null,
+    instruction, copy, list,
+    button("Обновить список", () => reload().catch(e => showToast(e.message, true)), "quiet"));
+  dialog("Подключить внешнего агента", c.name, body, async () => {}, "Готово",
+    "Подписка не подтверждает, что агент сейчас отвечает. Отключение подписки сохраняет переписку; подключиться снова можно тем же способом.");
+  name.focus();
+  try { await reload(); } catch (e) { showToast(e.message, true); }
+}
+function editChat(c, projectId = selectedProject, copy, addOnly = false) {
   if (!projectId) return editProject();
   const initial = c || copy;
   const name = el("input", {
     value: c?.name || (copy ? `${copy.name} — копия` : ""),
     placeholder: "Например, архитектура и реализация",
     maxlength: 120,
+    "data-required-message": "Укажите название чата.",
   });
   let members = structuredClone(initial?.agents || []).map((a) => ({ ...a }));
+  if (addOnly) {
+    const provider = providerOptions()[0];
+    members = [{ id: `agent-${crypto.randomUUID().slice(0, 8)}`, name: `Агент ${c.agents.length + 1}`,
+      provider: provider?.id || "codex", model: provider?.models?.[0]?.id || "", effort: "high",
+      prompt: "", coordinator: false, permissions: "full" }];
+  }
   if (!members.length) {
     const available = providerOptions();
     members = [
@@ -1504,6 +1676,7 @@ function editChat(c, projectId = selectedProject, copy) {
       prompt,
       coordinator,
       permissions,
+      paths,
     }) => ({
       id,
       name,
@@ -1513,12 +1686,15 @@ function editChat(c, projectId = selectedProject, copy) {
       prompt,
       coordinator,
       permissions: permissions || "full",
+      paths: paths ?? null,
     }),
   );
   const list = el("div", { class: "team-list" });
-  const locked = !!c && c.state !== 'stopped';
+  const locked = !!c && !addOnly && c.state !== 'stopped';
+  const folderButtons = new Map();
   function draw() {
     list.replaceChildren();
+    folderButtons.clear();
     members.forEach((member, index) => {
       const provider = state.providers.find((p) => p.id === member.provider);
       const models = provider?.models || [];
@@ -1546,8 +1722,8 @@ function editChat(c, projectId = selectedProject, copy) {
             avatar(member),
             `Участник ${index + 1}`,
           ),
-          el("label", { class: "coordinator-select" }, radio, "Координатор"),
-          el(
+          addOnly ? null : el("label", { class: "coordinator-select" }, radio, "Координатор"),
+          addOnly ? null : el(
             "button",
             {
               type: "button",
@@ -1568,6 +1744,7 @@ function editChat(c, projectId = selectedProject, copy) {
       const memberName = el("input", {
         value: member.name,
         maxlength: 80,
+        "data-required-message": `Укажите имя участника ${index + 1}.`,
         disabled: locked,
         oninput: (e) => (member.name = e.target.value),
       });
@@ -1597,6 +1774,7 @@ function editChat(c, projectId = selectedProject, copy) {
         "select",
         {
           "aria-label": `Модель участника ${index + 1}`,
+          "data-required-message": `Выберите модель участника ${index + 1}.`,
           disabled: locked,
           onchange: (e) => {
             member.model = e.target.value;
@@ -1648,6 +1826,18 @@ function editChat(c, projectId = selectedProject, copy) {
       );
       member.permissions = canonicalPermission(member.provider, member.permissions);
       permissions.value = member.permissions;
+      const folders = button("", () => editAgentFolders(member, state.projects.find(p => p.id === projectId), paths => {
+        member.paths = paths;
+        updateFolders();
+      }, c?.agents.find(a => a.id === member.id)?.session), "quiet agent-folders", "folder");
+      function updateFolders() {
+        folders.replaceChildren(icon("folder"), el("span", {}, member.paths == null ? "Папки: проекта" : `Папки: свои (${member.paths.length})`),
+          el("span", { class: "folder-action" }, "Изменить"));
+      }
+      updateFolders();
+      folders.disabled = locked;
+      if (locked) folders.title = "Остановите чат, чтобы изменить папки участника.";
+      folderButtons.set(member.id, folders);
       card.append(
         field("Имя в чате", memberName),
         el(
@@ -1659,6 +1849,7 @@ function editChat(c, projectId = selectedProject, copy) {
         ),
         field("Входной промпт", prompt),
         field("Разрешения", permissions),
+        el("div", { class: "field" }, folders),
       );
       list.append(card);
     });
@@ -1667,10 +1858,10 @@ function editChat(c, projectId = selectedProject, copy) {
   const body = el(
     "div",
     {},
-    field("Название чата", name),
-    el("div", { class: "section-label" }, "Команда"),
+    addOnly ? null : field("Название чата", name),
+    el("div", { class: "section-label" }, addOnly ? "Новый участник" : "Команда"),
     list,
-    el(
+    addOnly ? null : el(
       "button",
       {
         type: "button",
@@ -1696,40 +1887,51 @@ function editChat(c, projectId = selectedProject, copy) {
       "+ Добавить агента",
     ),
   );
-  if (c) {
+  if (c && !addOnly) {
     const remove = button('Убрать чат из списка', () => removeEntry('chats', c), 'quiet');
     remove.disabled = locked;
     body.append(remove);
   }
   dialog(
-    c ? "Команда чата" : "Новый чат",
-    "Одна вкладка на агента. Координатор всегда находится первым слева.",
+    addOnly ? "Добавить агента" : c ? "Команда чата" : "Новый чат",
+    addOnly ? "Новый участник появится в отдельной вкладке." : "Одна вкладка на агента. Координатор всегда находится первым слева.",
     body,
     async () => {
-      if (!name.value.trim()) throw new Error("Укажите название чата.");
-      if (!members.every((x) => x.name.trim() && x.model))
-        throw new Error("Укажите имя и модель каждого участника.");
-      const r = await api(
-        c ? `/api/chats/${c.id}` : "/api/chats",
-        c ? "PATCH" : "POST",
-        {
+      let r;
+      try { r = await api(
+        addOnly ? `/api/chats/${c.id}/agents` : c ? `/api/chats/${c.id}` : "/api/chats",
+        addOnly || !c ? "POST" : "PATCH",
+        addOnly ? members[0] : {
           name: name.value.trim(),
           projectId,
-          ...(locked ? {} : { agents: members }),
+          ...(locked ? {} : { agents: members, ...(c ? { teamRevision: c.teamRevision ?? 0 } : {}) }),
         },
-      );
+      ); } catch (error) {
+        const folderButton = folderButtons.get(error.details?.agentId);
+        if (folderButton) { error.field = folderButton; throw error; }
+        if (!addOnly) throw error;
+        // A lost HTTP response must not encourage creating a second agent.
+        const latest = await api('/api/state');
+        const updated = latest.chats.find(item => item.id === c.id);
+        const found = updated?.agents.find(item => item.id === members[0].id);
+        const normalize = (agent, key) => ['name', 'model'].includes(key) ? String(agent[key] ?? '').trim()
+          : key === 'effort' ? agent[key] || null : agent[key] ?? null;
+        const foldersEqual = (found?.paths == null && members[0].paths == null) || JSON.stringify(found?.paths) === JSON.stringify(members[0].paths);
+        if (!found || !foldersEqual || ['name', 'provider', 'model', 'effort', 'prompt', 'permissions'].some(key => normalize(found, key) !== normalize(members[0], key))) throw error;
+        r = { chat: updated }; state = latest;
+      }
       selectedChat = r.chat?.id || r.id || c?.id;
       selectedProject = projectId;
-      selectedAgent = members.find((x) => x.coordinator)?.id;
+      selectedAgent = addOnly ? members[0].id : members.find((x) => x.coordinator)?.id;
       events = c ? events : [];
       source?.close();
       source = null;
       remember();
     },
-    "Сохранить чат",
-    locked
+    addOnly ? (c.state === "running" ? "Добавить и запустить" : "Добавить") : "Сохранить чат",
+    addOnly ? (c.state === "running" ? "Агент запустится сразу. Остальные участники продолжат свои текущие задачи." : "Агент начнёт работу вместе с командой после запуска чата.") : locked
       ? "Остановите чат, чтобы изменить команду. Для отдельного диалога используйте «Копировать состав»."
-      : c ? "Смена среды или повторное добавление участника потребует явного восстановления его сессии. Изменённый входной промпт получит только новая сессия."
+      : c ? "Смена среды потребует явного восстановления сессии. Для нового участника нужен новый ID. Изменённый входной промпт получит только новая сессия."
         : "Сохранение создаёт состав команды. Агенты начнут работать после нажатия «Запустить чат».",
   );
 }
@@ -1800,6 +2002,103 @@ async function showEnvironment() {
     "Вход в аккаунт выполняется в соответствующем CLI. Редактор не хранит ваши пароли.",
   );
 }
+async function showTelegramSettings() {
+  try {
+    const tg = await api('/api/telegram');
+    const field = (label, input, hint) => el('label', { class: 'field' }, el('span', {}, label), input, hint ? el('small', {}, hint) : null);
+    const token = el('input', { type: 'password', autocomplete: 'new-password', placeholder: tg.token?.stored ? 'Токен сохранён; оставьте пустым' : 'Токен от @BotFather' });
+    const owner = el('input', { value: tg.ownerId || '', inputmode: 'numeric', placeholder: 'Определится при подключении', readOnly: Boolean(tg.personal?.active) });
+    const machine = el('input', { value: tg.machineName || 'Windows', 'data-required-message': 'Укажите имя машины.' });
+    const connector = el('input', { value: tg.provisioner?.connectorRoot || '', placeholder: 'Папка установленного Telegram Control' });
+    const account = el('input', { value: tg.provisioner?.account || '', placeholder: 'Alias подключённого аккаунта' });
+    const scope = el('select', {}, el('option', { value: 'program', selected: tg.personal?.scope !== 'personal' }, 'Только чаты программы'), el('option', { value: 'personal', selected: tg.personal?.scope === 'personal' }, 'Также личная переписка'));
+    const folder = el('input', { value: tg.personal?.defaultFolder?.folderName || '', placeholder: 'Например, ИИ; пусто — без папки' });
+    const connect = button(tg.personal?.active ? 'Проверить личное подключение' : 'Подключить после локального входа', async () => {
+      try { await api('/api/telegram/activate', 'POST', {}); $('#editor-dialog').close(); void showTelegramSettings(); }
+      catch (e) { showToast(e.message, true); }
+    });
+    const enabled = el('input', { type: 'checkbox', checked: tg.enabled !== false });
+    const voiceEnabled = el('input', { type: 'checkbox', checked: Boolean(tg.speech?.enabled), disabled: !tg.speech?.ready });
+    const status = el('p', { class: 'dialog-note' }, tg.detail || tg.lastError?.text || (tg.state === 'online' ? 'Подключение работает.' : `Подключение: ${tg.state || 'не запущено'}.`));
+    const body = el('div', { class: 'telegram-settings' }, status,
+      field('Имя машины', machine), field('Telegram ID владельца', owner, 'Только этот пользователь может отправлять команды.'),
+      field('Токен бота', token, 'Хранится локально в зашифрованном виде. Пустое поле сохраняет прежний токен.'),
+      field('Доступ Telegram', scope, 'Это правила программы, а не изоляция от агентов с полным доступом к компьютеру. Результаты личных поручений могут попасть в журнал, к модели и в control-чат.'),
+      field('Папка для новых подключаемых групп', folder, 'Применяется только при явном подключении чата к Telegram. Остальные чаты папки сохраняются.'),
+      el('p', { class: 'dialog-note' }, tg.personal?.active ? `Личный коннектор подключён: ${tg.personal.account}.` : tg.personal?.installed ? `Для нового личного входа откройте ${tg.personal.root}\\Connect.cmd, затем нажмите кнопку ниже. Чужие Telegram-сессии не копируются.` : 'Компонент личного Telegram ещё не установлен. Агент может установить его по INSTALL.md в папку Telegram рядом с Application.'),
+      tg.personal?.installed ? connect : null,
+      tg.personal?.installed ? button('Открыть локальный вход Telegram', async () => {
+        try { await api('/api/telegram/login', 'POST', {}); showToast('Открыто локальное окно входа. После завершения нажмите «Подключить после локального входа».'); } catch (e) { showToast(e.message, true); }
+      }, 'quiet') : null,
+      el('label', { class: 'check-row' }, enabled, ' Включить Telegram'),
+      el('label', { class: 'check-row' }, voiceEnabled, ' Распознавать голосовые на этом компьютере'),
+      el('p', { class: 'dialog-note' }, tg.speech?.ready
+        ? 'Голосовые из control и топиков распознаются локально. Расшифровка появится ответом на запись и поступит тому же агенту. До 10 минут.'
+        : (tg.speech?.detail || 'Для голосовых сначала установите локальное распознавание по руководству программы.')),
+      tg.speech?.last ? el('p', { class: 'dialog-note' }, `Последнее распознавание: ${tg.speech.last.device.toUpperCase()}, ${(tg.speech.last.elapsedMs / 1000).toFixed(1)} с${tg.speech.last.fallback ? ' (после ошибки GPU)' : ''}.`) : null,
+      el('p', {}, `Управляющий агент: ${tg.controlAgent?.model || 'gpt-6.2-astra'} · ${tg.controlAgent?.effort || 'xhigh'}. Его команду можно открыть в общем списке проектов.`),
+      el('details', {}, el('summary', {}, 'Прежний внешний коннектор (на время переноса)'),
+        field('Папка Telegram Control', connector), field('Аккаунт помощника', account),
+        el('p', { class: 'dialog-note' }, 'Личный аккаунт используется для создания групп. Можно обойтись без помощника и подключить уже созданную группу по ID.')),
+      el('p', { class: 'dialog-note' }, 'Рабочие чаты подключаются отдельно кнопкой Telegram в нужном чате или по просьбе управляющему агенту. Непривязанные чаты ничего не публикуют.'));
+    if (tg.bot?.username) body.append(button(`Открыть @${tg.bot.username}`, async () => {
+      try { await api('/api/links/open', 'POST', { target: `https://t.me/${tg.bot.username}`, action: 'browser' }); } catch (e) { showToast(e.message, true); }
+    }, '', 'external'), el('p', {}, 'Отправьте /start в личном диалоге с ботом.'));
+    dialog('Telegram', 'Управление программой и выбранными чатами с телефона.', body, async () => {
+      const data = { ...(owner.value.trim() ? { ownerId: owner.value.trim() } : {}), machineName: machine.value.trim(), connectorRoot: connector.value.trim(), account: account.value.trim(), enabled: enabled.checked, accessScope: scope.value };
+      if (folder.value.trim() !== (tg.personal?.defaultFolder?.folderName || '')) data.defaultFolder = { folderName: folder.value.trim() };
+      if (tg.speech?.ready) data.speech = { enabled: voiceEnabled.checked };
+      if (token.value.trim()) data.token = token.value.trim();
+      await api('/api/telegram/configure', 'POST', data);
+      const result = await api(enabled.checked ? '/api/telegram/start' : '/api/telegram/stop', 'POST', {});
+      if (enabled.checked) await api('/api/telegram/control', 'POST', {});
+      token.value = '';
+      if (enabled.checked && !result.ownerId && !result.personal?.active) {
+        const binding = await api('/api/telegram/pair', 'POST', {});
+        await api('/api/links/open', 'POST', { target: binding.link, action: 'browser' });
+        showToast('Нажмите Start в открывшемся диалоге бота. Ссылка действует 10 минут.');
+        return;
+      }
+      showToast(enabled.checked ? `Подключение Telegram запущено. Отправьте /start боту ${result.bot?.username ? '@' + result.bot.username : 'из настроек'}.` : 'Telegram отключён.');
+    }, 'Сохранить', 'Для голосового используйте кнопку микрофона Telegram. Фото, аудиофайлы и видеокружки пока не принимаются.');
+    if (tg.personal?.active && tg.bot?.username) body.append(button('Подключить control автоматически', async () => {
+      try { await api('/api/telegram/start-bot', 'POST', {}); showToast('Команда /start отправлена вашему боту.'); } catch (e) { showToast(e.message, true); }
+    }));
+    if (!tg.personal?.active && tg.token?.stored) body.append(button('Привязать Telegram без поиска ID', async () => {
+      try {
+        const binding = await api('/api/telegram/pair', 'POST', {});
+        await api('/api/links/open', 'POST', { target: binding.link, action: 'browser' });
+        showToast('Нажмите Start в открывшемся диалоге бота. Ссылка действует 10 минут.');
+      } catch (e) { showToast(e.message, true); }
+    }));
+  } catch (e) { showToast(e.message, true); }
+}
+
+async function mapTelegramChat(c) {
+  try {
+    const tg = await api('/api/telegram');
+    const mapping = tg.mappings?.find(item => item.chatId === c.id);
+    const id = el('input', { value: mapping?.telegramChatId || '', placeholder: 'Оставьте пустым для автоматического создания' });
+    const body = el('div', {}, el('p', {}, `Чат: ${c.name}. В группе будут отдельные топики для ${c.agents.length} участников.`),
+      el('label', { class: 'field' }, el('span', {}, 'ID существующей форум-группы (необязательно)'), id),
+      el('p', { class: 'dialog-note' }, 'Для готовой группы добавьте бота администратором с правом управления топиками. Сообщения начнут передаваться после привязки; предыдущая история автоматически не публикуется.'));
+    if (mapping?.problem || mapping?.provisioning) body.append(el('p', { class: 'dialog-note' }, mapping.problem || mapping.provisioning.detail || 'Создание группы не завершено. При повторе помощник сначала проверит ранее созданную группу.'));
+    if (mapping?.telegramChatId) body.append(el('p', {}, mapping.problem ? 'Группа сохранена, обмен ещё не подключён.' : 'Этот чат уже привязан.'), button('Отключить от Telegram', async () => {
+      try { await api('/api/telegram/unmap', 'POST', { chatId: c.id }); $('#editor-dialog').close(); showToast('Обмен отключён. Группа и переписка сохранены.'); }
+      catch (e) { showToast(e.message, true); }
+    }), button('Открыть группу', async () => {
+      const number = String(mapping.telegramChatId).replace(/^-100/, '');
+      try { await api('/api/links/open', 'POST', { target: `https://t.me/c/${number}/1`, action: 'browser' }); }
+      catch (e) { showToast(e.message, true); }
+    }, '', 'external'));
+    body.append(button('Настройки Telegram', () => { $('#editor-dialog').close(); void showTelegramSettings(); }, 'quiet', 'settings'));
+    dialog('Подключить чат к Telegram', 'Только этот чат будет передавать свой поток в выбранную группу.', body, async () => {
+      const result = await api('/api/telegram/map', 'POST', { chatId: c.id, ...(id.value.trim() ? { telegramChatId: id.value.trim() } : {}) });
+      showToast(`Привязка готова: ${result.title || c.name}.${result.folder?.ok === false ? ' Папка не обновлена: ' + result.folder.error : ''}`, result.folder?.ok === false);
+    }, mapping?.telegramChatId ? 'Обновить топики' : 'Подключить');
+  } catch (e) { showToast(e.message, true); }
+}
+
 function connectEvents() {
   source?.close();
   const target = selectedChat;
@@ -1857,6 +2156,7 @@ function connectEvents() {
 }
 $("#new-project").onclick = () => editProject();
 $("#environment-button").onclick = showEnvironment;
+$("#telegram-button").onclick = showTelegramSettings;
 $("#home-link").onclick = (e) => {
   e.preventDefault();
   selectedProject = selectedChat = selectedAgent = null;

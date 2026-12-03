@@ -15,6 +15,7 @@ import { resolveLink, linkContext } from "./links.mjs";
 import { openSystemLink } from "./native/desktop.mjs";
 import { COPY_LIMIT } from "./attachments.mjs";
 import { homePaths } from "./layout.mjs";
+import { createCommands } from "./commands.mjs";
 
 const HERE = dirname(fileURLToPath(import.meta.url));
 const COOKIE = "achat_editor_session";
@@ -153,6 +154,7 @@ export async function startServer({
   folderPicker = pickFolder,
   linkOpener = (link) => openSystemLink(home, link),
   publish = true,
+  telegramService = null,
 }) {
   home = resolve(home);
   const controlKey = secret(),
@@ -167,6 +169,7 @@ export async function startServer({
     catalogue = [];
   let cataloguePromise = null;
   const marker = homePaths(home).hostFile;
+  const commands = createCommands({ manager, telegram: () => telegramService });
   async function catalog(refresh = false) {
     if (!refresh && catalogue.length) return catalogue;
     if (!cataloguePromise)
@@ -204,6 +207,10 @@ export async function startServer({
       if (req.headers["sec-fetch-site"] === "cross-site")
         throw fail("Cross-site requests are not allowed", "forbidden");
       const url = new URL(req.url, origin);
+      if (url.pathname === '/control/command' && req.method === 'POST') {
+        if (!equal(req.headers['x-editor-control'], controlKey)) throw fail('Not authorized', 'unauthorized');
+        return json(res, 200, await commands.execute(await body(req)));
+      }
       if (url.pathname === "/control/health" && req.method === "GET") {
         if (!equal(req.headers["x-editor-control"], controlKey))
           throw fail("Not authorized", "unauthorized");
@@ -253,6 +260,26 @@ export async function startServer({
           "Откройте редактор через launcher, чтобы подключиться.",
           "unauthorized",
         );
+      if (url.pathname === '/api/command' && req.method === 'POST')
+        return json(res, 200, await commands.execute(await body(req), { origin: { source: 'gui' } }));
+      if (url.pathname === '/api/telegram' && req.method === 'GET')
+        return json(res, 200, telegramService?.status() ?? { configured: false, available: false });
+      if (url.pathname.startsWith('/api/telegram/') && req.method === 'POST') {
+        if (!telegramService) throw fail('Telegram недоступен в этом хосте', 'not-running');
+        const data = await body(req);
+        switch (url.pathname) {
+          case '/api/telegram/configure': return json(res, 200, await telegramService.configure(data));
+          case '/api/telegram/start': return json(res, 200, await telegramService.start());
+          case '/api/telegram/stop': return json(res, 200, await telegramService.stop());
+          case '/api/telegram/control': return json(res, 200, await telegramService.prepareControl());
+          case '/api/telegram/activate': return json(res, 200, await telegramService.activateConnector());
+          case '/api/telegram/login': return json(res, 200, await telegramService.beginLogin());
+          case '/api/telegram/start-bot': return json(res, 200, await telegramService.startBot());
+          case '/api/telegram/pair': return json(res, 200, await telegramService.bridge.createPairing());
+          case '/api/telegram/map': return json(res, 200, await commands.execute({ operation: 'telegram.map', args: data }, { origin: { source: 'gui' } }));
+          case '/api/telegram/unmap': return json(res, 200, await commands.execute({ operation: 'telegram.unmap', args: data }, { origin: { source: 'gui' } }));
+        }
+      }
       const attachmentPath = url.pathname.match(/^\/api\/chats\/([^/]+)\/attachments(?:\/([^/]+)(\/preview)?)?$/);
       if (attachmentPath) {
         const agentId = url.searchParams.get('agent');
@@ -330,8 +357,10 @@ export async function startServer({
         let replaying = true;
         const buffer = [];
         const emit = (event) => {
-          if (event.chatId !== chatId || !Object.hasOwn(cursors, event.agentId))
-            return;
+          if (event.chatId !== chatId) return;
+          // A participant may join while this stream is open. The manager emits
+          // only its own journal events; another chat still never crosses here.
+          if (!Object.hasOwn(cursors, event.agentId)) cursors[event.agentId] = 0;
           if (event.seq !== null && event.seq <= cursors[event.agentId]) return;
           let id = "";
           if (Number.isInteger(event.seq)) {
@@ -430,16 +459,33 @@ export async function startServer({
         return json(res, 200, {
           chat: await manager.createChat(await body(req)),
         });
+      const membershipPath = url.pathname.match(/^\/api\/chats\/([^/]+)\/(agents|external|invitation)(?:\/([^/]+)\/disconnect)?$/);
+      if (membershipPath) {
+        const [, rawChat, operation, rawGuest] = membershipPath, id = decodeURIComponent(rawChat);
+        if (operation === 'agents' && !rawGuest && req.method === 'POST')
+          return json(res, 200, { chat: await manager.addAgent(id, await body(req)) });
+        if (operation === 'external' && !rawGuest && req.method === 'GET') return json(res, 200, await manager.guests(id));
+        if (operation === 'invitation' && !rawGuest && req.method === 'POST') {
+          return json(res, 200, await manager.inviteGuest(id, await body(req)));
+        }
+        if (operation === 'external' && rawGuest && req.method === 'POST') {
+          await body(req); return json(res, 200, await manager.disconnectGuest(id, decodeURIComponent(rawGuest)));
+        }
+      }
       const chatPath = url.pathname.match(
         /^\/api\/chats\/([^/]+)(?:\/(start|stop|retry-storage))?$/,
       );
       if (chatPath) {
         const chatId = decodeURIComponent(chatPath[1]),
           operation = chatPath[2];
-        if (!operation && ["PATCH", "PUT"].includes(req.method))
+        if (!operation && ["PATCH", "PUT"].includes(req.method)) {
+          const changes = await body(req);
+          if (changes.agents !== undefined && !Number.isInteger(changes.teamRevision))
+            throw fail('Откройте форму команды заново: не передана версия состава', 'conflict');
           return json(res, 200, {
-            chat: await manager.updateChat(chatId, await body(req)),
+            chat: await manager.updateChat(chatId, changes),
           });
+        }
         if (!operation && req.method === "DELETE") {
           const removed = await manager.deleteChat(chatId);
           return json(res, 200, { ok: true, removed });
@@ -459,7 +505,7 @@ export async function startServer({
 
       }
       const participant = url.pathname.match(
-        /^\/api\/chats\/([^/]+)\/(?:participants|agents)\/([^/]+)\/(input|interrupt|recover|permissions|decision|approvals\/([^/]+))$/,
+        /^\/api\/chats\/([^/]+)\/(?:participants|agents)\/([^/]+)\/(input|interrupt|start|recover|permissions|decision|approvals\/([^/]+))$/,
       );
       if (participant) {
         const [, rawChat, rawAgent, operation, approvalId] = participant;
@@ -467,6 +513,7 @@ export async function startServer({
           agentId = decodeURIComponent(rawAgent);
         if (req.method === "POST") {
           const data = await body(req);
+          if (operation === 'start') return json(res, 200, { chat: await manager.startMember(chatId, agentId) });
           if (operation === "permissions")
             return json(res, 200, { chat: await manager.setPermissions(chatId, agentId, data) });
           if (operation === "input")
@@ -518,6 +565,7 @@ export async function startServer({
       }
       if (url.pathname === "/api/shutdown" && req.method === "POST") {
         const options = await body(req);
+        await telegramService?.close();
         await manager.close({ stopAgents: options.stopAgents === true });
         json(res, 200, { ok: true });
         setImmediate(() => close({ closeManager: false }));
@@ -531,6 +579,8 @@ export async function startServer({
         return;
       }
       const codes = {
+        1: 400,
+        4: 409,
         "not-found": 404,
         invalid: 400,
         conflict: 409,
@@ -541,7 +591,8 @@ export async function startServer({
         "unsupported-media": 415,
       };
       json(res, codes[error.code] || 500, {
-        error: { code: error.code || "internal", message: error.message },
+        error: { code: error.code || "internal", message: error.message,
+          ...(error.details?.agentId ? { details: { agentId: error.details.agentId } } : {}) },
       });
     }
   });
@@ -566,6 +617,7 @@ export async function startServer({
   }
   async function close({ stopAgents = false, closeManager = true } = {}) {
     if (closing) return;
+    await telegramService?.close();
     if (closeManager) await manager.close({ stopAgents });
     closing = true;
     for (const stream of streams) stream.end();

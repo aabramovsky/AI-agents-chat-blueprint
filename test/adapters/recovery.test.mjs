@@ -104,6 +104,8 @@ test('automatic recovery respects explicit disconnect and project instructions p
   const once = readFileSync(instructions, 'utf8');
   assert.match(once, /Keep this rule/); assert.match(once, /adapter resume --harness claude/);
   assert.match(once, /adapter install-hooks --as <id> --project \./);
+  assert.doesNotMatch(once, /<активная-версия>|\.local\/installation.json/);
+  assert.match(once, /docs[\\/]user-guide\.md/);
   assert.equal(installProjectInstructions(root, 'alice', project).changed, false);
   await connect({ chat: root, as: 'bob', harness: 'claude', project }, claude('bob'));
   assert.equal(readFileSync(instructions, 'utf8'), once, 'participants share one generic project entry');

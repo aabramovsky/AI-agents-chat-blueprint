@@ -25,7 +25,7 @@ async function setup(t) {
   return x;
 }
 
-test('manager layout: roots can change only while stopped; re-added participant and moved chat require explicit recovery', async t => {
+test('manager layout: roots can change only while stopped; removed ids cannot be recycled and moved chat requires recovery', async t => {
   const x = await setup(t), id = x.chat.id;
   await x.manager.startChat(id);
   const native = x.view().agents[0].session.id;
@@ -34,11 +34,12 @@ test('manager layout: roots can change only while stopped; re-added participant 
   x.manager.saveProject({ ...x.project, paths: x.folders });
   await x.manager.startChat(id); assert.equal(x.view().agents[0].session.id, native);
   await x.manager.stopChat(id);
-  x.manager.updateChat(id, { agents: [x.team[1]] }); x.manager.updateChat(id, { agents: x.team });
+  await x.manager.updateChat(id, { agents: [x.team[1]] });
+  await assert.rejects(x.manager.updateChat(id, { agents: x.team }), { code: 'conflict' });
+  await x.manager.addAgent(id, { ...x.team[0], id: 'fresh' });
   await x.manager.startChat(id);
-  assert.equal(x.view().agents[0].state, 'needs-recovery'); assert.equal(x.view().agents[0].session.id, native);
-  await x.manager.recover(id, 'a'); const recovered = x.view().agents[0].session.id;
-  assert.notEqual(recovered, native); assert.equal(x.view().agents[0].session.previous.id, native);
+  const recovered = x.view().agents[0].session.id;
+  assert.notEqual(x.view().agents.find(a => a.id === 'fresh').session.id, native);
   await x.manager.close({ stopAgents: true });
   const before = x.manager.storage.chatDir(id), after = path.join(path.dirname(before), 'Перенесён');
   assert.equal(path.dirname(before), path.dirname(after)); renameSync(before, after);
@@ -73,7 +74,7 @@ test('manager layout: a brief descriptor fault buffers output; persistent unread
   assert.equal(live.session, original);
   assert.equal(x.manager.history(id, 'a').events.filter(e => e.data.text === 'buffered').length, 1);
   assert.equal(x.manager.history(id, 'a').events.some(e => e.data.text === 'must not be delivered'), false);
-  x.manager.sendInput(id, 'a', { text: '/hold' });
+  await x.manager.sendInput(id, 'a', { text: '/hold' });
   writeFileSync(file, '{'); await until(() => x.view().storageFault?.phase === 'paused' && live.state === 'idle');
   assert.equal(live.session, original);
   writeFileSync(file, bytes); await sleep(150);
@@ -84,7 +85,7 @@ test('manager layout: a brief descriptor fault buffers output; persistent unread
   assert.equal(existsSync(file), false, 'no callback recreates a missing descriptor');
   assert.equal(live.session, null); assert.equal(x.view().agents[0].session.id, binding);
   const peer = x.manager.agentRuntime(other.id, 'a'); assert.equal(peer.state, 'idle'); assert.ok(peer.session);
-  x.manager.sendInput(other.id, 'a', { text: 'still running' }); await until(() => peer.state === 'idle');
+  await x.manager.sendInput(other.id, 'a', { text: 'still running' }); await until(() => peer.state === 'idle');
   writeFileSync(file, bytes); await x.manager.startChat(id);
   assert.equal(x.view().agents[0].session.id, binding);
 });
@@ -115,8 +116,8 @@ test('manager layout: a paused queue survives; a refused interruption stays visi
   const live = x.manager.agentRuntime(id, 'a'), session = live.session;
   const interrupt = session.interrupt.bind(session);
   session.interrupt = async () => { throw new Error('test interruption refused'); };
-  x.manager.sendInput(id, 'a', { text: '/hold' });
-  x.manager.sendInput(id, 'a', { text: 'queued before fault', whenBusy: 'queue' });
+  await x.manager.sendInput(id, 'a', { text: '/hold' });
+  await x.manager.sendInput(id, 'a', { text: 'queued before fault', whenBusy: 'queue' });
   const file = path.join(x.manager.storage.chatDir(id), 'chat.json'), bytes = readFileSync(file);
   writeFileSync(file, '{');
   await until(() => x.view().storageFault?.interruptErrors?.length);

@@ -36,8 +36,20 @@ try {
     $archive = Join-Path $stage $platform.archive
     if ($RuntimeArchive) { Copy-Item -LiteralPath ([IO.Path]::GetFullPath($RuntimeArchive)) -Destination $archive }
     else {
+        $downloads = Join-Path $localDir 'downloads'
+        [IO.Directory]::CreateDirectory($downloads) | Out-Null
+        $cached = Join-Path $downloads $platform.archive
+        if ((Test-Path -LiteralPath $cached) -and (Get-Digest $cached) -ne $platform.sha256) { Remove-Item -LiteralPath $cached -Force }
         [Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12
-        Invoke-WebRequest -UseBasicParsing -Uri ("https://nodejs.org/dist/" + $lockSpec.version + '/' + $platform.archive) -OutFile $archive
+        if (-not (Test-Path -LiteralPath $cached)) {
+            $partial = "$cached.partial-$([Guid]::NewGuid().ToString('N'))"
+            try {
+                Invoke-WebRequest -UseBasicParsing -Uri ("https://nodejs.org/dist/" + $lockSpec.version + '/' + $platform.archive) -OutFile $partial
+                if ((Get-Digest $partial) -ne $platform.sha256) { throw 'Node download checksum mismatch' }
+                [IO.File]::Move($partial,$cached)
+            } finally { if (Test-Path -LiteralPath $partial) { Remove-Item -LiteralPath $partial -Force } }
+        }
+        Copy-Item -LiteralPath $cached -Destination $archive
     }
     if ((Get-Digest $archive) -ne $platform.sha256) { throw 'Node archive checksum mismatch; nothing activated' }
     Add-Type -AssemblyName System.IO.Compression.FileSystem
@@ -57,7 +69,13 @@ try {
     foreach ($entryName in @('node.exe','LICENSE')) {
         $destination=Join-Path $runtimeDir $entryName
         if (Test-Path -LiteralPath $destination) {
-            if ((Get-Digest $destination) -ne (Get-Digest (Join-Path $stage $entryName))) { throw "Existing runtime differs: $destination. Preserve it and install into a new target or diagnose corruption." }
+            if ((Get-Digest $destination) -ne (Get-Digest (Join-Path $stage $entryName))) {
+                $replacement = "$destination.repair-$([Guid]::NewGuid().ToString('N'))"
+                try {
+                    Copy-Item -LiteralPath (Join-Path $stage $entryName) -Destination $replacement
+                    [IO.File]::Replace($replacement,$destination,[NullString]::Value)
+                } finally { if (Test-Path -LiteralPath $replacement) { Remove-Item -LiteralPath $replacement -Force } }
+            }
         } else { Copy-Item -LiteralPath (Join-Path $stage $entryName) -Destination $destination }
     }
     $runtimeExe=Join-Path $runtimeDir 'node.exe'

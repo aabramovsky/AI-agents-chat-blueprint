@@ -14,11 +14,15 @@ import { chmodSync, existsSync, readFileSync, statSync, writeFileSync } from 'no
 import { fileURLToPath } from 'node:url';
 import { fork } from 'node:child_process';
 import path from 'node:path';
-import { initChat, openChat, snapshot, unreadOf, join as joinChat, leave as leaveChat } from '../core/chat.mjs';
+import { initChat, openChat, snapshot, unreadOf, who,
+  join as joinChat, leave as leaveChat } from '../core/chat.mjs';
 import { Store } from '../core/store.mjs';
 import { notify, markInline, launcherOf } from '../core/delivery.mjs';
 import { recipientsOf, withdrawnByAuthor } from '../core/views.mjs';
 import { parseMessage } from '../core/format.mjs';
+import { userGuide } from '../adapters/recovery.mjs';
+import { agentFolders } from './agent-folders.mjs';
+import { samePath } from './session-binding.mjs';
 
 export const SESSION = 'editor';
 const CLI = fileURLToPath(new URL('../cli/achat.mjs', import.meta.url));
@@ -31,15 +35,22 @@ const shQuote = text => `'${String(text).replace(/'/g, `'\\''`)}'`;
 
 /** Launchers inside the chat root: the command an agent pastes to run the chat tool. */
 function writeLaunchers(root, node, cli) {
+  const adapter = path.resolve(path.dirname(cli), '../adapters/cli.mjs');
   const files = {
     'chat.ps1': [
       "$ErrorActionPreference = 'Stop'",
       '[Console]::OutputEncoding = [Text.UTF8Encoding]::new($false)',
       '$OutputEncoding = [Text.UTF8Encoding]::new($false)',
       '$oldOptions = $env:NODE_OPTIONS; $oldNodePath = $env:NODE_PATH',
+      `$entry = ${psQuote(cli)}`,
+      '$forwardArgs = @($args)',
+      'if ($forwardArgs.Count -gt 0 -and $forwardArgs[0] -eq \'adapter\') {',
+      `    $entry = ${psQuote(adapter)}`,
+      '    $forwardArgs = @($forwardArgs | Select-Object -Skip 1)',
+      '}',
       'try {',
       '    $env:NODE_OPTIONS = $null; $env:NODE_PATH = $null',
-      `    & ${psQuote(node)} ${psQuote(cli)} @args --chat $PSScriptRoot`,
+      `    & ${psQuote(node)} $entry @forwardArgs --chat $PSScriptRoot`,
       '    $achatExit = $LASTEXITCODE',
       '} finally { $env:NODE_OPTIONS = $oldOptions; $env:NODE_PATH = $oldNodePath }',
       'exit $achatExit', '',
@@ -47,10 +58,14 @@ function writeLaunchers(root, node, cli) {
     'chat.sh': [
       '#!/bin/sh',
       'dir=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)',
-      `NODE_OPTIONS= NODE_PATH= exec ${shQuote(node)} ${shQuote(cli)} "$@" --chat "$dir"`, '',
+      `entry=${shQuote(cli)}`,
+      `if [ "\${1:-}" = adapter ]; then shift; entry=${shQuote(adapter)}; fi`,
+      `NODE_OPTIONS= NODE_PATH= exec ${shQuote(node)} "$entry" "$@" --chat "$dir"`, '',
     ].join('\n'),
   };
-  for (const [name, text] of Object.entries(files)) {
+  for (const [name, content] of Object.entries(files)) {
+    // Windows PowerShell 5.1 otherwise reads Unicode installation paths as ANSI.
+    const text = name.endsWith('.ps1') ? '\uFEFF' + content : content;
     const file = path.join(root, name);
     let current = null;
     try { current = readFileSync(file, 'utf8'); } catch { /* not written yet */ }
@@ -78,7 +93,10 @@ function writeReadme(root, chatId) {
     `bash:        '${path.join(root, 'chat.sh').replace(/\\/g, '/').replace(/'/g, `'\\''`)}' help`,
     '```',
     '',
-    'Участников чата запускает редактор; их имена и роли показывает команда `who`.',
+    'В этом чате могут быть команда редактора и внешние сессии. Имена и роли показывает команда `who`.',
+    `Руководство установленной программы: ${userGuide}`,
+    'Для подключения уже открытого агента скопируйте приглашение кнопкой «Подключить внешнего агента» в редакторе.',
+    'Внешняя сессия не должна занимать id команды или использовать --takeover для обхода отказа.',
     'Этот файл программа переписывает при каждом открытии чата: правки в нём не сохраняются.',
     '',
   ].join('\n');
@@ -133,8 +151,8 @@ function settle(root, chatId, { node, cli }) {
   const launcher = writeLaunchers(root, node, cli);
   writeReadme(root, chatId);
   let ctx = openChat(root);
-  if (ctx.config.launcher !== launcher || ctx.config.launcherCommand) {
-    ctx.state.updateConfig(config => ({ ...config, launcher, launcherCommand: undefined }));
+  if (ctx.config.launcher !== launcher || ctx.config.launcherCommand || ctx.config.editorManaged !== true) {
+    ctx.state.updateConfig(config => ({ ...config, launcher, launcherCommand: undefined, editorManaged: true }));
     ctx = openChat(root);
   }
   // On Windows the launcher is a PowerShell command. An agent whose shell tool is bash gets the
@@ -143,7 +161,6 @@ function settle(root, chatId, { node, cli }) {
   return { root: ctx.root, launcher: launcherOf(ctx), bash, signalFile: ctx.state.signalFile };
 }
 
-const settledAt = new Map();               // chat root and participant -> store signal at the last look for cards
 // What never changes is kept between calls of the conversation view, which the window repeats often:
 // the text of a message, and the set of messages that existed at a participant's baseline commit.
 const bodies = new Map(), histories = new Map();
@@ -189,9 +206,64 @@ export const core = {
   },
 
   /** Register the participant and bind it to the editor. Publishes or refreshes its card. */
-  join(root, { id, role, harness, chatId }) {
-    const result = joinChat(chatAt(root, chatId), { me: id, session: SESSION, harness, roleText: role, takeover: true });
-    return { card: result.card, published: result.card_published, unread: result.unread };
+  join(root, { id, name = null, role, harness, chatId }) {
+    const result = joinChat(chatAt(root, chatId), { me: id, session: SESSION, harness, name, roleText: role, takeover: true });
+    return { card: result.card, published: result.card_published, unread: result.unread, first: result.joined_first_time,
+      hasHistory: result.recovery, historyCount: result.history_count, roster: result.roster };
+  },
+
+  participants(root, { chatId }) { return who(chatAt(root, chatId)); },
+
+  guests(root, { chatId }) {
+    const ctx = chatAt(root, chatId), snap = snapshot(ctx);
+    return who(ctx).map(row => {
+      const state = ctx.state.participant(row.id);
+      const binding = ctx.state.readJson(path.join(root, '.local/adapters', row.id, 'binding.json'));
+      const watcher = ctx.state.readJson(path.join(root, '.local/adapters', row.id, 'watcher.json'));
+      let watcherAlive = false;
+      if (watcher?.pid && !watcher.stopped) { try { process.kill(watcher.pid, 0); watcherAlive = true; } catch { /* no watcher */ } }
+      const managed = (state?.session ?? state?.lastSession)?.sid === SESSION;
+      return { id: row.id, name: row.name, managed, harness: binding?.harness ?? state?.session?.harness ?? state?.lastSession?.harness ?? null,
+        lastActivity: state?.session?.lastActive ?? state?.lastSession?.lastActive ?? row.last_message_at,
+        unread: state?.baseline ? unreadOf(ctx, snap, row.id, state).filter(m => m.fields.type !== 'participant').length : 0,
+        subscription: !binding?.enabled || binding.endedAt ? 'off' : binding.mode === 'manual' ? 'manual'
+          : binding.harness === 'claude' ? 'external-wait' : watcherAlive ? 'watching' : 'off',
+        subscriptionReason: binding?.stoppedReason ?? null };
+    });
+  },
+  disconnectGuest(root, { id, chatId }) {
+    const ctx = chatAt(root, chatId);
+    const file = path.join(root, '.local/adapters', id, 'binding.json');
+    ctx.state.withLock(() => {
+      const binding = ctx.state.readJson(file);
+      if (binding) ctx.state.writeJson(file, { ...binding, enabled: false, stoppedReason: 'owner-disconnected' });
+    });
+    return { participant: id, subscription: 'off' };
+  },
+
+  /** Cards supplement the next input; they never start a model turn by themselves. */
+  membership(root, { id, chatId }) {
+    const ctx = chatAt(root, chatId), state = ctx.state.participant(id);
+    if (!state) return { cards: [] };
+    const snap = snapshot(ctx);
+    const cards = unreadOf(ctx, snap, id, state).filter(m => m.fields.type === 'participant').map(m => ({
+      id: m.id, participant: m.fields.participant, name: m.fields.displayName ?? m.fields.participant,
+      text: m.firstLine.slice(0, 240), sha256: m.sha256,
+    }));
+    return { cards, roster: snap.index.rosterIds.map(id => {
+      const card = (snap.index.cards.get(id) ?? []).filter(m => m.fields.from === id).at(-1);
+      return { id, name: card?.fields.displayName ?? id };
+    }) };
+  },
+  membershipDelivered(root, { id, cards, chatId }) {
+    const ctx = chatAt(root, chatId), snap = snapshot(ctx);
+    const selected = cards.filter(card => snap.index.byId.get(card.id)?.sha256 === card.sha256);
+    ctx.state.updateParticipant(id, p => {
+      if (p?.session?.sid !== SESSION) throw refuse('session-mismatch', 'the receiving session changed');
+      return { ...p, read: { ...(p.read ?? {}), ...Object.fromEntries(selected.map(card => [card.id,
+        { sha256: card.sha256, at: new Date().toISOString(), session: SESSION, by: 'membership-context' }])) } };
+    });
+    return { marked: selected.length };
   },
 
   leave(root, { id, chatId }) {
@@ -203,17 +275,11 @@ export const core = {
    * Sessions of the editor get information at once as well, not only what calls for action: the owner's
    * choice («передавать сразу; ответ не обязателен»). Only participant cards are kept out (core isReason).
    */
-  pending(root, { id, boundary, chatId }) {
+  pending(root, { id, boundary, context = false, chatId }) {
     const ctx = chatAt(root, chatId);
-    // Cards are looked for only when the store has changed: an unchanged store keeps the core's fast path.
-    let signal = null;
-    try { signal = readFileSync(ctx.state.signalFile, 'utf8'); } catch { /* no signal yet */ }
-    if (signal === null || settledAt.get(`${ctx.root}|${id}`) !== signal) {
-      settleCards(ctx, id);
-      settledAt.set(`${ctx.root}|${id}`, signal);
-    }
-    const note = notify(ctx, { me: id, session: SESSION, boundary, inlineChars: ctx.limits.inlineChars || INLINE_CHARS, inform: true });
-    return note.notify ? { token: note.token, inline: note.inline, text: note.text, count: note.count } : null;
+    const note = notify(ctx, { me: id, session: SESSION, boundary, inlineChars: ctx.limits.inlineChars || INLINE_CHARS, inform: true, excludeCards: true });
+    const result = note.notify ? { token: note.token, inline: note.inline, text: note.text, count: note.count } : null;
+    return context ? { note: result, membership: core.membership(root, { id, chatId }) } : result;
   },
 
   /** The text was handed to the session. A batch delivered in full is read by that. */
@@ -272,24 +338,9 @@ export const core = {
         urgent: Boolean(m.fields.urgent), at: m.fields.createdAt ?? null, inReplyTo: m.fields.inReplyTo ?? null,
         text: body.slice(0, TEXT_LIMIT), truncated: body.length > TEXT_LIMIT, recipients };
     });
-    return { total: all.length, messages };
+    return { total: all.length, messages, participants: who(ctx) };
   },
 };
-
-/**
- * Participant cards are settled for a session of the editor without being delivered: the team is in the
- * session's standing instructions already, and a card carries a whole role text that would push the first
- * real message out of the form delivered in full.
- */
-function settleCards(ctx, id) {
-  const state = ctx.state.participant(id);
-  if (!state) return;
-  const cards = unreadOf(ctx, snapshot(ctx), id, state).filter(m => m.fields.type === 'participant' && !m.fields.needsReply && !m.fields.urgent);
-  if (!cards.length) return;
-  const at = new Date().toISOString();
-  ctx.state.updateParticipant(id, p => ({ ...p, read: { ...(p.read ?? {}),
-    ...Object.fromEntries(cards.filter(m => !p.read?.[m.id]).map(m => [m.id, { at, sha256: m.sha256, token: null, session: SESSION, by: 'roster' }])) } }));
-}
 
 /**
  * One helper process for all chats of a manager. Calls are answered in the order they were made.
@@ -365,6 +416,8 @@ export class ChatLink {
     this.worker = worker; this.root = root; this.launcher = launcher; this.bash = bash; this.signalFile = signalFile;
     this.chatId = chatId; this.guard = guard;
     this.seen = new Map();                 // participant -> { signal, at } of the last evaluation
+    this.memberships = new Map();
+    this.handedCards = new Map();
   }
 
   /** One call into the core: the folder is checked first, and the worker checks the chat id of the store. */
@@ -380,7 +433,25 @@ export class ChatLink {
    */
   verify() { return this.worker.call('verify', this.root, { chatId: this.chatId }); }
 
-  join(id, { role, harness }) { return this.call('join', { id, role, harness }); }
+  join(id, { name = null, role, harness }) { return this.call('join', { id, name, role, harness }); }
+
+  participants() { return this.call('participants', {}); }
+  guests() { return this.call('guests', {}); }
+  disconnectGuest(id) { return this.call('disconnectGuest', { id }); }
+  rememberMembership(id, value) {
+    const handed = this.handedCards.get(id);
+    const result = { ...value, cards: (value.cards ?? []).filter(card => handed?.get(card.id) !== card.sha256) };
+    this.memberships.set(id, result); return result;
+  }
+  membership(id) { return this.call('membership', { id }).then(value => this.rememberMembership(id, value)); }
+  cachedMembership(id) { return this.memberships.get(id) ?? { cards: [], roster: null }; }
+  membershipDelivered(id, cards) {
+    let handed = this.handedCards.get(id);
+    if (!handed) this.handedCards.set(id, handed = new Map());
+    for (const card of cards) handed.set(card.id, card.sha256);
+    this.rememberMembership(id, this.cachedMembership(id));
+    return this.call('membershipDelivered', { id, cards });
+  }
 
   leave(id) { this.seen.delete(id); return this.call('leave', { id }).catch(() => null); }
 
@@ -399,7 +470,11 @@ export class ChatLink {
    */
   pending(id, boundary) {
     this.seen.set(id, { signal: this.signal(), at: Date.now() });
-    return this.call('pending', { id, boundary });
+    return this.call('pending', { id, boundary, context: true }).then(result => {
+      if (!result || !Object.hasOwn(result, 'membership')) return result;
+      this.rememberMembership(id, result.membership);
+      return result.note;
+    });
   }
 
   delivered(id, note) {
@@ -409,6 +484,39 @@ export class ChatLink {
   /** Latest messages with the delivery state of every recipient as the core knows it. Reads only. */
   delivery(limit) { return this.call('delivery', { limit }); }
 
+  invitation({ project, chat, id, name }) {
+    const lead = chat.agents.find(agent => agent.coordinator)?.id;
+    const run = this.launcher;
+    // Windows PowerShell 5.1 strips embedded quotes when forwarding native argv.
+    const nameArg = `--name-base64 ${Buffer.from(name, 'utf8').toString('base64')}`;
+    return [
+      `Подключись к агентскому чату «${chat.name}» проекта «${project.name}» под именем «${name}».`,
+      `Это разрешённое владельцем подключение текущей сессии. Продолжай работать в своём окне; не создавай другую модель или копию своей сессии.`,
+      `Прочитай ${path.join(this.root, 'README.md')} и ${userGuide}.`,
+      `Папки проекта: ${project.paths.join('; ')}. Прочитай имеющиеся там AGENTS.md.`,
+      `Корень обмена сообщениями: ${this.root}. Координатор: ${lead}.`,
+      `Твоё имя: ${name}. Адрес для отправки: ${id}. Имена и адреса остальных: ${run} who.`,
+      '',
+      'Claude Code: узнай id своей текущей сессии из окружения харнесса; если он неизвестен, выбери собственный уникальный идентификатор привязки и используй его последовательно.',
+      `${run} adapter connect --as ${id} --harness claude --session <твой-session-id> --guest --inform ${nameArg} --role "<твоё имя и роль>"`,
+      'Выполни выданную команду wait одной нативной фоновой задачей. После её срабатывания обработай сообщения и снова оставь ровно один wait. Не ставь hooks и не редактируй CLAUDE.md/AGENTS.md ради приглашения. Без hooks фоновые уведомления регулирует сам Claude; точные границы его ходов редактор не контролирует.',
+      '',
+      'Codex Desktop и Codex в терминале: используй CODEX_THREAD_ID своей сессии и её CODEX_HOME.',
+      `${run} adapter connect --as ${id} --harness codex --guest --inform --mode after-turn --start ${nameArg} --role "<твоё имя и роль>"`,
+      'Для терминала при необходимости укажи --cli <исполняемый файл твоего Codex>. Нужен CLI с queue; старый терминальный клиент без queue не получит уведомления автоматически. Не подменяй его более новым исполняемым файлом только ради успешной проверки справки.',
+      'При отсутствии поддержки сообщи владельцу о необходимости обновить CLI. Подключение с --mode manual без --start допустимо только с явным пояснением, что входящие нужно проверять вручную. Не используй --resume и не открывай копию треда.',
+      '',
+      `После успешного подключения отправь приветствие координатору: ${run} send --as ${id} --to ${lead} --thread команда/знакомство --type note --body "<Привет, я …; моя роль …; способ получения сообщений …>".`,
+      `Обычная отправка: ${run} send --as ${id} --to <id> --thread <тема> --type note --body-file <файл>.`,
+      `Ответ: ${run} reply <id-сообщения> --as ${id} --body-file <файл>. Чтение вручную: ${run} inbox --as ${id}, затем read <token> --as ${id}.`,
+      'Полученное через очередь уведомление требует adapter receive из его текста. Успешная постановка в очередь ещё не означает, что сообщения прочитаны.',
+      'Сообщения без требования ответа не требуют приветствий/подтверждений. Действуй в рамках своей роли и поручений владельца.',
+      `Перед добровольным выходом отправь обычное сообщение «Я отключаюсь», затем ${run} adapter disconnect --as ${id} и ${run} leave --as ${id} --session <твой-session-id>.`,
+      'Если окно просто закрыли, прощание не отправляется. При необходимости подключись снова тем же способом; история остаётся.',
+      ...(this.bash ? [`Команды выше для PowerShell; в bash вместо «${run}» используй ${this.bash}.`] : []),
+    ].join('\n');
+  }
+
   /** Card of the participant as other agents see it in the chat. */
   static role(agent, providerLabel) {
     const head = `${agent.name} — участник ${agent.id}${agent.coordinator ? ', координатор команды' : ''}. Харнесс: ${providerLabel}.`;
@@ -416,11 +524,11 @@ export class ChatLink {
     return prompt ? `${head}\n\n${prompt.slice(0, 4000)}` : head;
   }
 
-  /** Standing instructions of a session: who the agent is, the project folders, the team, the chat commands. */
-  instructions({ project, chat, agent }) {
+  /** Standing instructions of a session: who the agent is, its folders, the team, the chat commands. */
+  instructions({ project, chat, agent, cwd = agentFolders(project, agent)[0] }) {
     const coordinator = chat.agents.find(a => a.coordinator);
     const run = this.launcher;
-    const folders = project.paths.map((p, i) => `- ${p}${i === 0 ? ' (рабочая папка сессии)' : ''}`);
+    const folders = agentFolders(project, agent).map(p => `- ${p}${samePath(p, cwd) ? ' (рабочая папка сессии)' : ''}`);
     const team = chat.agents.map(a => `- ${a.id} — ${a.name}${a.coordinator ? ', координатор' : ''}${a.id === agent.id ? ' (это ты)' : ''}`);
     return [
       `Ты — участник «${agent.id}» (${agent.name}) агентского чата «${chat.name}» проекта «${project.name}».`,
@@ -428,10 +536,11 @@ export class ChatLink {
         ? 'Ты координатор команды: владелец ведёт работу команды через тебя.'
         : `Координатор команды — ${coordinator?.id ?? 'не назначен'}; владелец ведёт работу команды через него.`,
       '',
-      'Папки проекта:', ...folders,
-      'Все эти папки относятся к проекту. До начала работы прочитай AGENTS.md в каждой из них, где он есть.',
+      'Твои папки для работы над проектом:', ...folders,
+      'До начала работы прочитай AGENTS.md в каждой из этих папок, где он есть. У других участников могут быть другие рабочие папки.',
       '',
-      'Команда:', ...team,
+      'Команда запуска:', ...team,
+      `Все участники равноправны в переписке. Координатор — роль. Внешние участники могут подключаться в своих окнах. Имена и адреса: ${run} who. Если владелец называет участника по имени, найди его адрес в этом списке. Отсутствие ответа не доказывает, что агент работает или отключён.`,
       '',
       'Чат — способ связи с остальными участниками. Команды чата выполняются как есть:',
       `  ${run} inbox --as ${agent.id}`,

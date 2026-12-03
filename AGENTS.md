@@ -6,6 +6,9 @@ If the owner has not supplied an installation path, ask for it; never invent one
 Explain that this folder is the installer/distribution, and the chosen root will
 contain Application (program/runtime), Editor (projects/chat data), and a launcher.
 Also ask whether to create Desktop and Start menu shortcuts, unless already specified.
+Collect only missing Telegram/text/voice and access-scope preferences in the same
+initial question. Keep installed components below the chosen root. Use the bundled
+personal connector and a separate login; never copy another application's session.
 
 For changes to this product, read [README.md](README.md), [docs/architecture.md](docs/architecture.md),
 and the relevant part of [docs/user-guide.md](docs/user-guide.md). Run meaningful checks

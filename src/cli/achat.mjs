@@ -17,7 +17,7 @@ import { createTransport, syncOnce } from '../transport/api.mjs';
 import { fetchRemoteHead } from '../transport/git.mjs';
 
 export const VERSION = JSON.parse(readFileSync(new URL('../../package.json', import.meta.url), 'utf8')).version;
-const FLAGS = new Set(['json', 'needs-reply', 'urgent', 'takeover', 'peek', 'mine', 'summary', 'watch', 'retry', 'no-sync', 'help', 'version', 'unread-only']);
+const FLAGS = new Set(['json', 'needs-reply', 'urgent', 'takeover', 'peek', 'mine', 'summary', 'watch', 'retry', 'no-sync', 'help', 'version', 'unread-only', 'inform']);
 const MULTI = new Set(['to', 'closes', 'attach']);
 // How many arguments without a name a command takes. Anything beyond that is an error, never ignored:
 // a recipient list split by the shell used to lose every recipient but the first without a word.
@@ -123,7 +123,7 @@ const commands = {
   async join(options) {
     const ctx = openChat(chatRoot(options));
     const result = join(ctx, { me: options.as, session: options.session ?? 'manual', harness: options.harness ?? null,
-      roleFile: options['role-file'] ?? null, roleText: options.role ?? null, takeover: Boolean(options.takeover) });
+      roleFile: options['role-file'] ?? null, roleText: options.role ?? null, name: options.name ?? null, takeover: Boolean(options.takeover) });
     const lines = [`[agents-chat] ${result.participant} подключён (сессия ${result.session}). Участники: ${result.roster.join(', ')}.`];
     if (result.role) lines.push('', '## Роль', result.role);
     if (result.rules) lines.push('', '## Правила чата', result.rules);
@@ -191,7 +191,7 @@ const commands = {
   async notify(options) {
     const ctx = openChat(chatRoot(options));
     const result = notify(ctx, { me: options.as, session: options.session ?? null, boundary: options.boundary ?? 'stop', chain: options.chain ?? null,
-      inlineChars: chars(options['inline-chars']) });
+      inlineChars: chars(options['inline-chars']), inform: Boolean(options.inform) });
     // A batch delivered in full is marked as read only after this output has been written.
     return { data: result, text: result.notify ? result.text : `Уведомление не требуется (${result.reason}).`,
       after: result.notify && result.inline ? () => markInline(ctx, { me: options.as, token: result.token, session: options.session ?? null }) : null };
@@ -203,11 +203,12 @@ const commands = {
     return { data: result, text: result.left ? `Привязка сессии участника ${result.participant} снята.` : `Привязка не изменена: участник ${result.participant} привязан к другой сессии либо не привязан.` };
   },
 
+
   async wait(options) {
     const ctx = openChat(chatRoot(options));
     const result = await wait(ctx, { me: options.as, session: options.session ?? null, timeoutMs: seconds(options.timeout, 'timeout'),
       syncIntervalMs: seconds(options['sync-interval'], 'sync-interval'), chain: options.chain ?? null, boundary: options.boundary ?? 'idle',
-      busyFile: options['busy-file'] ?? null, inlineChars: chars(options['inline-chars']),
+      busyFile: options['busy-file'] ?? null, inlineChars: chars(options['inline-chars']), inform: Boolean(options.inform),
       sync: ctx.config.transport ? () => runSync(ctx) : null });
     // On waking the notification is printed at once: its text either carries the messages or names the read command.
     return { data: result, text: result.wake ? result.notify.text : 'Время ожидания истекло.', code: result.wake ? EXIT.OK : EXIT.NOTHING,
@@ -349,6 +350,8 @@ const commands = {
 
 const HELP = `agents-chat ${VERSION}
 Команды: init, join, leave, send, reply, inbox, read, ack, notify, wait, show, thread, owed, who, status, sync, export, doctor, editor.
+join/connect --name <имя> задаёт понятное имя участника. leave завершает привязку сессии; прощание отправляется обычным сообщением.
+notify/wait --inform доставляют также адресованные сообщения к сведению; ответ на них не обязателен.
 Редактор проектов и команд: editor [--home <каталог данных>] [--no-open].
 Ответить на сообщение: reply <id> --as <id> --body "текст" (или --body-file <путь>).
 Новое сообщение: send --as <id> --to 'id1,id2' --thread <тема> --type question|answer|review-request|review|note|status|summary [--needs-reply] --body "текст".

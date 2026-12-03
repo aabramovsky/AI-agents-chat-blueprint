@@ -598,14 +598,26 @@ h3 {
   background: #eef7f2;
   color: #488368;
 }
+.agent-tabs-row {
+  display: flex;
+  align-items: stretch;
+  border-bottom: 1px solid var(--line);
+  flex-shrink: 0;
+  padding-right: 20px;
+}
 .agent-tabs {
   display: flex;
   padding: 0 32px;
-  border-bottom: 1px solid var(--line);
   gap: 6px;
   overflow-x: auto;
-  flex-shrink: 0;
+  min-width: 0;
 }
+.agent-tab-add { align-self: center; flex-shrink: 0; width: 44px; height: 44px; padding: 8px; margin-left: 6px; color: var(--accent); }
+.agent-tab-add svg { width: 28px; height: 28px; }
+.guest-instruction { width: 100%; min-height: 240px; resize: vertical; font-family: Consolas, monospace; font-size: 12px; margin-bottom: 12px; }
+.guest-list { margin-top: 24px; }
+.guest-row { padding: 12px 0; border-top: 1px solid var(--line); }
+.guest-row p { margin: 6px 0; }
 .agent-tab {
   display: flex;
   align-items: center;
@@ -1019,6 +1031,11 @@ input::placeholder,
 textarea::placeholder {
   color: #a7aeba;
 }
+input[aria-invalid="true"],
+select[aria-invalid="true"] {
+  border-color: var(--red);
+  outline-color: var(--red);
+}
 .help {
   font-size: 11px;
   color: #929baa;
@@ -1115,6 +1132,14 @@ textarea::placeholder {
   font-size: 12px;
   min-height: 76px;
 }
+.agent-folders { align-self: flex-start; gap: 8px; padding: 6px 0; font-size: 12px; }
+.folder-action { color: var(--accent); margin-left: 8px; }
+.inherit-folders { display: flex; align-items: center; gap: 9px; margin-bottom: 22px; cursor: pointer; }
+.inherit-folders input { width: 16px; height: 16px; padding: 0; accent-color: var(--accent); }
+.folder-row-label { display: flex; justify-content: space-between; align-items: center; min-height: 30px; font-size: 12px; color: var(--muted); }
+.folder-row-label .button { padding: 3px 6px; min-height: 26px; font-size: 11px; }
+.folders-dialog { width: min(740px, calc(100vw - 32px)); }
+.saved-agent-folder { margin: 0 0 18px; overflow-wrap: anywhere; }
 .add-agent {
   width: 100%;
   border: 1px dashed #d5dce8;
@@ -1482,3 +1507,6 @@ textarea::placeholder {
 .attachment-card.pending { padding: 8px 12px; font-size: 12px; gap: 8px; }
 .file-dragover { outline: 3px dashed var(--accent); outline-offset: -5px; background: #f3f5ff; }
 .attachment-open:hover { background: #f3f5ff; }
+[hidden] {
+  display: none !important;
+}

@@ -1,5 +1,57 @@
 # Validation and supported environments
 
+## 0.8.0 bundled Telegram and portable installation
+
+Current package: [0.8.0 receipt and SHA-256](releases/0.8.0/artifact.json).
+3 December 2026, Windows x64 / Node 24.22.3: **300 passed, 0 failed, 1 skipped**
+with concurrency limited to four. The skip is the optional external legacy-chat
+corpus. This run includes the component wrapper's 80 Python checks on its pinned
+runtime. The final review corrections separately passed 65 focused checks.
+The public export subsequently passed **307 tests, 0 failed, 1 skipped**, using
+the same optional runtime inputs and bounded runner. Code and immutable archive
+were independently reviewed; all 109 payload hashes
+matched source, archive, fresh installation and the upgraded working installation.
+
+A clean install into a Unicode path worked without system Node, Python, uv or an
+external Telegram plugin. Local runtime repair and synthetic speech warmup passed
+on GPU. An earlier unbounded test run was stopped after two recovery timeouts;
+those tests passed separately and in the bounded full run. The stopped run is
+not counted as successful acceptance.
+
+Live checks used a new local Telegram login: program scope rejected arbitrary
+account tools; creating a forum, retrying without a duplicate, adding the bot,
+creating a topic and modifying an existing folder passed. Personal mode passed
+test-message send/read/edit/delete and concurrent upload/download/export jobs.
+Downloaded bytes matched; test objects were removed and the entire pre-existing
+folder configuration was preserved. The old external integration was untouched.
+Creation of a new folder was blocked by the account's folder limit and is only
+covered by mocked tests. The local login method was not recorded, so scanning
+the console QR with a phone is not claimed as separately verified. An overlong
+folder name currently returns a technical Telegram error.
+
+Upgrading the working installation preserved eight native bindings and thirteen
+journal/Git-history records, then resumed three teams. PCU/UIA verified personal
+scope and the connected account in the GUI. A Telegram test reached the existing
+control agent, refreshed its instructions, invoked the bundled `telegram.folders`
+operation and returned a reply to Telegram in the same model session.
+
+The optional personal connector, desktop shell and speech installation are
+Windows-only verified. CI reports its own platform results and optional skips;
+the Python/component installer checks need `ACHAT_TELEGRAM_RUNTIME` and
+`ACHAT_TELEGRAM_DOWNLOADS` as documented in `test/telegram-control`.
+GitHub CI is not a live Telegram or live model test.
+
+## Features included since 0.4.1
+
+0.5 added live team membership, named external peers and per-agent folders.
+0.6 added opt-in Telegram control and topic mapping. 0.7 added local voice
+transcription; real voice-to-agent replies and GPU transcription were checked
+on Windows. These intermediate archives are not required to install 0.8.0.
+No multi-machine GUI federation, durable model-job queue or unattended boot
+startup is claimed. Existing local 0.4+ data is preserved; 0.3.x needs a separate
+editor data directory. The text form of `who` still omits display names;
+`who --json` includes them.
+
 ## 0.4.1 UTF-8 filename correction
 
 The first 0.4.0 CI run exposed a Linux failure in the long attachment filename

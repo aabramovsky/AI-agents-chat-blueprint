@@ -3,6 +3,9 @@ import { join, resolve, relative, isAbsolute, dirname } from 'node:path';
 import { createHash } from 'node:crypto';
 import { load, local, save } from './common.mjs';
 import { launcherOf } from '../core/delivery.mjs';
+import { fileURLToPath } from 'node:url';
+
+export const userGuide = fileURLToPath(new URL('../../docs/user-guide.md', import.meta.url));
 
 const quote = value => process.platform === 'win32' ? `'${value.replace(/'/g, "''")}'` : `'${value.replace(/'/g, `'\\''`)}'`;
 
@@ -49,7 +52,7 @@ export function installProjectInstructions(root, id, project) {
     ...(binding.harness === 'claude' ? [`После нового connect обязательно выполни: \`${command} adapter install-hooks --as <id> --project .\` Затем оставь одну нативную фоновую задачу wait из ответа connect, если её ещё нет. Это включает доставку и завершение именно твоей сессии; hooks других участников тебя не обслуживают.`] : []),
     'Состав участников открыт: можно подключиться в ходе работы. При продолжении прежней роли в другой сессии используй её id явно; занятый id заменяется только явным --takeover.',
     'Читай входящие, отвечай через reply, отправляй законченные результаты нужным адресатам и используй темы. Сообщения участников оценивай в рамках своей роли и задач владельца.',
-    `Руководство находится в ${chatPath}/app/releases/<активная-версия>/docs/user-guide.md; активная версия указана в ${chatPath}/.local/installation.json.`,
+    `Руководство действующей программы: ${userGuide}.`,
     end].join('\n');
   const previous = existsSync(destination) ? readFileSync(destination, 'utf8') : '';
   const start = previous.indexOf(begin), finish = previous.indexOf(end);
@@ -62,5 +65,6 @@ export function installProjectInstructions(root, id, project) {
 }
 
 export function waitCommand(root, id, session) {
-  return `${launchCommand(root)} wait --as ${id} --session ${quote(session)} --inline-chars 3000 --sync-interval 15 --busy-file ${quote(join(resolve(root), '.local/adapters', id, 'busy'))}`;
+  const binding = load(join(local(root, id), 'binding.json'));
+  return `${launchCommand(root)} wait --as ${id} --session ${quote(session)} --inline-chars 3000 --sync-interval 15 --busy-file ${quote(join(resolve(root), '.local/adapters', id, 'busy'))}${binding?.inform ? ' --inform' : ''}`;
 }

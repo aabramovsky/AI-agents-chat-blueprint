@@ -13,7 +13,9 @@ test('native bindings preserve context for extra roots but reject a different pr
   const agent = { id: 'alice', provider: 'fake', generation: 'generation-one' };
   agent.session = sessionBinding({ chat, project, agent, root, cwd, info: { sessionId: 'native-one', model: 'fake' }, origin: 'new' });
   assert.equal(resumeProblem(chat, project, agent, root), null);
+  assert.equal(resumeProblem(chat, { ...project, paths: [cwd, extra] }, agent, root), null);
   assert.equal(resumeProblem(chat, { ...project, paths: [extra, cwd] }, agent, root), null);
+  assert.match(resumeProblem(chat, project, { ...agent, paths: [extra, cwd] }, root), /Рабочая папка/);
   assert.match(resumeProblem(chat, { ...project, paths: [extra] }, agent, root), /Рабочая папка/);
   assert.match(resumeProblem(chat, { ...project, id: 'p-b' }, agent, root), /другой проект/);
   assert.match(resumeProblem(chat, project, agent, path.join(root, 'moved')), /перемещена/);

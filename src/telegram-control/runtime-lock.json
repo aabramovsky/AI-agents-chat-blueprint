@@ -1,0 +1,67 @@
+{
+  "version": 1,
+  "python": {
+    "version": "3.14.10",
+    "file": "python-3.14.10-embed-amd64.zip",
+    "url": "https://www.python.org/ftp/python/3.14.10/python-3.14.10-embed-amd64.zip",
+    "sha256": "90905e64a840557d8c1bc4f5b74db3d7ee85e3ffb217611cac1c7813acea4159",
+    "license": "PSF-2.0"
+  },
+  "packages": [
+    {
+      "name": "Telethon",
+      "version": "1.45.0",
+      "kind": "wheel",
+      "file": "telethon-1.45.0-py3-none-any.whl",
+      "url": "https://files.pythonhosted.org/packages/92/ac/241c09e6905215f225d8088438ceb1f32cc4b4865f3f49068cb402debfd7/telethon-1.45.0-py3-none-any.whl",
+      "sha256": "339e24c83aedc9f12cbe389264627edc49779e4289c535aa90aafc4ce62f7972",
+      "license": "MIT"
+    },
+    {
+      "name": "pyaes",
+      "version": "1.6.1",
+      "kind": "sdist",
+      "package": "pyaes-1.6.1/pyaes",
+      "file": "pyaes-1.6.1.tar.gz",
+      "url": "https://files.pythonhosted.org/packages/44/66/2c17bae31c906613795711fc78045c285048168919ace2220daa372c7d72/pyaes-1.6.1.tar.gz",
+      "sha256": "02c1b1405c38d3c370b085fb952dd8bea3fadcee6411ad99f312cc129c536d8f",
+      "license": "MIT"
+    },
+    {
+      "name": "rsa",
+      "version": "4.9.1",
+      "kind": "wheel",
+      "file": "rsa-4.9.1-py3-none-any.whl",
+      "url": "https://files.pythonhosted.org/packages/64/8d/0133e4eb4beed9e425d9a98ed6e081a55d195481b7632472be1af08d2f6b/rsa-4.9.1-py3-none-any.whl",
+      "sha256": "68635866661c6836b8d39430f97a996acbd61bfa49406748ea243539fe239762",
+      "license": "Apache-2.0"
+    },
+    {
+      "name": "pyasn1",
+      "version": "0.6.5",
+      "kind": "wheel",
+      "file": "pyasn1-0.6.5-py3-none-any.whl",
+      "url": "https://files.pythonhosted.org/packages/19/1f/3eefd5c84c35cae44549ce1c7f7e58f7945b34f5a6bce07a135438522073/pyasn1-0.6.5-py3-none-any.whl",
+      "sha256": "4017b0fce125096b8573b39c989fdb1a4b19cf761e683398184550fea0e66587",
+      "license": "BSD-2-Clause"
+    },
+    {
+      "name": "qrcode",
+      "version": "8.2",
+      "kind": "wheel",
+      "file": "qrcode-8.2-py3-none-any.whl",
+      "url": "https://files.pythonhosted.org/packages/dd/b8/d2d6d731733f51684bbf76bf34dab3b70a9148e8f2cef2bb544fccec681a/qrcode-8.2-py3-none-any.whl",
+      "sha256": "16e64e0716c14960108e85d853062c9e8bba5ca8252c0b4d0231b9df4060ff4f",
+      "license": "BSD"
+    },
+    {
+      "name": "colorama",
+      "version": "0.4.6",
+      "kind": "wheel",
+      "file": "colorama-0.4.6-py2.py3-none-any.whl",
+      "url": "https://files.pythonhosted.org/packages/d1/d6/3965ed04c63042e047cb6a3e6ed1a63a35087b6a609aa3a15ed8ac56c221/colorama-0.4.6-py2.py3-none-any.whl",
+      "sha256": "4f1d9991f5acc0ca119f9d443620b77f9d6b33703e51011c16baf57afb285fc6",
+      "license": "BSD-3-Clause"
+    }
+  ]
+}

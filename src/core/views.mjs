@@ -36,7 +36,7 @@ export function buildIndex(messages) {
     cards.get(id).push(m);
   }
   // Earlier chats have no cards: everyone who ever wrote or was addressed is a participant.
-  const seen = new Set(cards.keys());
+  const seen = new Set(messages.filter(m => m.valid && m.fields.type === 'participant').map(m => m.fields.participant));
   if (!cards.size) {
     for (const m of messages) {
       if (!m.valid) continue;
@@ -117,5 +117,6 @@ export function roster(index) {
   for (const m of index.messages) {
     if (m.valid && m.fields.from) last.set(m.fields.from, m.fields.createdAt);
   }
-  return index.rosterIds.map(id => ({ id, cards: index.cards.get(id) ?? [], lastMessageAt: last.get(id) ?? null }));
+  return index.rosterIds.map(id => ({ id, cards: index.cards.get(id) ?? [],
+    lastMessageAt: last.get(id) ?? null }));
 }

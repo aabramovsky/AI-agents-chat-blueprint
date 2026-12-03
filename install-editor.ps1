@@ -1,0 +1,135 @@
+[CmdletBinding()]
+param(
+    [Parameter(Mandatory=$true)][string]$Root,
+    [ValidateSet('keep','yes','no')][string]$DesktopShortcut = 'keep',
+    [ValidateSet('keep','yes','no')][string]$StartShortcut = 'keep',
+    [ValidateSet('keep','none','bot','personal')][string]$Telegram = 'keep',
+    [ValidateSet('keep','program','personal')][string]$TelegramAccess = 'keep',
+    [ValidateSet('keep','yes','no')][string]$Voice = 'keep',
+    [string]$RuntimeArchive,
+    [switch]$UpdateLaunchers
+)
+# The AI installer obtains the owner's missing choices. This script never guesses
+# an installation root or starts a model, logs in, or creates a Telegram group.
+$ErrorActionPreference = 'Stop'
+$ProgressPreference = 'SilentlyContinue'
+$installRoot = [IO.Path]::GetFullPath($Root)
+$application = Join-Path $installRoot 'Application'
+$editor = Join-Path $installRoot 'Editor'
+if ($env:OS -ne 'Windows_NT' -or [IntPtr]::Size -ne 8) { throw 'The desktop installer requires Windows x64.' }
+if ($editor.Length -gt 79) { throw 'Editor path is longer than 79 UTF-16 characters. Ask the owner for a shorter root.' }
+if (-not (Test-Path -LiteralPath (Join-Path $PSScriptRoot 'release.json'))) { throw 'Use the reviewed release package, not an unpackaged source tree.' }
+# Even a settings-only update must not race the Manager's in-memory copy.
+$hostFile = Join-Path $editor 'run/host.json'
+if (Test-Path -LiteralPath $hostFile) {
+    $running = $false
+    try {
+        $hostInfo = Get-Content -Raw -Encoding UTF8 -LiteralPath $hostFile | ConvertFrom-Json
+        if ($hostInfo.port -ge 1 -and $hostInfo.port -le 65535 -and $hostInfo.controlKey -match '^[0-9a-f]{64}$') {
+            $health = Invoke-RestMethod -Uri ("http://127.0.0.1:" + $hostInfo.port + '/control/health') -Headers @{'x-editor-control'=$hostInfo.controlKey} -TimeoutSec 3
+            $running = $health.ok -and $health.instanceId -eq $hostInfo.instanceId -and $health.pid -eq $hostInfo.pid
+        }
+    } catch { } # A stale marker does not prevent repair.
+    if ($running) { throw 'Stop this installation Manager normally before updating its program or settings. Closing the window is not enough.' }
+}
+$preferencesFile = Join-Path $editor 'config/installation.json'
+$preferences = @{ v=1; desktopShortcut='no'; startShortcut='no'; telegram='none'; telegramAccess='program'; voice='no' }
+if (Test-Path -LiteralPath $preferencesFile) {
+    $saved = Get-Content -Raw -Encoding UTF8 -LiteralPath $preferencesFile | ConvertFrom-Json
+    foreach ($key in @('desktopShortcut','startShortcut','telegram','telegramAccess','voice')) {
+        if ($saved.PSObject.Properties.Name -contains $key) { $preferences[$key] = $saved.$key }
+    }
+}
+foreach ($item in @(@('desktopShortcut',$DesktopShortcut),@('startShortcut',$StartShortcut),@('telegram',$Telegram),@('telegramAccess',$TelegramAccess),@('voice',$Voice))) {
+    if ($item[1] -ne 'keep') { $preferences[$item[0]] = $item[1] }
+}
+$launchCmd = Join-Path $installRoot 'Start Editor.cmd'
+$launchPs = Join-Path $installRoot 'Start Editor.ps1'
+$cmdText = "@echo off`r`n`"%SystemRoot%\System32\WindowsPowerShell\v1.0\powershell.exe`" -NoProfile -ExecutionPolicy Bypass -WindowStyle Hidden -File `"%~dp0Start Editor.ps1`" %*`r`nexit /b %ERRORLEVEL%`r`n"
+$psText = @'
+# Agents Chat managed launcher v1
+$ErrorActionPreference = 'Stop'
+$editorData = Join-Path $PSScriptRoot 'Editor'
+$runtimeTemp = Join-Path $editorData 'cache/temp'
+[IO.Directory]::CreateDirectory($runtimeTemp) | Out-Null
+$env:TEMP = $runtimeTemp; $env:TMP = $runtimeTemp
+& (Join-Path $PSScriptRoot 'Application/chat.ps1') editor --home $editorData @args
+exit $LASTEXITCODE
+'@
+foreach ($item in @(@($launchCmd,$cmdText),@($launchPs,$psText))) {
+    if ((Test-Path -LiteralPath $item[0]) -and (Get-Content -Raw -LiteralPath $item[0]) -ne $item[1] -and -not $UpdateLaunchers) {
+        throw "Existing launcher differs: $($item[0]). Inspect it; use -UpdateLaunchers only for this installation's launcher."
+    }
+}
+$cache = Join-Path $editor 'cache/install'
+[IO.Directory]::CreateDirectory($cache) | Out-Null
+$priorTemp=$env:TEMP; $priorTmp=$env:TMP
+try {
+    $env:TEMP=$cache; $env:TMP=$cache
+    $installArgs = @('-NoProfile','-ExecutionPolicy','Bypass','-File',(Join-Path $PSScriptRoot 'install.ps1'),'-Target',$application)
+    if ($RuntimeArchive) { $installArgs += @('-RuntimeArchive',[IO.Path]::GetFullPath($RuntimeArchive)) }
+    & powershell.exe @installArgs
+    if ($LASTEXITCODE -ne 0) { throw 'Program installation failed. Previous data retained.' }
+    [IO.File]::WriteAllText($launchCmd,$cmdText,[Text.ASCIIEncoding]::new())
+    [IO.File]::WriteAllText($launchPs,$psText,[Text.UTF8Encoding]::new($true))
+    $selection = Get-Content -Raw -LiteralPath (Join-Path $application '.local/installation.json') | ConvertFrom-Json
+    $node = Join-Path $application $selection.node
+    $release = Join-Path $application $selection.app
+    $optional = @{}
+    if ($preferences.telegram -eq 'personal') {
+        try {
+            & powershell.exe -NoProfile -ExecutionPolicy Bypass -File (Join-Path $PSScriptRoot 'src/telegram-control/install.ps1') -Root (Join-Path $installRoot 'Telegram')
+            if ($LASTEXITCODE -ne 0) { throw 'Personal Telegram component installation failed.' }
+            $optional.telegram = 'installed; local login/configuration may still be needed'
+        } catch { $optional.telegram = $_.Exception.Message; Write-Warning $optional.telegram }
+    }
+    if ($preferences.voice -eq 'yes') {
+        try {
+            & powershell.exe -NoProfile -ExecutionPolicy Bypass -File (Join-Path $PSScriptRoot 'src/editor/speech/install.ps1') -EditorHome $editor -RuntimeRoot (Join-Path $application '.local/speech')
+            if ($LASTEXITCODE -ne 0) { throw 'Voice component installation failed.' }
+            & $node (Join-Path $PSScriptRoot 'src/editor/speech/selftest.mjs') --home $editor
+            if ($LASTEXITCODE -ne 0) { throw 'Voice warmup failed; local GUI remains available.' }
+            $optional.voice = 'installed and warmed up'
+        } catch { $optional.voice = $_.Exception.Message; Write-Warning $optional.voice }
+    }
+    $shell = New-Object -ComObject WScript.Shell
+    foreach ($item in @(@('desktopShortcut','DesktopDirectory'),@('startShortcut','Programs'))) {
+        if ($preferences[$item[0]] -ne 'yes') { continue }
+        $directory = [Environment]::GetFolderPath($item[1])
+        $linkPath = Join-Path $directory 'Agents Chat.lnk'
+        $shortcut = $shell.CreateShortcut($linkPath)
+        if ((Test-Path -LiteralPath $linkPath) -and $shortcut.TargetPath -ne $launchCmd) { throw "Shortcut belongs to another installation: $linkPath" }
+        $shortcut.TargetPath=$launchCmd; $shortcut.WorkingDirectory=$installRoot
+        $shortcut.Description='Agents Chat'
+        $icon = Join-Path $release 'src/editor/ui/icon.ico'
+        if (Test-Path -LiteralPath $icon) { $shortcut.IconLocation = $icon }
+        $shortcut.Save()
+    }
+    [IO.Directory]::CreateDirectory((Split-Path -Parent $preferencesFile)) | Out-Null
+    $controlSettingsFile = Join-Path $editor 'config/telegram-control.json'
+    $controlSettings = @{ v=1 }
+    if (Test-Path -LiteralPath $controlSettingsFile) {
+        $old = Get-Content -Raw -Encoding UTF8 -LiteralPath $controlSettingsFile | ConvertFrom-Json
+        foreach ($property in $old.PSObject.Properties) { $controlSettings[$property.Name] = $property.Value }
+    }
+    $controlChanged = $false
+    if ($TelegramAccess -ne 'keep' -or -not $controlSettings.ContainsKey('accessScope')) {
+        $controlSettings.accessScope = $preferences.telegramAccess
+        $controlSettings.instructionRevision = 1 + [int]$controlSettings.instructionRevision
+        $controlChanged = $true
+    } else { $preferences.telegramAccess = $controlSettings.accessScope }
+    if ($preferences.telegram -eq 'personal') {
+        $controlSettings.personalConnectorRoot = Join-Path $installRoot 'Telegram'
+        $controlChanged = $true
+    }
+    if ($controlChanged) {
+        $controlStage = "$controlSettingsFile.new"
+        [IO.File]::WriteAllText($controlStage,($controlSettings | ConvertTo-Json -Depth 20),[Text.UTF8Encoding]::new($false))
+        if (Test-Path -LiteralPath $controlSettingsFile) { [IO.File]::Replace($controlStage,$controlSettingsFile,[NullString]::Value) } else { [IO.File]::Move($controlStage,$controlSettingsFile) }
+    }
+    $preferences.optional = $optional
+    $staged = "$preferencesFile.new"
+    [IO.File]::WriteAllText($staged,($preferences | ConvertTo-Json -Depth 5),[Text.UTF8Encoding]::new($false))
+    if (Test-Path -LiteralPath $preferencesFile) { [IO.File]::Replace($staged,$preferencesFile,[NullString]::Value) } else { [IO.File]::Move($staged,$preferencesFile) }
+    Write-Host "Installed in $installRoot. Launch Start Editor.cmd through Explorer. Optional results are recorded in Editor/config/installation.json."
+} finally { $env:TEMP=$priorTemp; $env:TMP=$priorTmp }
