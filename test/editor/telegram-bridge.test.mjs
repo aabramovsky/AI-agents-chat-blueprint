@@ -60,6 +60,20 @@ async function mapped(t, options = {}) {
   return env;
 }
 
+test('controller failure has recovery advice without replay; a managed control cannot be mapped as a work group', async t => {
+  const env = await bound(t, { handlers: { onCommand: async () => ({ text: 'status still works' }) } });
+  env.manager.chats.find(c => c.id === 'chat-control').control = { source: 'telegram', agentId: 'control' };
+  env.bridge.bindControl({ chatId: 'chat-control', agentId: 'control' });
+  env.manager.emit('chat-control', 'control', 'turn-completed', { outcome: 'failed', error: 'quota exceeded' });
+  await until(() => env.texts().some(text => text.includes('quota exceeded')), 'failure delivered');
+  assert.match(env.texts().join('\n'), /сменить модель.*\/status/s);
+  assert.equal(env.manager.inputs.length, 0);
+  env.fake.message({ text: '/status' });
+  await until(() => env.texts().includes('status still works'), 'direct command after quota');
+  await assert.rejects(env.bridge.mapChat('chat-control', { telegramChatId: GROUP }), /Управляющий чат/);
+  assert.equal(env.bridge.status().mappings.length, 0);
+});
+
 test('bot-only binding requires a one-time local code, not the first sender; code is absent from status', async t => {
   const { fake, bridge } = await setup(t, { settings: { enabled: true } });
   const first = await bridge.createPairing();

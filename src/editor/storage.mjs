@@ -90,7 +90,7 @@ const isText = value => typeof value === 'string' && value.trim().length > 0;
 
 /** Why a descriptor cannot be used, or null. A later schema is said apart from damage. */
 function descriptorProblem(read, kind) {
-  if (read.status === 'missing') return { kind: 'damaged-descriptor', detail: `${kind}.json is missing` };
+  if (read.status === 'missing') return { kind: 'damaged-descriptor', missingDescriptor: true, detail: `${kind}.json is missing` };
   if (read.status !== 'ok') return { kind: 'damaged-descriptor', detail: `${kind}.json cannot be read: ${read.detail}` };
   const value = read.value;
   if (!isRecord(value) || !Number.isInteger(value.schema)) return { kind: 'damaged-descriptor', detail: `${kind}.json is not a ${kind} description` };
@@ -103,7 +103,11 @@ function descriptorProblem(read, kind) {
   if (kind === 'project' && (!Array.isArray(value.paths) || value.paths.some(p => typeof p !== 'string'))) {
     return { kind: 'damaged-descriptor', detail: 'project.json has no list of folders' };
   }
+  if (kind === 'project' && value.kind !== undefined && value.kind !== 'control')
+    return { kind: 'damaged-descriptor', detail: 'project.json: unknown project kind' };
   if (kind === 'chat') {
+    if (value.control !== undefined && (!isRecord(value.control) || !AGENT_ID.test(value.control.source ?? '') || !AGENT_ID.test(value.control.agentId ?? '')))
+      return { kind: 'damaged-descriptor', detail: 'chat.json: invalid control binding' };
     const place = value.conversation;
     if (!isRecord(place) || place.kind !== 'managed' || !CONVERSATION.test(place.path ?? '')) {
       return { kind: 'damaged-descriptor', detail: 'chat.json names a conversation root this program does not support' };
@@ -325,6 +329,8 @@ export class Storage {
 
   #lookHome() { return this.#look(this.paths.storageFile, this.rootId, 'the data directory', this.paths.home); }
   #lookProject(project) { return this.#lookHome() ?? this.#look(projectPaths(project.dir).file, project.id, `project ${project.id}`); }
+  checkHome() { return this.#lookHome() ?? { ok: true }; }
+  checkProject(projectId) { return this.#lookProject(this.#project(projectId)) ?? { ok: true }; }
   /** The data directory, the project and the chat descriptor: is the chat folder ours? The message store is asked apart. */
   #lookChat(chat) {
     const project = this.catalog.projects.find(p => p.id === chat.projectId);
@@ -348,7 +354,7 @@ export class Storage {
    * Create a project: its id, its folder and project.json. The folder is put together under a service
    * name and appears under its readable name in one step. → the project of the catalog view.
    */
-  createProject({ name, paths = [] } = {}) {
+  createProject({ name, paths = [] } = {}, { kind } = {}) {
     if (!isText(name)) fail('invalid', 'the project name is required');
     if (!Array.isArray(paths) || paths.some(p => typeof p !== 'string')) fail('invalid', 'the project folders must be a list of paths');
     const parent = this.paths.projectsDir;
@@ -357,7 +363,7 @@ export class Storage {
     const room = projectRoom(parent);
     const id = longId('p');
     const at = now();
-    const descriptor = { schema: DESCRIPTOR, id, name: name.trim(), paths: [...paths], createdAt: at, updatedAt: at };
+    const descriptor = { schema: DESCRIPTOR, id, name: name.trim(), paths: [...paths], ...(kind ? { kind } : {}), createdAt: at, updatedAt: at };
     const stage = path.join(parent, `.new-${id}`);
     mkdirSync(stage);
     let dir;
@@ -422,7 +428,7 @@ export class Storage {
    * the store and chat.json are complete. A failure removes what this call has made; a crash leaves the
    * service folder, which the next opening reports and does not touch.
    */
-  async createChat({ projectId, name, agents } = {}, { createStore } = {}) {
+  async createChat({ projectId, name, agents, creationOperation } = {}, { createStore, control } = {}) {
     const project = this.#project(projectId);
     if (!isText(name)) fail('invalid', 'the chat name is required');
     const team = teamProblem(agents);
@@ -438,7 +444,8 @@ export class Storage {
     let dir;
     const at = now();
     const descriptor = { schema: DESCRIPTOR, id, name: name.trim(), conversation: { kind: 'managed', path: 'conversation' },
-      agents: agents.map(persistAgent), createdAt: at, updatedAt: at };
+      agents: agents.map(persistAgent), ...(control ? { control: clone(control) } : {}),
+      ...(creationOperation ? { creationOperation: clone(creationOperation) } : {}), createdAt: at, updatedAt: at };
     try {
       writeJsonFile(stage.operationFile, { schema: DESCRIPTOR, kind: 'create-chat', chatId: id, pid: process.pid, startedAt: at });
       makeDir(stage.conversationDir);

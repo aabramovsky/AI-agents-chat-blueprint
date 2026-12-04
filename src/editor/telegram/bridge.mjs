@@ -14,7 +14,15 @@
 //
 // Secrets. The token lives in the secret store only. It is in no status, event, error or log.
 //
-//   const bridge = createTelegramBridge({ home, manager, onCommand, onControl, provisionGroup, onStatus });
+// Machines. An optional peerHandler (the machine bridge's Telegram transport) shares this one poller. Only a
+// message from a bot in a private chat is offered to it, before the owner filter; what it takes never becomes
+// owner input. Bot-to-bot messages are enabled with setMySettings only when a handler is active. A failing
+// handler never stops the owner's messages.
+//   peerHandler     active() → boolean, onReady({ api, bot, signal }), handleUpdate(message, { api, signal }) → boolean, onStop()
+//
+//   await bridge.refreshPeer()      after the handler's activity changed; the owner's poller keeps running
+//
+//   const bridge = createTelegramBridge({ home, manager, onCommand, onControl, provisionGroup, onStatus, peerHandler });
 //   await bridge.configure({ token, ownerId, machineName, enabled })   token: a string stores it, null forgets it
 //   await bridge.start()            bridge.status()            await bridge.stop() / close()
 //   bridge.bindControl({ chatId, agentId })   bridge.unbindControl()
@@ -47,7 +55,7 @@ const sleep = (ms, signal) => new Promise(resolve => {
   signal.addEventListener('abort', done, { once: true });
 });
 
-export function createTelegramBridge({ home, manager, onCommand = null, onControl = null, transcriber = null, provisionGroup = null, onStatus = () => {}, options = {} } = {}) {
+export function createTelegramBridge({ home, manager, onCommand = null, onControl = null, transcriber = null, provisionGroup = null, onStatus = () => {}, peerHandler = null, options = {} } = {}) {
   if (!manager?.events || typeof manager.snapshot !== 'function' || typeof manager.sendInput !== 'function') throw new Error('the bridge needs a manager');
   const files = {
     config: options.configFile ?? path.join(home, 'config', 'telegram.json'),
@@ -61,7 +69,9 @@ export function createTelegramBridge({ home, manager, onCommand = null, onContro
 
   let loaded = false, running = false, api = null, abort = null, loop = null, outbox = null;
   let phase = 'stopped', detail = null, since = new Date().toISOString(), lastError = null;
-  const counters = { received: 0, accepted: 0, ignored: 0, stale: 0, unsupported: 0, transcribed: 0 };
+  const counters = { received: 0, accepted: 0, ignored: 0, stale: 0, unsupported: 0, transcribed: 0, peer: 0 };
+  let peerOn = null;                   // bot-to-bot: null not started, true enabled, false refused by Telegram or the handler
+  let peerBot = null;                  // this bot after getMe of the running connection; refreshPeer needs it
   const voices = new Set();          // only live recordings, including those waiting behind text
   const chains = new Map();            // place key → the promise its free text waits behind
   const inflight = new Set();          // handlers that have not finished
@@ -108,6 +118,7 @@ export function createTelegramBridge({ home, manager, onCommand = null, onContro
         problem: item.problem ?? null, provisioning: item.provisioning ? { ...item.provisioning } : null,
       })),
       counters: { ...counters, sent: outbox?.sent ?? 0, droppedChars: outbox?.dropped ?? 0, pendingChars: outbox?.pending() ?? 0 },
+      peer: peerHandler ? { botToBot: peerOn } : null,
       lastError,
     };
   }
@@ -164,7 +175,29 @@ export function createTelegramBridge({ home, manager, onCommand = null, onContro
     abort?.abort();
     await loop?.catch(() => {});
     outbox?.close();
+    if (peerOn !== null) { try { await peerHandler?.onStop?.(); } catch { /* the handler's own failure */ } }
+    peerOn = null; peerBot = null;
     api = null; abort = null; loop = null; outbox = null;
+  }
+
+  /** After getMe: bot-to-bot on only for an active handler. Telegram's refusal leaves the owner's bridge working. */
+  async function startPeer(client, me, signal) {
+    peerOn = null;
+    if (!peerHandler) return;
+    let wanted = false;
+    try { wanted = peerHandler.active?.() ?? true; } catch { wanted = false; }
+    if (!wanted) return;
+    try { await client.call('setMySettings', { can_communicate_with_bots: true }, { signal }); }
+    catch (error) {
+      if (['network', 'rate', 'server', 'unauthorized'].includes(error?.kind)) throw error;        // the loop handles these as for getMe
+      peerOn = false;
+      problem(`Связь машин выключена: Telegram не включил переписку ботов (${cut(error?.description ?? error?.message, 200)}).`);
+      return;
+    }
+    peerOn = true;
+    try { await peerHandler.onReady?.({ api: client, bot: { id: me.id, username: me.username ?? null }, signal }); }
+    catch (error) { peerOn = false; problem(`Связь машин не запущена: ${cut(error?.message, 200)}`); }
+    emit();
   }
 
   async function run(client, signal) {
@@ -174,7 +207,8 @@ export function createTelegramBridge({ home, manager, onCommand = null, onContro
         if (!me) {
           const webhook = await client.call('getWebhookInfo', {}, { signal });
           if (webhook?.url) { set('conflict', 'У бота настроен webhook другой интеграции. Используйте отдельного бота; чужой webhook не изменён.'); return; }
-          const got = await client.call('getMe', {}, { signal }); await adoptBot(client, got); me = got;
+          const got = await client.call('getMe', {}, { signal }); await adoptBot(client, got);
+          await startPeer(client, got, signal); me = got; peerBot = got;
         }
         if (signal.aborted) break;
         set('online');
@@ -227,6 +261,13 @@ export function createTelegramBridge({ home, manager, onCommand = null, onContro
     store.saveState(s => { s.lastUpdateId = update.update_id; });
     counters.received += 1;
     const message = update.message;
+    // Another machine's bot: offered to the machine bridge before the owner filter, never treated as the owner.
+    if (peerOn && message?.from?.is_bot === true && message.chat?.type === 'private') {
+      let taken = false;
+      try { taken = peerHandler.handleUpdate(message, { api, signal: abort?.signal ?? null }) === true; }
+      catch (error) { problem(`Сообщение другой машины не принято: ${cut(error?.message, 200)}`); counters.ignored += 1; return; }
+      if (taken) { counters.peer += 1; return; }
+    }
     const { config, state } = store;
     if (pairing && pairing.expires >= Date.now() && message?.chat?.type === 'private' && message.from?.id === message.chat.id && !message.from.is_bot && !message.sender_chat && !message.forward_origin && !message.via_bot) {
       const match = /^\/start\s+(bind_[A-Za-z0-9_-]+)$/.exec(message.text || '');
@@ -453,8 +494,11 @@ export function createTelegramBridge({ home, manager, onCommand = null, onContro
     const rendered = renderEvent(event);
     if (!rendered) return;
     const { control, chats } = store.state;
-    if (control?.telegramChatId && control.chatId === event.chatId && control.agentId === event.agentId)
-      outbox.push(targetOf({ kind: 'control', telegramChatId: control.telegramChatId }), rendered.text, { quiet: rendered.quiet });
+    if (control?.telegramChatId && control.chatId === event.chatId && control.agentId === event.agentId) {
+      const failed = (event.type === 'turn-completed' && event.data?.outcome === 'failed') || (event.type === 'session' && event.data?.state === 'failed');
+      const hint = failed ? '\nМожно повторить запрос позже или сменить модель через /model либо в настройках управляющего агента. /help, /status и /command доступны без модели. Автоматического повтора нет.' : '';
+      outbox.push(targetOf({ kind: 'control', telegramChatId: control.telegramChatId }), rendered.text + hint, { quiet: rendered.quiet });
+    }
     const item = chats[event.chatId];
     if (item?.telegramChatId && !item.problem)
       outbox.push(targetOf({ kind: 'agent', chatId: event.chatId, agentId: event.agentId, telegramChatId: item.telegramChatId }), rendered.text, { quiet: rendered.quiet });
@@ -549,6 +593,7 @@ export function createTelegramBridge({ home, manager, onCommand = null, onContro
     const work = (async () => {
       load();
       const { chat, project } = describe(chatId);
+      if (chat.control) throw new EditorError('conflict', 'Управляющий чат уже связан со своим источником; его нельзя привязать как рабочую группу.');
       const client = api, bot = store.state.bot;
       if (!client || !bot || phase !== 'online') throw new EditorError('not-running', 'Telegram не подключён: привязка возможна, когда мост в сети.');
       if (telegramChatId !== null && !Number.isSafeInteger(telegramChatId)) throw new EditorError('invalid', 'Идентификатор группы Telegram — целое число.');
@@ -650,6 +695,23 @@ export function createTelegramBridge({ home, manager, onCommand = null, onContro
       pairingTimer.unref?.();
       return { link, expiresAt };
     },
+    /**
+     * Ask the peer handler again whether it is active, without restarting the owner's poller: after the first
+     * invitation or acceptance bot-to-bot is enabled; with no neighbour left the handler is stopped. Before the
+     * connection is up nothing is done here: the start asks the handler itself.
+     */
+    refreshPeer: () => serial(async () => {
+      if (!peerHandler) return null;
+      if (!running || !api || !peerBot || !abort) return status().peer;
+      let wanted = false;
+      try { wanted = Boolean(peerHandler.active?.() ?? true); } catch { wanted = false; }
+      if (wanted && peerOn !== true) await startPeer(api, peerBot, abort.signal);
+      else if (!wanted && peerOn !== null) {
+        try { await peerHandler.onStop?.(); } catch { /* the handler's own failure */ }
+        peerOn = null; emit();
+      }
+      return status().peer;
+    }),
     start: () => serial(async () => { if (!running) { running = true; await begin(); } return status(); }),
     stop: () => serial(async () => { if (running) { running = false; await halt(); set('stopped'); } return status(); }),
     close: () => serial(async () => { clearPairing(); running = false; await halt(); phase = 'stopped'; }),

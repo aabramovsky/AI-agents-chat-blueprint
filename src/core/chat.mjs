@@ -9,6 +9,7 @@ import { buildMessage, validateNew, parseMessage, localTimestamp, nameProblem } 
 import { makeId, resolveRef, slugify, isValidNewId, parseId, PARTICIPANT_RE, RefError, normalizeThread } from './ids.mjs';
 import { buildIndex, owedBy, owedTo, isAddressedTo, requiresAction, currentSummaries, roster, withdrawnByAuthor,
   PARTICIPANTS_THREAD, RULES_THREAD } from './views.mjs';
+import { readBinding, normalizeSnapshot, wireId, participantIdentity, ensureLocalIdentity, resumeActivation } from './identity.mjs';
 
 export const EXIT = { OK: 0, USAGE: 1, NOTHING: 3, CONFLICT: 4, TRANSPORT: 5, INTERNAL: 10 };
 
@@ -30,8 +31,13 @@ export function openChat(root) {
   const state = new State(path.join(chatRoot, '.local'));
   state.ensure();
   const config = state.config();
-  return { root: chatRoot, state, store: new Store(gitDir, { signalFile: state.signalFile }), config,
+  const ctx = { root: chatRoot, state, store: new Store(gitDir, { signalFile: state.signalFile }), config,
     limits: { ...DEFAULT_LIMITS, ...(config.limits ?? {}) } };
+  if (readBinding(chatRoot)?.state === 'activating') {
+    try { resumeActivation(ctx); }
+    catch (error) { error.message = `Соединение не завершено (${path.join(chatRoot, '.local', 'bridge.json')}). Повторное открытие продолжит ту же операцию; файл привязки не удаляйте. ${error.message}`; throw error; }
+  }
+  return ctx;
 }
 
 /** Create the installation data. `adoptRemote(store)` fetches an existing chat and returns its head. */
@@ -55,12 +61,18 @@ export function initChat(root, { chatId, remote = null, adoptRemote = null } = {
 
 /** Messages and derived index at the current head. Header parsing is cached by blob id. */
 export function snapshot(ctx) {
+  for (let attempt = 0; attempt < 3; attempt++) {
+  const binding = readBinding(ctx.root);
   const head = ctx.store.head();
   const cache = ctx.state.loadCache();
   const before = cache.size;
-  const messages = ctx.store.load(head, cache);
+  const raw = ctx.store.load(head, cache);
   if (cache.size !== before) ctx.state.saveCache(cache);
-  return { head, messages, index: buildIndex(messages) };
+  if (JSON.stringify(binding) !== JSON.stringify(readBinding(ctx.root))) continue;
+  const messages = normalizeSnapshot(ctx, head, raw, binding);
+  return { head, messages, index: buildIndex(messages), binding };
+  }
+  throw new ChatError('Связь чата меняется; повторите чтение', EXIT.CONFLICT, 'busy');
 }
 
 export function sessionAlive(session, limits, now = Date.now()) {
@@ -93,6 +105,7 @@ export const brief = (m, extra = {}) => ({ id: m.id, from: m.fields.from, thread
 
 /** Unread messages of a participant in arrival order, after the sifting of section 8.2. */
 export function unreadOf(ctx, snap, me, participantState) {
+  me = wireId(snap.binding, me);
   const history = new Set(participantState.baseline ? ctx.store.listMessages(participantState.baseline).map(e => e.id) : []);
   const read = participantState.read ?? {};
   return snap.messages.filter(m => isAddressedTo(m, me, snap.index) && !history.has(m.id) && !read[m.id]
@@ -107,6 +120,7 @@ export function join(ctx, { me, session = 'manual', harness = null, roleFile = n
   if (!PARTICIPANT_RE.test(me ?? '')) throw new ChatError('a valid participant id is required: --as <id>', EXIT.USAGE, 'no-participant');
   if (name !== null && nameProblem(name)) throw new ChatError(nameProblem(name), EXIT.USAGE, 'invalid-name');
   if (name !== null) name = name.trim().normalize('NFC');
+  const sender = ensureLocalIdentity(ctx, me);
   const joinedAt = new Date().toISOString();
   let existing;
   ctx.state.updateParticipant(me, p => {
@@ -119,17 +133,17 @@ export function join(ctx, { me, session = 'manual', harness = null, roleFile = n
   try {
     let snap = snapshot(ctx);
     let role = roleText ?? (roleFile ? readFileSync(roleFile, 'utf8') : null);
-    const mine = (snap.index.cards.get(me) ?? []).filter(card => card.fields.from === me);
+    const mine = (snap.index.cards.get(sender) ?? []).filter(card => card.fields.from === sender);
     const current = mine[mine.length - 1] ?? null;
     const currentBody = current ? parseMessage(ctx.store.readMessageBytes(current.id)).body : null;
     const displayName = name ?? current?.fields.displayName ?? null;
     let published = null;
     if (!current || displayName !== current.fields.displayName || (role !== null && normalizeBody(role) !== normalizeBody(currentBody))) {
       const body = role ?? currentBody ?? `Участник ${me}.`;
-      const fields = { createdAt: localTimestamp(), from: me, to: snap.index.rosterIds.filter(id => id !== me), thread: PARTICIPANTS_THREAD,
-        type: 'participant', needsReply: false, participant: me, displayName, supersedes: current?.id ?? null };
-      const id = makeId({ from: me, slug: 'participant', existingIds: snap.messages.map(m => m.id) });
-      ctx.store.publish({ id, bytes: buildMessage(fields, body), author: me, subject: `${me}: participant card` });
+      const fields = { createdAt: localTimestamp(), from: sender, to: snap.index.rosterIds.filter(id => id !== sender), thread: PARTICIPANTS_THREAD,
+        type: 'participant', needsReply: false, participant: sender, displayName, supersedes: current?.id ?? null };
+      const id = makeId({ from: sender, slug: 'participant', existingIds: snap.messages.map(m => m.id) });
+      ctx.store.publish({ id, bytes: buildMessage(fields, body), author: sender, subject: `${sender}: participant card`, bridgeRevision: snap.binding?.revision });
       published = id;
       snap = snapshot(ctx);
     }
@@ -141,20 +155,20 @@ export function join(ctx, { me, session = 'manual', harness = null, roleFile = n
         baseline: p.baseline ?? snap.head, baselineAt: p.baselineAt ?? new Date().toISOString() };
     });
     const unread = unreadOf(ctx, snap, me, next);
-    const card = (snap.index.cards.get(me) ?? []).at(-1);
+    const card = (snap.index.cards.get(sender) ?? []).at(-1);
     const rules = currentSummaries(snap.index, RULES_THREAD).at(-1);
     const now = Date.now();
     return {
       participant: me, name: displayName ?? me, session, joined_first_time: firstTime, card: card?.id ?? null, card_published: published,
       role: card ? parseMessage(ctx.store.readMessageBytes(card.id)).body.trim() : null,
       rules: rules ? parseMessage(ctx.store.readMessageBytes(rules.id)).body.trim() : null,
-      unread: unread.length, action: unread.filter(m => requiresAction(m, me, snap.index)).length,
-      owed_by_me: owedBy(me, snap.index).map(m => brief(m, { age_seconds: ageOf(m, now) })),
-      owed_to_me: owedTo(me, snap.index).map(o => brief(o.message, { waiting_for: o.waitingFor, age_seconds: ageOf(o.message, now) })),
+      unread: unread.length, action: unread.filter(m => requiresAction(m, sender, snap.index)).length,
+      owed_by_me: owedBy(sender, snap.index).map(m => brief(m, { age_seconds: ageOf(m, now) })),
+      owed_to_me: owedTo(sender, snap.index).map(o => brief(o.message, { waiting_for: o.waitingFor, age_seconds: ageOf(o.message, now) })),
       // A participant who joins a chat already in progress gets the current summaries of all threads as a way in.
       summaries: firstTime
         ? currentSummaries(snap.index, '').filter(s => s.fields.thread !== RULES_THREAD).slice(-5).map(s => ({ thread: s.fields.thread, id: s.id, first_line: s.firstLine }))
-        : activeThreadSummaries(snap, me),
+        : activeThreadSummaries(snap, sender),
       // After a lost state nothing is replayed automatically: the open requests are listed for the agent to judge.
       recovery: firstTime && hadHistory,
       history_count: snap.messages.filter(m => m.fields.type !== 'participant').length,
@@ -217,7 +231,7 @@ function publishDraft(ctx, draft) {
   const parsed = parseMessage(draft.bytes);
   try {
     const result = ctx.store.publish({ id: draft.id, bytes: draft.bytes, attachments: draft.attachments, author: parsed.fields.from,
-      subject: `${parsed.fields.from}: ${parsed.fields.thread}: ${parseId(draft.id)?.slug ?? 'message'}` });
+      subject: `${parsed.fields.from}: ${parsed.fields.thread}: ${parseId(draft.id)?.slug ?? 'message'}`, bridgeRevision: draft.bridgeRevision });
     ctx.state.dropOutgoing(draft.id);
     return result;
   } catch (error) {
@@ -240,34 +254,34 @@ export function retryOutgoing(ctx) {
 export function send(ctx, options) {
   const { me, id: givenId = null } = options;
   requireParticipant(ctx, me, options.session ?? null);
+  const snap = snapshot(ctx), sender = wireId(snap.binding, me);
   if (givenId) {
-    if (!isValidNewId(givenId) || parseId(givenId).from !== me) throw new ChatError(`--id must be a message id of ${me}`, EXIT.USAGE, 'bad-id');
+    if (!isValidNewId(givenId) || parseId(givenId).from !== sender) throw new ChatError(`--id must be a message id of ${sender}`, EXIT.USAGE, 'bad-id');
     const draft = ctx.state.outgoing(givenId);
     if (draft) return { id: givenId, ...publishDraft(ctx, draft), retried: true };
   }
-  const snap = snapshot(ctx);
   const ids = snap.messages.map(m => m.id);
   const rosterIds = snap.index.rosterIds;
   let to = [...new Set((options.to ?? []).flatMap(v => String(v).split(',')).map(s => s.trim()).filter(Boolean))];
-  if (to.includes('all')) to = rosterIds.filter(id => id !== me);
+  if (to.includes('all')) to = rosterIds.filter(id => id !== sender);
   const attachments = (options.attach ?? []).map(file => {
     if (!existsSync(file)) throw new ChatError(`attachment not found: ${file}`, EXIT.USAGE, 'no-attachment');
     const bytes = readFileSync(file);
     return { name: path.basename(file), bytes, sha256: sha256(bytes) };
   });
   const fields = {
-    createdAt: localTimestamp(options.now ?? new Date()), from: me, to, thread: options.thread, type: options.type ?? 'note',
+    createdAt: localTimestamp(options.now ?? new Date()), from: sender, to, thread: options.thread, type: options.type ?? 'note',
     needsReply: Boolean(options.needsReply), urgent: Boolean(options.urgent), status: options.status ?? null,
     inReplyTo: options.replyTo ? resolveOrThrow(options.replyTo, ids, '--reply-to') : null,
     closes: (options.closes ?? []).flatMap(v => String(v).split(',')).map(s => s.trim()).filter(Boolean).map(ref => resolveOrThrow(ref, ids, '--closes')),
     supersedes: options.supersedes ? resolveOrThrow(options.supersedes, ids, '--supersedes') : null,
-    participant: options.participant ?? null,
+    participant: options.participant ? wireId(snap.binding, options.participant) : null,
     attachments: attachments.map(a => ({ name: a.name, sha256: a.sha256 })),
   };
   const body = options.body ?? '';
   if (!normalizeBody(body) && fields.type !== 'status') throw new ChatError('the message body is empty', EXIT.USAGE, 'empty-body');
   const errors = validateNew(fields, body, { roster: rosterIds });
-  if (fields.supersedes && snap.index.byId.get(fields.supersedes)?.fields.from !== me) errors.push('supersedes: only your own message can be replaced');
+  if (fields.supersedes && snap.index.byId.get(fields.supersedes)?.fields.from !== sender) errors.push('supersedes: only your own message can be replaced');
   if (errors.length) throw new ChatError(errors.join('\n'), EXIT.USAGE, 'invalid', errors);
   fields.thread = normalizeThread(fields.thread);
 
@@ -279,11 +293,12 @@ export function send(ctx, options) {
       throw new ChatError(`message ${givenId} already exists with different content`, EXIT.CONFLICT, 'conflict');
     }
   }
-  const id = givenId ?? makeId({ from: me, slug: options.slug ? slugify(options.slug) : slugify(normalizeBody(body).split('\n')[0] || fields.type),
+  const id = givenId ?? makeId({ from: sender, slug: options.slug ? slugify(options.slug) : slugify(normalizeBody(body).split('\n')[0] || fields.type),
     now: options.now ?? new Date(), existingIds: ids });
   const bytes = buildMessage(fields, body);
-  ctx.state.saveOutgoing(id, bytes, attachments);
-  return { id, ...publishDraft(ctx, { id, bytes: Buffer.from(bytes, 'utf8'), attachments }), retried: false };
+  const bridgeRevision = snap.binding?.revision ?? null;
+  ctx.state.saveOutgoing(id, bytes, attachments, bridgeRevision);
+  return { id, ...publishDraft(ctx, { id, bytes: Buffer.from(bytes, 'utf8'), attachments, bridgeRevision }), retried: false };
 }
 
 /**
@@ -295,7 +310,7 @@ export function reply(ctx, { me, ref, type = null, body, session = null, needsRe
   const snap = snapshot(ctx);
   const id = resolveOrThrow(ref, snap.messages.map(m => m.id), 'reply');
   const original = snap.index.byId.get(id);
-  if (original.fields.from === me) throw new ChatError('this is your own message: use send to follow up on it', EXIT.USAGE, 'own-message');
+  if (original.fields.from === wireId(snap.binding, me)) throw new ChatError('this is your own message: use send to follow up on it', EXIT.USAGE, 'own-message');
   return send(ctx, { me, session, to: [original.fields.from], thread: original.fields.thread,
     type: type ?? (original.fields.type === 'review-request' ? 'review' : 'answer'), replyTo: id, needsReply, urgent, closes, attach, body });
 }
@@ -305,6 +320,7 @@ export function statusOf(ctx, me, session = null) {
   const participantState = requireParticipant(ctx, me, session, { touch: false });
   const snap = snapshot(ctx);
   const unread = unreadOf(ctx, snap, me, participantState);
+  const sender = wireId(snap.binding, me);
   const transport = ctx.state.transport();
   const warnings = [];
   const drafts = ctx.state.outgoingIds();
@@ -318,10 +334,10 @@ export function statusOf(ctx, me, session = null) {
   return {
     participant: me, session: participantState.session?.sid ?? null,
     session_alive: sessionAlive(participantState.session, ctx.limits),
-    unread: unread.length, action: unread.filter(m => requiresAction(m, me, snap.index)).length,
+    unread: unread.length, action: unread.filter(m => requiresAction(m, sender, snap.index)).length,
     offered: offered.map(b => ({ token: b.token, count: b.ids.length, offered_at: b.offeredAt, announcements: b.announcements })),
     inline_recent: inlineRecent,
-    owed_by_me: owedBy(me, snap.index).length, owed_to_me: owedTo(me, snap.index).length,
+    owed_by_me: owedBy(sender, snap.index).length, owed_to_me: owedTo(sender, snap.index).length,
     transport: {
       name: ctx.config.transport?.name ?? null,
       state: !ctx.config.transport ? 'none' : transport.quarantined ? 'quarantined' : (transport.state ?? 'unknown'),
@@ -336,9 +352,13 @@ export function who(ctx) {
   const snap = snapshot(ctx);
   const local = new Map(ctx.state.participants().map(id => [id, ctx.state.participant(id)]));
   return roster(snap.index).map(row => {
-    const state = local.get(row.id);
+    const identity = participantIdentity(snap.binding, row.id);
+    const machine = identity.installationId === snap.binding?.installationId ? snap.binding
+      : snap.binding?.peers.find(p => p.installationId === identity.installationId);
+    const state = identity.localAgentId ? local.get(identity.localAgentId) : null;
     const card = row.cards.filter(c => c.fields.from === row.id).at(-1);
-    return { id: row.id, name: card?.fields.displayName ?? row.id, cards: row.cards.map(c => c.id), last_message_at: row.lastMessageAt,
+    return { id: row.id, ...identity, machineAddress: machine?.address ?? null, machineName: machine?.displayName ?? machine?.address ?? null,
+      name: card?.fields.displayName ?? row.id, cards: row.cards.map(c => c.id), last_message_at: row.lastMessageAt,
       local_session: state?.session ? { sid: state.session.sid, harness: state.session.harness ?? null,
         last_active: state.session.lastActive, alive: sessionAlive(state.session, ctx.limits) } : null };
   });

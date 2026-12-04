@@ -25,6 +25,7 @@ export function parseLaunchArgs(args) {
     const key = args[i];
     if (key === "--no-open") options.noOpen = true;
     else if (key === "--json") options.json = true;
+    else if (key === "--prepare") options.prepare = true;
     else if (key === "--help" || key === "-h") options.help = true;
     else if (["--home", "--port", "--chat"].includes(key) && args[i + 1])
       options[key.slice(2)] = args[++i];
@@ -45,6 +46,12 @@ export async function launchEditor({
   home = resolve(home);
   prepareHome(home);
   const paths = homePaths(home);
+  // Temporary files of the Manager, its agents and the window stay in the data folder. The folder for them is
+  // made only now that the program has prepared and checked the data folder: no launcher writes there first.
+  const temp = join(paths.cacheDir, "temp");
+  mkdirSync(temp, { recursive: true });
+  process.env.TEMP = temp;
+  process.env.TMP = temp;
   let host = await findHost(home);
   if (!host) {
     const logPath = paths.hostLog;
@@ -98,8 +105,15 @@ export async function main(args) {
   const options = parseLaunchArgs(args);
   if (options.help) {
     process.stdout.write(
-      "Agents Chat editor\nЗапуск: chat editor [--home PATH] [--no-open] [--json]\nОкно можно закрыть: агенты продолжают работу. Останавливайте их кнопкой в чате.\n",
+      "Agents Chat editor\nЗапуск: chat editor [--home PATH] [--no-open] [--json]\nПодготовка каталога данных без запуска: chat editor --home PATH --prepare\nОкно можно закрыть: агенты продолжают работу. Останавливайте их кнопкой в чате.\n",
     );
+    return 0;
+  }
+  if (options.prepare) {
+    // The installer's first step for the data folder, before it writes its own files there: a new folder is
+    // made as the program makes it, a prepared one is only checked, anything else is refused untouched.
+    const prepared = prepareHome(resolve(options.home ?? defaultHome()));
+    process.stdout.write(JSON.stringify({ home: prepared.home, created: prepared.created }) + "\n");
     return 0;
   }
   const result = await launchEditor(options);

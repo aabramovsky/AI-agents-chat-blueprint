@@ -23,6 +23,9 @@ import { parseMessage } from '../core/format.mjs';
 import { userGuide } from '../adapters/recovery.mjs';
 import { agentFolders } from './agent-folders.mjs';
 import { samePath } from './session-binding.mjs';
+import { participantIdentity, readBinding } from '../core/identity.mjs';
+import { activateBinding, registerIdentities, bridgeHead, exportBridgeRecords, importBridgeRecord,
+  receivedPosition, validateBridgeAck } from '../core/bridge.mjs';
 
 export const SESSION = 'editor';
 const CLI = fileURLToPath(new URL('../cli/achat.mjs', import.meta.url));
@@ -175,6 +178,14 @@ function remember(cache, key, make) {
 
 /** The core calls themselves. Runs inside the helper process; every method blocks until Git is done. */
 export const core = {
+  bridgeStatus(root, { chatId }) { return readBinding(chatAt(root, chatId).root); },
+  bridgeActivate(root, { chatId, ...args }) { return activateBinding(chatAt(root, chatId), args); },
+  bridgeRegister(root, { chatId, ...args }) { return registerIdentities(chatAt(root, chatId), args); },
+  bridgeHead(root, { chatId }) { return bridgeHead(chatAt(root, chatId)); },
+  bridgeExport(root, { chatId, ...args }) { return exportBridgeRecords(chatAt(root, chatId), args); },
+  bridgeImport(root, { chatId, record, installationId }) { return importBridgeRecord(chatAt(root, chatId), record, installationId); },
+  bridgeReceived(root, { chatId, origin }) { return receivedPosition(chatAt(root, chatId), origin); },
+  bridgeAck(root, { chatId, ...args }) { return validateBridgeAck(chatAt(root, chatId), args); },
   /**
    * Make the message store of a new chat inside the existing folder `root`, with the chat id the editor
    * has chosen, and point its launchers at this program. Refused when a store is already there.
@@ -217,15 +228,17 @@ export const core = {
   guests(root, { chatId }) {
     const ctx = chatAt(root, chatId), snap = snapshot(ctx);
     return who(ctx).map(row => {
-      const state = ctx.state.participant(row.id);
-      const binding = ctx.state.readJson(path.join(root, '.local/adapters', row.id, 'binding.json'));
-      const watcher = ctx.state.readJson(path.join(root, '.local/adapters', row.id, 'watcher.json'));
+      const local = row.localAgentId;
+      const state = local ? ctx.state.participant(local) : null;
+      const binding = local ? ctx.state.readJson(path.join(root, '.local/adapters', local, 'binding.json')) : null;
+      const watcher = local ? ctx.state.readJson(path.join(root, '.local/adapters', local, 'watcher.json')) : null;
       let watcherAlive = false;
       if (watcher?.pid && !watcher.stopped) { try { process.kill(watcher.pid, 0); watcherAlive = true; } catch { /* no watcher */ } }
       const managed = (state?.session ?? state?.lastSession)?.sid === SESSION;
-      return { id: row.id, name: row.name, managed, harness: binding?.harness ?? state?.session?.harness ?? state?.lastSession?.harness ?? null,
+      return { id: local ?? row.id, participantId: row.id, localAgentId: local, installationId: row.installationId, remote: local === null,
+        name: row.name, managed, harness: binding?.harness ?? state?.session?.harness ?? state?.lastSession?.harness ?? null,
         lastActivity: state?.session?.lastActive ?? state?.lastSession?.lastActive ?? row.last_message_at,
-        unread: state?.baseline ? unreadOf(ctx, snap, row.id, state).filter(m => m.fields.type !== 'participant').length : 0,
+        unread: state?.baseline ? unreadOf(ctx, snap, local, state).filter(m => m.fields.type !== 'participant').length : 0,
         subscription: !binding?.enabled || binding.endedAt ? 'off' : binding.mode === 'manual' ? 'manual'
           : binding.harness === 'claude' ? 'external-wait' : watcherAlive ? 'watching' : 'off',
         subscriptionReason: binding?.stoppedReason ?? null };
@@ -233,6 +246,7 @@ export const core = {
   },
   disconnectGuest(root, { id, chatId }) {
     const ctx = chatAt(root, chatId);
+    if (!ctx.state.participant(id)) throw refuse('invalid', 'Это не местный внешний участник');
     const file = path.join(root, '.local/adapters', id, 'binding.json');
     ctx.state.withLock(() => {
       const binding = ctx.state.readJson(file);
@@ -299,11 +313,13 @@ export const core = {
     const known = new Map();
     const stateOf = id => {
       if (!known.has(id)) {
-        const state = ctx.state.participant(id);
+        const local = participantIdentity(snap.binding, id).localAgentId;
+        const state = local ? ctx.state.participant(local) : null;
         known.set(id, {
           state,
           history: state?.baseline ? remember(histories, `${ctx.root}|${state.baseline}`, () => new Set(ctx.store.listMessages(state.baseline).map(entry => entry.id))) : new Set(),
-          offered: new Set(ctx.state.batches(id).filter(batch => batch.state === 'offered' && batch.announcements > 0).flatMap(batch => batch.ids.map(x => x.id))),
+          offered: new Set(local ? ctx.state.batches(local).filter(batch => batch.state === 'offered' && batch.announcements > 0).flatMap(batch => batch.ids.map(x => x.id)) : []),
+          remote: local === null,
         });
       }
       return known.get(id);
@@ -326,7 +342,8 @@ export const core = {
     const messages = shown.map(m => {
       const body = bodies.get(`${ctx.root}|${m.id}`) ?? '';
       const recipients = recipientsOf(m, snap.index).filter(id => id !== m.fields.from).map(id => {
-        const { state, history, offered } = stateOf(id);
+        const { state, history, offered, remote } = stateOf(id);
+        if (remote) return { id, status: 'remote', reason: 'remote-read-unknown', at: null };
         const mark = state?.read?.[m.id];
         if (mark) return { id, status: 'received', reason: mark.by ?? 'read', at: mark.at ?? null };
         const skipped = snap.index.supersededBy.has(m.id) ? 'superseded' : m.fields.needsReply && withdrawnByAuthor(m, snap.index) ? 'withdrawn'
@@ -350,7 +367,7 @@ export const core = {
  */
 export class ChatWorker {
   constructor() {
-    this.child = fork(fileURLToPath(new URL('./chat-worker.mjs', import.meta.url)), [], { execArgv: [], stdio: ['ignore', 'ignore', 'ignore', 'ipc'], windowsHide: true });
+    this.child = fork(fileURLToPath(new URL('./chat-worker.mjs', import.meta.url)), [], { execArgv: [], serialization: 'advanced', stdio: ['ignore', 'ignore', 'ignore', 'ipc'], windowsHide: true });
     this.child.unref();
     this.child.channel?.unref();           // kept referenced only while an answer is awaited
     this.next = 1; this.waiting = new Map(); this.closed = false;
@@ -485,7 +502,8 @@ export class ChatLink {
   delivery(limit) { return this.call('delivery', { limit }); }
 
   invitation({ project, chat, id, name }) {
-    const lead = chat.agents.find(agent => agent.coordinator)?.id;
+    const localLead = chat.agents.find(agent => agent.coordinator)?.id;
+    const lead = readBinding(this.root)?.localMap[localLead] ?? localLead;
     const run = this.launcher;
     // Windows PowerShell 5.1 strips embedded quotes when forwarding native argv.
     const nameArg = `--name-base64 ${Buffer.from(name, 'utf8').toString('base64')}`;
@@ -496,6 +514,7 @@ export class ChatLink {
       `Папки проекта: ${project.paths.join('; ')}. Прочитай имеющиеся там AGENTS.md.`,
       `Корень обмена сообщениями: ${this.root}. Координатор: ${lead}.`,
       `Твоё имя: ${name}. Адрес для отправки: ${id}. Имена и адреса остальных: ${run} who.`,
+      'В --as используй свой местный адрес выше. В --to используй точный адрес получателя из who: в соединённом чате он включает адрес машины.',
       '',
       'Claude Code: узнай id своей текущей сессии из окружения харнесса; если он неизвестен, выбери собственный уникальный идентификатор привязки и используй его последовательно.',
       `${run} adapter connect --as ${id} --harness claude --session <твой-session-id> --guest --inform ${nameArg} --role "<твоё имя и роль>"`,
@@ -527,20 +546,23 @@ export class ChatLink {
   /** Standing instructions of a session: who the agent is, its folders, the team, the chat commands. */
   instructions({ project, chat, agent, cwd = agentFolders(project, agent)[0] }) {
     const coordinator = chat.agents.find(a => a.coordinator);
+    const binding = readBinding(this.root);
+    const address = id => binding?.localMap[id] ?? id;
     const run = this.launcher;
     const folders = agentFolders(project, agent).map(p => `- ${p}${samePath(p, cwd) ? ' (рабочая папка сессии)' : ''}`);
-    const team = chat.agents.map(a => `- ${a.id} — ${a.name}${a.coordinator ? ', координатор' : ''}${a.id === agent.id ? ' (это ты)' : ''}`);
+    const team = chat.agents.map(a => `- ${address(a.id)} — ${a.name}${a.coordinator ? ', координатор' : ''}${a.id === agent.id ? ` (это ты; --as ${a.id})` : ''}`);
     return [
       `Ты — участник «${agent.id}» (${agent.name}) агентского чата «${chat.name}» проекта «${project.name}».`,
       agent.coordinator
         ? 'Ты координатор команды: владелец ведёт работу команды через тебя.'
-        : `Координатор команды — ${coordinator?.id ?? 'не назначен'}; владелец ведёт работу команды через него.`,
+        : `Координатор команды — ${address(coordinator?.id) ?? 'не назначен'}; владелец ведёт работу команды через него.`,
       '',
       'Твои папки для работы над проектом:', ...folders,
       'До начала работы прочитай AGENTS.md в каждой из этих папок, где он есть. У других участников могут быть другие рабочие папки.',
       '',
       'Команда запуска:', ...team,
       `Все участники равноправны в переписке. Координатор — роль. Внешние участники могут подключаться в своих окнах. Имена и адреса: ${run} who. Если владелец называет участника по имени, найди его адрес в этом списке. Отсутствие ответа не доказывает, что агент работает или отключён.`,
+      'После соединения машин используй общий адрес из who в --to (например, mac-coordinator); --as всегда остаётся твоим местным ID. Если нужен контекст другой машины, попроси участника кратко изложить задачу, решения и открытые вопросы; не пересылай всю историю без необходимости.',
       '',
       'Чат — способ связи с остальными участниками. Команды чата выполняются как есть:',
       `  ${run} inbox --as ${agent.id}`,

@@ -2,6 +2,7 @@ import { parseLinks } from "./links.js";
 import { revealInDesktop, readClipboardInDesktop, filePathsInDesktop, pickFolderInDesktop } from "./desktop.js";
 import { AttachmentDrafts, attachmentCaption, previewUrl, setAttachmentKey } from "./attachments.js";
 import { canonicalPermission, permissionOptions } from "./permission-modes.js";
+import { DEFAULT_APPEARANCE, COLOR_PRESETS, FONT_OPTIONS, FONT_MIN, FONT_MAX, normalizeAppearance, appearanceColors, contrast, applyAppearance } from "./appearance.js";
 
 const $ = (selector) => document.querySelector(selector);
 const icons = {
@@ -14,11 +15,14 @@ const icons = {
   arrow: '<path d="M12 19V5m-6 6 6-6 6 6"/>',
   settings:
     '<path d="M4 7h16M4 17h16"/><circle cx="9" cy="7" r="3"/><circle cx="15" cy="17" r="3"/>',
+  gear: '<path d="m9.5 3-.5 2-2 .9-1.8-.6-2.5 4.3 1.4 1.4v2l-1.4 1.4 2.5 4.3 1.8-.6 2 .9.5 2h5l.5-2 2-.9 1.8.6 2.5-4.3-1.4-1.4v-2l1.4-1.4-2.5-4.3-1.8.6-2-.9-.5-2Z"/><circle cx="12" cy="12" r="3"/>',
+  team: '<circle cx="9" cy="8" r="3"/><path d="M3 21v-3a6 6 0 0 1 12 0v3M16 5a3 3 0 0 1 0 6M21 21v-3a6 6 0 0 0-3-5"/>',
   refresh:
     '<path d="M20 7v5h-5M4 17v-5h5M6 7a7 7 0 0 1 12-2l2 3M4 16l2 3a7 7 0 0 0 12-2"/>',
   close: '<path d="m6 6 12 12M18 6 6 18"/>',
   copy: '<rect x="8" y="8" width="12" height="13" rx="2"/><path d="M16 8V5a2 2 0 0 0-2-2H5a2 2 0 0 0-2 2v9a2 2 0 0 0 2 2h3"/>',
   external: '<path d="M14 3h7v7M21 3l-9 9M10 3H5a2 2 0 0 0-2 2v14a2 2 0 0 0 2 2h14a2 2 0 0 0 2-2v-5"/>',
+  link: '<path d="M10 14a4 4 0 0 0 5.7 0l3-3A4 4 0 0 0 13 5.3l-1 1"/><path d="M14 10a4 4 0 0 0-5.7 0l-3 3a4 4 0 0 0 5.7 5.7l1-1"/>',
 };
 function icon(name) {
   const x = document.createElementNS("http://www.w3.org/2000/svg", "svg");
@@ -56,6 +60,12 @@ function button(text, handler, style = "", ico) {
     ico ? icon(ico) : null,
     text,
   );
+}
+function settingsButton(label, handler) {
+  const control = button('', handler, 'quiet context-settings', 'gear');
+  control.title = label;
+  control.setAttribute('aria-label', label);
+  return control;
 }
 function avatar(a, size = "avatar") {
   return el(
@@ -352,6 +362,7 @@ async function refresh() {
   state.projects ??= [];
   state.chats ??= [];
   state.providers = providers(state.providers);
+  if (state.machines) adoptMachines(state.machines);
   if (selectedChat && !chat()) selectedChat = null;
   if (selectedProject && !project()) selectedProject = null;
   renderSidebar();
@@ -380,10 +391,15 @@ async function openChat(id) {
   renderMain();
   connectEvents();
 }
+function projectChats(p) {
+  return state.chats.filter(c => c.projectId === p.id && (!c.control || c.controlConnected));
+}
 function renderSidebar() {
   const list = $("#project-list");
   list.replaceChildren();
-  if (!state.projects.length)
+  const projects = state.projects.filter(p => p.kind !== 'control' || projectChats(p).length)
+    .sort((a, b) => Number(b.kind === 'control') - Number(a.kind === 'control'));
+  if (!projects.length)
     list.append(
       el(
         "p",
@@ -391,8 +407,9 @@ function renderSidebar() {
         "Создайте проект и добавьте папки, с которыми будет работать команда.",
       ),
     );
-  for (const p of state.projects) {
-    const group = el("div", { class: "project-group" });
+  for (const p of projects) {
+    const isControl = p.kind === 'control';
+    const group = el("div", { class: `project-group${isControl ? " control-project" : ""}` });
     group.append(
       el(
         "button",
@@ -402,11 +419,11 @@ function renderSidebar() {
           onclick: () => openProject(p.id),
           title: p.paths.join("\n"),
         },
-        icon("folder"),
+        icon(isControl ? "settings" : "folder"),
         el("span", {}, p.name),
       ),
     );
-    for (const c of state.chats.filter((x) => x.projectId === p.id)) {
+    for (const c of projectChats(p)) {
       group.append(
         el(
           "button",
@@ -420,7 +437,7 @@ function renderSidebar() {
         ),
       );
     }
-    if (p.id === selectedProject)
+    if (p.id === selectedProject && !isControl)
       group.append(
         el(
           "button",
@@ -441,14 +458,14 @@ function topbar(parts, actions = []) {
   return el(
     "header",
     { class: "topbar" },
-    el(
+    parts.length ? el(
       "div",
       { class: "breadcrumb" },
       parts.flatMap((part, i) => [
         i ? el("span", { class: "divider" }, "/") : null,
         el(i === parts.length - 1 ? "strong" : "span", {}, part),
       ]),
-    ),
+    ) : null,
     el("div", { class: "topbar-actions" }, actions),
   );
 }
@@ -458,6 +475,8 @@ function retainComposer(main, next) {
   const oldSession = main.querySelector('.session'), newSession = next.querySelector('.session');
   const oldArea = oldSession?.querySelector('.composer-area'), newArea = newSession?.querySelector('.composer-area');
   if (!oldArea || !newArea) return false;
+  oldSession.className = newSession.className;
+  oldSession.style.cssText = newSession.style.cssText;
   const oldInput = oldArea.querySelector('textarea'), newInput = newArea.querySelector('textarea');
   for (const name of ['disabled', 'readOnly', 'placeholder', 'oninput', 'onkeydown', 'onpaste']) oldInput[name] = newInput[name];
   if (oldInput.value !== newInput.value) oldInput.value = newInput.value;
@@ -587,12 +606,14 @@ function renderHome(main) {
 }
 function renderProject(main) {
   const p = project();
+  const managed = p.kind === 'control';
   main.append(
     topbar(
-      ["Проекты", p.name],
+      [],
       [
-        button("Настройки", () => editProject(p), "quiet", "settings"),
-        button("Новый чат", () => editChat(null, p.id), "primary", "plus"),
+        managed ? button("Настройки Telegram", showTelegramSettings, "quiet", "settings") : null,
+        managed ? null : button("Новый чат", () => editChat(null, p.id), "primary", "plus"),
+        managed ? null : settingsButton('Настройки проекта', () => editProject(p)),
       ],
     ),
   );
@@ -605,33 +626,33 @@ function renderProject(main) {
       el(
         "div",
         {},
-        el("div", { class: "eyebrow" }, "Проект"),
+        el("div", { class: "eyebrow" }, managed ? "Управление программой" : "Проект"),
         el("h1", {}, p.name),
         el(
           "p",
           { class: "subtitle" },
-          "Папки проекта доступны каждому участнику команды.",
+          managed ? "Служебные чаты создаются программой при подключении источников управления." : "Папки проекта доступны каждому участнику команды.",
         ),
       ),
     ),
     el(
       "div",
       { class: "path-list" },
-      p.paths.map((path) =>
+      (managed ? [] : p.paths).map((path) =>
         el("span", { class: "path-chip" }, icon("folder"), path),
       ),
     ),
     el("div", { class: "section-label" }, "Чаты проекта"),
   );
-  const chats = state.chats.filter((c) => c.projectId === p.id);
+  const chats = projectChats(p);
   if (!chats.length)
     page.append(
       el(
         "div",
         { class: "empty-card" },
-        el("h3", {}, "Здесь появятся ваши команды"),
-        el("p", {}, "Создайте чат, выберите агентов и распределите роли."),
-        button(
+        el("h3", {}, managed ? "Источники управления отключены" : "Здесь появятся ваши команды"),
+        el("p", {}, managed ? "Подключите источник в настройках. Сохранённая переписка останется доступной после подключения." : "Создайте чат, выберите агентов и распределите роли."),
+        managed ? null : button(
           "Собрать первую команду",
           () => editChat(null, p.id),
           "primary",
@@ -698,13 +719,14 @@ function renderChat(main) {
   const hasContext = c.agents.some((x) => agentState(x, c).sessionId);
   main.append(
     topbar(
-      [p?.name || "Проект", c.name],
+      [],
       [
         button("Переписка", () => openDelivery(c), "quiet", "chat"),
-        button("Подключить внешнего агента", () => openInvitation(c), "quiet", "plus"),
-        button("Команда", () => editChat(c), "quiet", "settings"),
-        button("Telegram", () => mapTelegramChat(c), "quiet", "external"),
-        button(
+        c.control ? null : button("Подключить внешнего агента", () => openInvitation(c), "quiet", "plus"),
+        button(c.control ? "Настройки агента" : "Команда", () => editChat(c), "quiet", "team"),
+        c.control ? null : button("Telegram", () => mapTelegramChat(c), "quiet", "external"),
+        machineChatButton(c),           // a control chat too: only ever linked explicitly by the owner
+        c.control || p?.kind === 'control' ? null : button(
           "Копировать состав",
           () => editChat(null, c.projectId, c),
           "quiet",
@@ -723,6 +745,7 @@ function renderChat(main) {
               "primary",
               "play",
             ),
+        settingsButton('Настройки чата', () => editChatSettings(c)),
       ],
     ),
   );
@@ -773,13 +796,14 @@ function renderChat(main) {
   add.setAttribute("aria-label", "Добавить агента в команду");
   add.title = "Добавить агента в команду";
   add.disabled = !!c.storageFault || !["running", "stopped"].includes(c.state);
-  tabRow.append(add);
+  if (!c.control) tabRow.append(add);
   const s = agentState(a, c);
   let session = el("section", {
     class: "session",
     role: "tabpanel",
     "aria-label": `Сессия ${a.name}`,
   });
+  applyAppearance(session, state.appearance);
   if (c.state === "running" && ["failed", "stopped"].includes(s.status))
     session.append(el("div", { class: "approval-card" },
       el("p", {}, s.error || "Участник сейчас не запущен. Остальная команда продолжает работу."),
@@ -1412,6 +1436,7 @@ function removeEntry(kind, entry) {
     }, 'Убрать, сохранив файлы');
 }
 function editProject(p) {
+  if (p?.kind === 'control') return showToast('Служебной группой управляет программа.');
   const rootsLocked = p && state.chats.some(c => c.projectId === p.id && c.state !== 'stopped');
   const name = el("input", {
     value: p?.name || "",
@@ -1578,7 +1603,7 @@ function editAgentFolders(member, project, onApply, session) {
     { nested: true, refreshAfterSave: false });
 }
 async function openInvitation(c) {
-  const name = el("input", { placeholder: "Например, Фейбл или Ревьюер", maxlength: 80,
+  const name = el("input", { placeholder: "Например, Агент 1 или Ревьюер", maxlength: 80,
     "aria-label": "Имя или псевдоним внешнего агента" });
   const error = el("p", { class: "form-error", role: "alert", hidden: true });
   const instruction = el("textarea", { class: "guest-instruction", readOnly: true, hidden: true,
@@ -1634,8 +1659,123 @@ async function openInvitation(c) {
   name.focus();
   try { await reload(); } catch (e) { showToast(e.message, true); }
 }
+function editChatSettings(c) {
+  let baseline = normalizeAppearance(state.appearance), savedName = c.name, resetRequested = false;
+  const name = el('input', { value: c.name, maxlength: 120, 'aria-label': 'Название чата', 'data-required-message': 'Укажите название чата.' });
+  const family = el('select', { 'aria-label': 'Шрифт сообщений' },
+    [...new Set([...FONT_OPTIONS, baseline.fontFamily])].map(font => el('option', { value: font }, font === 'default' ? 'По умолчанию (системный)' : font)));
+  const size = el('input', { type: 'number', min: FONT_MIN, max: FONT_MAX, step: 1, 'aria-label': 'Размер шрифта', class: 'appearance-size' });
+  const slider = el('input', { type: 'range', min: FONT_MIN, max: FONT_MAX, step: 1, 'aria-label': 'Размер шрифта — ползунок' });
+  const color = el('input', { type: 'color', 'aria-label': 'Цвет фона', class: 'appearance-color' });
+  const hex = el('input', { maxlength: 7, 'aria-label': 'Код цвета фона', class: 'appearance-hex', spellcheck: 'false' });
+  const textColor = el('input', { type: 'color', 'aria-label': 'Цвет текста', class: 'appearance-color' });
+  const textHex = el('input', { maxlength: 7, 'aria-label': 'Код цвета текста', class: 'appearance-hex', spellcheck: 'false' });
+  const textAuto = el('input', { type: 'checkbox', 'aria-label': 'Автоматический цвет текста' });
+  const contrastHint = el('p', { class: 'appearance-contrast', hidden: true, 'aria-live': 'polite' },
+    'Низкий контраст текста и фона. Можно выбрать готовое сочетание или включить автоматический цвет текста.');
+  const presets = el('div', { class: 'appearance-presets', role: 'group', 'aria-label': 'Цветовые сочетания' });
+  const preview = el('div', { class: 'appearance-preview', 'aria-label': 'Предпросмотр оформления' },
+    el('div', { class: 'message' }, avatar({ name: 'Агент' }), el('div', { class: 'message-body' },
+      el('div', { class: 'message-meta' }, el('strong', {}, 'Агент'), el('time', {}, '12:30')),
+      el('div', { class: 'message-text' }, 'Готово. Посмотрите ', el('span', { class: 'message-link web-link' }, icon('external'), 'веб-ссылку'), ' или ', el('span', { class: 'message-link file-link' }, icon('folder'), 'файл проекта'), '.'))),
+    el('div', { class: 'message user' }, el('div', { class: 'message-body' }, el('div', { class: 'message-text' }, 'Спасибо, продолжаем.'))),
+    el('details', { class: 'tool-event' }, el('summary', {}, 'Проверка файлов проекта'), el('pre', {}, 'README.md  —  OK')),
+    el('div', { class: 'composer' }, el('textarea', { readOnly: true, rows: 1, 'aria-label': 'Пример поля ввода', placeholder: 'Написать сообщение…' })));
+  const readDraft = () => ({ fontFamily: family.value, fontSize: Number(size.value), backgroundColor: hex.value.toLowerCase(), textColor: textAuto.checked ? 'auto' : textHex.value.toLowerCase() });
+  const draw = () => {
+    const draft = readDraft(), normalized = normalizeAppearance(draft);
+    const colors = appearanceColors(normalized.backgroundColor, normalized.textColor);
+    if (textAuto.checked) textColor.value = textHex.value = colors.ink;
+    contrastHint.hidden = Math.min(contrast(colors.ink, colors.background), contrast(colors.ink, colors.surface)) >= 4.5;
+    for (const b of presets.children) b.setAttribute('aria-pressed', String(b.dataset.background === draft.backgroundColor && b.dataset.text === draft.textColor));
+    applyAppearance(preview, draft);
+  };
+  function setDraft(value) {
+    family.value = value.fontFamily; size.value = slider.value = value.fontSize;
+    color.value = hex.value = value.backgroundColor;
+    textAuto.checked = value.textColor === 'auto';
+    textColor.value = textHex.value = textAuto.checked ? appearanceColors(value.backgroundColor).ink : value.textColor;
+    draw();
+  }
+  const clampSize = () => {
+    const value = size.value === '' ? DEFAULT_APPEARANCE.fontSize : Number(size.value);
+    size.value = slider.value = Math.max(FONT_MIN, Math.min(FONT_MAX, Math.round(Number.isFinite(value) ? value : DEFAULT_APPEARANCE.fontSize)));
+    draw();
+  };
+  size.oninput = () => { if (size.validity.valid && size.value !== '') { slider.value = size.value; draw(); } };
+  size.onblur = clampSize;
+  slider.oninput = () => { size.value = slider.value; draw(); };
+  family.onchange = draw;
+  color.oninput = () => { hex.value = color.value; draw(); };
+  hex.oninput = () => { if (/^#[0-9a-f]{6}$/i.test(hex.value)) { color.value = hex.value; draw(); } };
+  textColor.oninput = () => { textAuto.checked = false; textHex.value = textColor.value; draw(); };
+  textHex.oninput = () => { textAuto.checked = false; if (/^#[0-9a-f]{6}$/i.test(textHex.value)) { textColor.value = textHex.value; draw(); } };
+  textAuto.onchange = draw;
+  for (const preset of COLOR_PRESETS) {
+    const b = button(preset.name, () => setDraft({ ...readDraft(), backgroundColor: preset.backgroundColor, textColor: preset.textColor }), '');
+    b.setAttribute('aria-label', `Цветовая схема: ${preset.name}`);
+    b.dataset.background = b.style.backgroundColor = preset.backgroundColor;
+    b.dataset.text = b.style.color = preset.textColor;
+    presets.append(b);
+  }
+  const reset = button('Default', () => { resetRequested = true; setDraft(DEFAULT_APPEARANCE); }, 'quiet', 'refresh');
+  reset.title = 'Вернуть стандартные шрифт, размер, фон и автоматический цвет текста. Применяется после сохранения.';
+  const common = el('section', { class: 'appearance-section' },
+    el('div', { class: 'appearance-heading' }, el('h3', {}, 'Оформление — для всех чатов'), reset),
+    el('p', { class: 'help' }, 'Применяется ко всем существующим и новым чатам, во всех проектах этой установки.'),
+    field('Шрифт', family),
+    field('Размер шрифта', el('div', { class: 'appearance-size-row' }, size, el('span', {}, 'px'), slider)),
+    el('div', { class: 'section-label' }, 'Цветовые сочетания'), presets,
+    field('Фон сообщений и ввода', el('div', { class: 'appearance-color-row' }, color, hex)),
+    field('Текст сообщений и ввода', el('div', {}, el('div', { class: 'appearance-color-row' }, textColor, textHex),
+      el('label', { class: 'appearance-auto' }, textAuto, 'Подбирать автоматически'))),
+    contrastHint, el('div', { class: 'section-label' }, 'Предпросмотр'), preview);
+  const body = el('div');
+  if (!c.control) {
+    const remove = button('Убрать чат из списка', () => removeEntry('chats', c), 'quiet');
+    remove.disabled = !['stopped', 'draft'].includes(c.state);
+    remove.title = remove.disabled ? 'Сначала остановите чат.' : 'Файлы и история будут сохранены.';
+    body.append(el('section', { class: 'appearance-section' }, el('h3', {}, 'Этот чат'), field('Название чата', name), remove));
+  }
+  body.append(common);
+  setDraft(baseline);
+  dialog('Настройки чата', c.name, body, async () => {
+    clampSize();
+    const draft = readDraft();
+    let nameSaved = false, appearanceSaved = false, nameError, appearanceError;
+    if (!/^#[0-9a-f]{6}$/i.test(draft.backgroundColor)) throw Object.assign(new Error('Укажите цвет в формате #rrggbb.'), { field: hex });
+    if (draft.textColor !== 'auto' && !/^#[0-9a-f]{6}$/i.test(draft.textColor)) throw Object.assign(new Error('Укажите цвет текста в формате #rrggbb.'), { field: textHex });
+    if (!c.control && name.value.trim() !== savedName) {
+      try { await api(`/api/chats/${c.id}`, 'PATCH', { name: name.value.trim() }); savedName = name.value.trim(); nameSaved = true; }
+      catch (error) { nameError = error; }
+    }
+    const changes = Object.fromEntries(Object.entries(draft).filter(([key, value]) => resetRequested || value !== baseline[key]));
+    if (Object.keys(changes).length) {
+      try {
+        const result = await api('/api/settings/appearance', 'PATCH', changes);
+        state.appearance = baseline = result.appearance; resetRequested = false; appearanceSaved = true;
+        const currentSession = $('#main .session');
+        if (currentSession) applyAppearance(currentSession, state.appearance);
+      } catch (error) {
+        appearanceError = error;
+      }
+    }
+    if (nameError || appearanceError) {
+      const messages = [];
+      if (nameError) messages.push(`Не удалось сохранить название чата: ${nameError.message}`);
+      else if (nameSaved) messages.push('Название чата сохранено.');
+      if (appearanceError) messages.push(`Не удалось сохранить оформление: ${appearanceError.message}`);
+      else messages.push(appearanceSaved ? 'Оформление сохранено для всех чатов.' : 'Оформление не менялось.');
+      const field = nameError ? name : { fontFamily: family, fontSize: size, backgroundColor: hex, textColor: textHex }[appearanceError.details?.field] || family;
+      throw Object.assign(new Error(messages.join(' ')), { field });
+    }
+  }, 'Сохранить', 'Предпросмотр не меняет чаты до сохранения. Default сбрасывает только оформление.');
+}
+
 function editChat(c, projectId = selectedProject, copy, addOnly = false) {
   if (!projectId) return editProject();
+  if ((!c || (addOnly && c.control)) && state.projects.find(p => p.id === projectId)?.kind === 'control')
+    return showToast('Управляющие чаты создаются при подключении источника управления.');
   const initial = c || copy;
   const name = el("input", {
     value: c?.name || (copy ? `${copy.name} — копия` : ""),
@@ -1722,8 +1862,8 @@ function editChat(c, projectId = selectedProject, copy, addOnly = false) {
             avatar(member),
             `Участник ${index + 1}`,
           ),
-          addOnly ? null : el("label", { class: "coordinator-select" }, radio, "Координатор"),
-          addOnly ? null : el(
+          addOnly || c?.control ? null : el("label", { class: "coordinator-select" }, radio, "Координатор"),
+          addOnly || c?.control ? null : el(
             "button",
             {
               type: "button",
@@ -1858,10 +1998,10 @@ function editChat(c, projectId = selectedProject, copy, addOnly = false) {
   const body = el(
     "div",
     {},
-    addOnly ? null : field("Название чата", name),
+    addOnly || c ? null : field("Название чата", name),
     el("div", { class: "section-label" }, addOnly ? "Новый участник" : "Команда"),
     list,
-    addOnly ? null : el(
+    addOnly || c?.control ? null : el(
       "button",
       {
         type: "button",
@@ -1887,23 +2027,18 @@ function editChat(c, projectId = selectedProject, copy, addOnly = false) {
       "+ Добавить агента",
     ),
   );
-  if (c && !addOnly) {
-    const remove = button('Убрать чат из списка', () => removeEntry('chats', c), 'quiet');
-    remove.disabled = locked;
-    body.append(remove);
-  }
   dialog(
-    addOnly ? "Добавить агента" : c ? "Команда чата" : "Новый чат",
-    addOnly ? "Новый участник появится в отдельной вкладке." : "Одна вкладка на агента. Координатор всегда находится первым слева.",
+    addOnly ? "Добавить агента" : c?.control ? "Настройки управляющего агента" : c ? "Команда чата" : "Новый чат",
+    c?.control ? "Модель, effort и разрешения можно изменить. Служебный чат и состав обслуживает программа." : addOnly ? "Новый участник появится в отдельной вкладке." : "Одна вкладка на агента. Координатор всегда находится первым слева.",
     body,
     async () => {
+      if (c && locked) return; // No editable team fields while it is running.
       let r;
       try { r = await api(
         addOnly ? `/api/chats/${c.id}/agents` : c ? `/api/chats/${c.id}` : "/api/chats",
         addOnly || !c ? "POST" : "PATCH",
         addOnly ? members[0] : {
-          name: name.value.trim(),
-          projectId,
+          ...(c ? {} : { name: name.value.trim(), projectId }),
           ...(locked ? {} : { agents: members, ...(c ? { teamRevision: c.teamRevision ?? 0 } : {}) }),
         },
       ); } catch (error) {
@@ -1928,7 +2063,7 @@ function editChat(c, projectId = selectedProject, copy, addOnly = false) {
       source = null;
       remember();
     },
-    addOnly ? (c.state === "running" ? "Добавить и запустить" : "Добавить") : "Сохранить чат",
+    addOnly ? (c.state === "running" ? "Добавить и запустить" : "Добавить") : c ? (locked ? "Готово" : "Сохранить команду") : "Сохранить чат",
     addOnly ? (c.state === "running" ? "Агент запустится сразу. Остальные участники продолжат свои текущие задачи." : "Агент начнёт работу вместе с командой после запуска чата.") : locked
       ? "Остановите чат, чтобы изменить команду. Для отдельного диалога используйте «Копировать состав»."
       : c ? "Смена среды потребует явного восстановления сессии. Для нового участника нужен новый ID. Изменённый входной промпт получит только новая сессия."
@@ -2019,7 +2154,7 @@ async function showTelegramSettings() {
     });
     const enabled = el('input', { type: 'checkbox', checked: tg.enabled !== false });
     const voiceEnabled = el('input', { type: 'checkbox', checked: Boolean(tg.speech?.enabled), disabled: !tg.speech?.ready });
-    const status = el('p', { class: 'dialog-note' }, tg.detail || tg.lastError?.text || (tg.state === 'online' ? 'Подключение работает.' : `Подключение: ${tg.state || 'не запущено'}.`));
+    const status = el('p', { class: 'dialog-note' }, tg.controlAgent?.error || tg.detail || tg.lastError?.text || (tg.state === 'online' ? 'Подключение работает.' : `Подключение: ${tg.state || 'не запущено'}.`));
     const body = el('div', { class: 'telegram-settings' }, status,
       field('Имя машины', machine), field('Telegram ID владельца', owner, 'Только этот пользователь может отправлять команды.'),
       field('Токен бота', token, 'Хранится локально в зашифрованном виде. Пустое поле сохраняет прежний токен.'),
@@ -2051,7 +2186,7 @@ async function showTelegramSettings() {
       if (token.value.trim()) data.token = token.value.trim();
       await api('/api/telegram/configure', 'POST', data);
       const result = await api(enabled.checked ? '/api/telegram/start' : '/api/telegram/stop', 'POST', {});
-      if (enabled.checked) await api('/api/telegram/control', 'POST', {});
+      if (enabled.checked && result.control?.telegramBound) await api('/api/telegram/control', 'POST', {});
       token.value = '';
       if (enabled.checked && !result.ownerId && !result.personal?.active) {
         const binding = await api('/api/telegram/pair', 'POST', {});
@@ -2097,6 +2232,347 @@ async function mapTelegramChat(c) {
       showToast(`Привязка готова: ${result.title || c.name}.${result.folder?.ok === false ? ' Папка не обновлена: ' + result.folder.error : ''}`, result.folder?.ok === false);
     }, mapping?.telegramChatId ? 'Обновить топики' : 'Подключить');
   } catch (e) { showToast(e.message, true); }
+}
+
+// ---- machines -----------------------------------------------------------------------------------
+// Another installation is shown by its name and short address, never by its UUID. An invitation text is
+// shown only in the field of the dialog that made it; it is kept nowhere else and is gone when the dialog
+// closes. The pairs and links come with every /api/state, so an ordinary state event updates the chat button;
+// operations and their results are read on demand, and re-read on a timer only while a machines dialog is open
+// and something there is still pending.
+let machines = null;                    // the last machine.status, or null before the first answer
+const remoteCatalogs = new Map();       // pairId → the neighbour's last catalog, for chat names
+const command = (operation, args = {}) => api("/api/command", "POST", { operation, args });
+const ADDRESS_RULE = /^[a-z][a-z0-9]{0,11}$/;
+const pairStates = { pending: "ждёт подтверждения", ready: "соединено", revoked: "связь отозвана" };
+const linkStates = { preparing: "подготовка", active: "активна", paused: "доставка на паузе", error: "ошибка" };
+const linkState = link => link.reconciling && link.state === "active" ? "сверка истории" : linkStates[link.state] || link.state;
+const brokenMachines = () => machines?.error ? el("p", { class: "form-error", role: "alert" }, `Связь машин недоступна: ${machines.error}`) : null;
+const operationStates = { pending: "Ожидаем вторую машину…", done: "Готово.", error: "Не выполнено.", uncertain: "Результат неизвестен: проверьте на второй машине." };
+const operationNames = { catalog: "Список чатов", capabilities: "Возможности машины", "project.bind": "Привязка проекта",
+  "conversation.prepare": "Подготовка связи чата", "conversation.activate": "Включение связи чата", "conversation.pause": "Пауза связи чата",
+  "conversation.resume": "Возобновление связи чата", "team.mirror.plan": "План зеркала команды", "team.mirror.apply": "Зеркало команды", "team.start": "Запуск команды" };
+
+/** What the chat's own button shows: a ready neighbour, and the state of each link. */
+const machinesShown = () => JSON.stringify([readyPeers().length > 0, (machines?.links ?? []).map(link => [link.chatId, link.state, Boolean(link.reconciling)])]);
+async function loadMachines() {
+  const status = await command("machine.status");
+  // A damaged optional machines config answers with `error` and empty lists: say so, never show an empty window.
+  status.peers ??= []; status.links ??= []; status.operations ??= []; status.error ??= null;
+  const shown = machinesShown();
+  machines = status;
+  for (const op of status.operations)
+    if (op.state === "done" && op.operation === "catalog" && op.pairId && op.result) remoteCatalogs.set(op.pairId, op.result);
+  // A dialog's re-read may be the first to see a pair become ready or a link change: the chat button follows.
+  if (machinesShown() !== shown) renderMain();
+  return machines;
+}
+/** The compact summary of /api/state: pairs, links and the error; the operations of the last full read stay. */
+function adoptMachines(summary) {
+  machines = { operations: [], ...machines, identity: summary.identity ?? null, peers: summary.peers ?? [], links: summary.links ?? [], error: summary.error ?? null };
+}
+function peerTitle(pair) {
+  if (!pair?.peer) return pair?.role === "issuer" ? "Приглашение без ответа" : "Машина без имени";
+  return pair.peer.displayName || pair.peer.address;
+}
+const peerLabel = pair => pair?.peer ? `${peerTitle(pair)} · адрес ${pair.peer.address}` : peerTitle(pair);
+const linkOf = chatId => machines?.links?.find(link => link.chatId === chatId) ?? null;
+const readyPeers = () => (machines?.peers ?? []).filter(pair => pair.state === "ready");
+const operationOf = id => (id && machines?.operations?.find(op => op.operationId === id)) || null;
+
+/** A dialog of machines: a session that ends when it closes, and a timer that runs only while `waiting()`. */
+function machineSession(d, waiting, draw, intervalMs = 2500) {
+  const session = crypto.randomUUID();
+  d.dataset.machines = session;
+  let timer = null;
+  const current = () => d.open && d.dataset.machines === session;
+  const tick = async () => {
+    timer = null;
+    if (!current()) return;
+    try { await loadMachines(); } catch { /* the last status stays on screen */ }
+    if (current()) draw();
+  };
+  d.addEventListener("close", () => { clearTimeout(timer); timer = null; }, { once: true });
+  return {
+    current,
+    schedule() { if (!timer && current() && waiting()) timer = setTimeout(tick, intervalMs); },
+    async reload() { clearTimeout(timer); timer = null; await tick(); },
+  };
+}
+
+// A confirmation that survives a redraw: the timer of a waiting dialog rebuilds its rows, and an armed or
+// running button must come back armed or disabled instead of asking for the first click again.
+const steps = new Map();                // key → { timer } while armed, { busy: true } while running
+function twoStep(key, label, confirmLabel, run) {
+  const show = (node, armed) => { node.lastChild.textContent = armed ? confirmLabel : label; node.classList.toggle("danger", armed); };
+  const all = () => document.querySelectorAll(`[data-step="${CSS.escape(key)}"]`);
+  const control = button(label, async () => {
+    const step = steps.get(key);
+    if (step?.busy) return;
+    if (!step) {
+      steps.set(key, { timer: setTimeout(() => { steps.delete(key); all().forEach(n => show(n, false)); }, 6000) });
+      all().forEach(n => show(n, true));
+      return;
+    }
+    clearTimeout(step.timer);
+    steps.set(key, { busy: true });
+    all().forEach(n => { n.disabled = true; });
+    try { await run(); } catch (e) { showToast(e.message, true); }
+    finally { steps.delete(key); all().forEach(n => { n.disabled = false; show(n, false); }); }
+  }, "small");
+  control.dataset.step = key;
+  const step = steps.get(key);
+  if (step) { show(control, !step.busy); control.disabled = Boolean(step.busy); }
+  return control;
+}
+
+async function showMachines() {
+  let failure = null, issued = null, inviting = false, accepting = false;
+  try { await loadMachines(); } catch (e) { failure = e.message; }
+  const body = el("div", { class: "machines" });
+  const d = dialog("Машины", "Связь этой установки с другими компьютерами владельца.", body, async () => {}, "Готово",
+    "Связь передаёт только сообщения выбранных чатов. Задачи, история вкладок и секреты не копируются.", { refreshAfterSave: false });
+  const live = machineSession(d, () => (machines?.peers ?? []).some(p => p.state === "pending")
+    || (machines?.operations ?? []).some(op => op.state === "pending"), draw);
+  d.addEventListener("close", () => { issued = null; inviteText.value = ""; }, { once: true });
+
+  // Fields are made once, so a redraw from the timer never takes away what the owner is typing.
+  const name = el("input", { maxlength: 80, "aria-label": "Название машины", placeholder: "Например, Рабочий компьютер", value: machines?.identity?.displayName || "" });
+  const address = el("input", { maxlength: 12, "aria-label": "Адрес машины", placeholder: "например, win", value: machines?.identity?.address || "", autocomplete: "off", spellcheck: "false" });
+  const identityError = el("p", { class: "form-error", role: "alert", hidden: true });
+  const inviteText = el("textarea", { class: "machine-invite", readOnly: true, "aria-label": "Приглашение для другой машины" });
+  const acceptText = el("textarea", { class: "machine-invite", "aria-label": "Приглашение от другой машины", placeholder: "achat-invite:…", spellcheck: "false" });
+
+  async function saveIdentity() {
+    identityError.hidden = true;
+    const locked = (machines?.peers ?? []).length > 0;
+    const next = address.value.trim();
+    if (!locked && !ADDRESS_RULE.test(next)) {
+      identityError.textContent = "Адрес: 1–12 строчных латинских букв и цифр, первая — буква.";
+      identityError.hidden = false; address.focus(); return;
+    }
+    const args = { displayName: name.value.trim() };
+    if (!locked) args.address = next;
+    const identity = await command("machine.configure", args);
+    name.value = identity?.displayName ?? args.displayName;
+    if (identity?.address) address.value = identity.address;
+    showToast("Имя и адрес машины сохранены.");
+    await live.reload();
+  }
+
+  function draw() {
+    if (!live.current()) return;
+    if (!machines) {
+      body.replaceChildren(el("p", { class: "form-error", role: "alert" }, `Состояние связи машин недоступно: ${failure || "нет ответа"}.`),
+        button("Обновить", () => live.reload(), "quiet", "refresh"));
+      return;
+    }
+    if (machines.error) {
+      body.replaceChildren(brokenMachines(), el("p", { class: "help" }, "Местные чаты и Telegram работают; связь с другими машинами выключена, пока файл настроек не исправлен."),
+        button("Обновить", () => live.reload(), "quiet", "refresh"));
+      return;
+    }
+    const peers = machines.peers, me = machines.identity || {};
+    const locked = peers.length > 0;
+    address.disabled = locked;
+    const rows = peers.length ? peers.map(pair => {
+      const what = pair.state === "pending"
+        ? (pair.role === "issuer" ? `Приглашение действует до ${new Date(pair.expiresAt).toLocaleString()}.` : "Ждём подтверждения от второй машины.")
+        : pair.state === "revoked" ? "Обмен отключён; история чатов сохранена." : null;
+      return el("div", { class: "machine-row" },
+        el("div", { class: "machine-name" }, el("strong", {}, peerTitle(pair)), pair.peer ? el("small", {}, `адрес ${pair.peer.address}`) : null,
+          what ? el("small", {}, what) : null),
+        el("span", { class: `badge ${pair.state === "ready" ? "green" : pair.state === "pending" ? "accent" : ""}` }, pairStates[pair.state] || pair.state),
+        pair.state === "revoked" ? null : twoStep(`revoke:${pair.pairId}`, pair.state === "ready" ? "Отозвать связь" : "Отменить", "Подтвердить отзыв", async () => {
+          await command("machine.revoke", { pairId: pair.pairId });
+          showToast(`Связь отозвана: ${peerTitle(pair)}.`);
+          await live.reload(); renderMain();
+        }));
+    }) : [el("p", { class: "help" }, "Других машин пока нет.")];
+    // The last few unfinished operations; finished ones show their result where they were asked for.
+    const pending = machines.operations.filter(op => op.state !== "done").slice(-5).map(op =>
+      el("p", { class: op.state === "pending" ? "help" : "form-error" }, `${operationNames[op.operation] || op.operation}: ${operationStates[op.state] || op.state}${op.error ? ` ${op.error}` : ""}`));
+    // A redraw rebuilds these buttons, so whether a request is running is kept in the dialog, not the button.
+    const invite = button("Создать приглашение", async () => {
+      if (inviting) return;
+      inviting = true; invite.disabled = true;
+      try {
+        const result = await command("machine.invite");
+        issued = result.text; inviteText.value = issued;
+      } catch (e) { showToast(e.message, true); }
+      inviting = false;
+      await live.reload();
+    }, "", "plus");
+    invite.disabled = !me.address || inviting;
+    const accept = button("Принять приглашение", async () => {
+      const text = acceptText.value.trim();
+      if (!text) { showToast("Вставьте текст приглашения.", true); acceptText.focus(); return; }
+      if (accepting) return;
+      accepting = true; accept.disabled = true;
+      try {
+        await command("machine.accept", { invitation: text });
+        acceptText.value = "";
+        showToast("Приглашение принято. Ждём подтверждения от второй машины.");
+      } catch (e) { showToast(e.message, true); }
+      accepting = false;
+      await live.reload();
+    }, "primary");
+    accept.disabled = accepting;
+    body.replaceChildren(...[
+      el("h3", {}, "Эта машина"),
+      field("Название", name, "Свободная подпись; её видят на других машинах."),
+      field("Адрес", address, locked ? "Адрес закреплён после первого приглашения или соединения." : "Короткий адрес в общих ID участников, например win-coordinator."),
+      identityError,
+      el("div", { class: "machine-actions" }, button("Сохранить имя и адрес", () => saveIdentity().catch(e => showToast(e.message, true)), "small"),
+        el("span", { class: "help" }, machines.transport?.online ? "Канал Telegram для машин работает." : "Канал Telegram для машин сейчас не работает; связи и чаты сохраняются.")),
+      el("h3", {}, "Другие машины"), ...rows, ...pending,
+      el("h3", {}, "Пригласить машину"),
+      el("p", { class: "help" }, me.address ? "Передайте текст владельцу второй машины своим способом. Кто первым применит приглашение, тот и соединится; срок — 24 часа." : "Сначала сохраните адрес этой машины."),
+      invite, issued ? [inviteText, el("div", { class: "machine-actions" }, button("Копировать приглашение", async () => {
+        try { await navigator.clipboard.writeText(inviteText.value); showToast("Приглашение скопировано."); }
+        catch { inviteText.focus(); inviteText.select(); showToast("Нажмите Ctrl+C, чтобы скопировать выделенное приглашение."); }
+      }, "small", "copy"))] : null,
+      el("h3", {}, "Принять приглашение"), acceptText, el("div", { class: "machine-actions" }, accept,
+        button("Обновить", () => live.reload(), "quiet", "refresh")),
+    ].flat().filter(Boolean));
+    live.schedule();
+  }
+  draw();
+}
+
+function machineChatButton(c) {
+  const link = linkOf(c.id);
+  if (!link && !readyPeers().length) return null;
+  return button(link ? `Связь · ${linkState(link)}` : "Соединить с чатом", () => showChatLink(c), "quiet", "link");
+}
+
+async function showChatLink(c) {
+  let failure = null, catalogOp = null, linkOp = null, pairId = null, busy = false;
+  try { await loadMachines(); } catch (e) { failure = e.message; }
+  const body = el("div", { class: "machines" });
+  const d = dialog("Связь с другой машиной", c.name, body, async () => {}, "Готово",
+    "Общими становятся только новые сообщения; история каждого чата остаётся на своей машине. Ошибка сети не удаляет чат и не отменяет связь.",
+    { refreshAfterSave: false });
+  const live = machineSession(d, () => [catalogOp, linkOp].some(id => operationOf(id)?.state === "pending")
+    || linkOf(c.id)?.state === "preparing" || Boolean(linkOf(c.id)?.reconciling && linkOf(c.id)?.state === "active"), draw);
+  const peerSelect = el("select", { "aria-label": "Машина для связи", onchange: () => { pairId = peerSelect.value; catalogOp = null; draw(); } });
+  const chatSelect = el("select", { "aria-label": "Чат на другой машине" });
+  const notice = op => op && op.state !== "done"
+    ? el("div", { class: "machine-actions" },
+      el("span", { class: op.state === "pending" ? "help" : "form-error", role: op.state === "pending" ? "status" : "alert" },
+        `${op.text || operationStates[op.state] || op.state}${op.error ? ` ${op.error}` : ""}`),
+      op.state === "pending" ? button("Обновить", () => live.reload(), "quiet small", "refresh") : null) : null;
+
+  function linked(link) {
+    const pair = machines.peers.find(p => p.pairId === link.pairId);
+    const remote = remoteCatalogs.get(link.pairId)?.chats?.find(x => x.id === link.remoteChatId);
+    const act = (operation, label, toast) => {
+      const control = button(label, async () => {
+        if (busy) return;
+        busy = true; control.disabled = true;
+        try { const next = await command(operation, { chatId: c.id }); showToast(toast(next)); }
+        catch (e) { showToast(e.message, true); }
+        busy = false;
+        await live.reload(); renderMain();
+      }, "small");
+      control.disabled = busy;
+      return control;
+    };
+    // Resuming asks for a fresh reconciliation first: delivery is not claimed until it is over.
+    const resumed = next => next?.reconciling ? "Сверяем историю с другой машиной; доставка продолжится после сверки." : "Доставка продолжается.";
+    const reconciling = link.reconciling && link.state === "active";
+    // One waiting line: the link request's own failure if it has one, otherwise the preparing or reconciling state.
+    const op = operationOf(linkOp);
+    const waiting = link.state === "preparing" ? { state: "pending" } : reconciling ? { state: "pending", text: "Сверяем историю…" } : null;
+    const cancel = ["preparing", "error"].includes(link.state) ? twoStep(`cancel:${c.id}`, "Отменить подготовку", "Подтвердить отмену", async () => {
+      await command("bridge.cancel", { chatId: c.id });
+      showToast("Подготовка связи отменена. Чаты остались на своих машинах.");
+      await live.reload(); renderMain();
+    }) : null;
+    return [
+      el("div", { class: "machine-row" },
+        el("div", { class: "machine-name" }, el("strong", {}, peerTitle(pair)), el("small", {}, remote ? `чат «${remote.name}»` : "чат на второй машине")),
+        el("span", { class: `badge ${link.state === "active" && !reconciling ? "green" : link.state === "error" ? "" : "accent"}` }, linkState(link))),
+      link.error ? el("p", { class: "form-error", role: "alert" }, link.error) : null,
+      notice(op && op.state !== "pending" && op.state !== "done" ? op : waiting),
+      el("div", { class: "machine-actions" },
+        link.state === "active" ? act("bridge.pause", "Пауза доставки", () => "Доставка на паузе. Новые сообщения ждут отправки.") : null,
+        link.state === "paused" ? act("bridge.resume", "Возобновить доставку", resumed) : null,
+        link.state === "error" ? act("bridge.resume", "Сверить и возобновить", resumed) : null,
+        cancel,
+        button("Обновить", () => live.reload(), "quiet", "refresh")),
+    ];
+  }
+
+  function choose() {
+    const peers = readyPeers();
+    if (!peers.length) return [el("p", {}, "Сначала соедините эту машину с другой."),
+      button("Открыть «Машины»", () => { d.close(); void showMachines(); }, "quiet")];
+    if (!peers.some(p => p.pairId === pairId)) pairId = peers[0].pairId;
+    peerSelect.replaceChildren(...peers.map(p => el("option", { value: p.pairId, selected: p.pairId === pairId }, peerLabel(p))));
+    const op = operationOf(catalogOp);
+    if (op?.state === "done" && op.result) remoteCatalogs.set(pairId, op.result);
+    const catalog = remoteCatalogs.get(pairId);
+    const ask = button(catalog ? "Обновить список чатов" : "Запросить список чатов", async () => {
+      if (busy) return;
+      busy = true; ask.disabled = true;
+      try {
+        const started = await command("machine.remote", { pairId, operation: "catalog", args: {} });
+        catalogOp = started.operationId;
+        if (started.state === "done" && started.result) remoteCatalogs.set(pairId, started.result);
+      } catch (e) { showToast(e.message, true); }
+      busy = false;
+      await live.reload();
+    }, catalog ? "quiet" : "");
+    ask.disabled = busy || op?.state === "pending";
+    const parts = [field("Машина", peerSelect), el("div", { class: "machine-actions" }, ask), notice(op)];
+    if (catalog) {
+      const chosen = chatSelect.value;
+      // A control chat may be linked too, explicitly; it is marked so it is never taken for a work chat.
+      const projects = new Map((catalog.projects ?? []).map(p => [p.id, p.kind === "control" ? `${p.name} · служебная группа` : p.name]));
+      const groups = new Map();
+      for (const item of catalog.chats ?? []) {
+        const key = projects.get(item.projectId) || "Без проекта";
+        if (!groups.has(key)) groups.set(key, []);
+        groups.get(key).push(el("option", { value: item.id, selected: item.id === chosen },
+          `${item.name}${item.agents?.length ? ` · ${item.agents.length} участн.` : ""}`));
+      }
+      chatSelect.replaceChildren(...[...groups].map(([label, options]) => el("optgroup", { label }, options)));
+      const connect = button("Соединить", async () => {
+        if (!chatSelect.value) { showToast("Выберите чат на другой машине.", true); return; }
+        if (busy) return;
+        busy = true; connect.disabled = true;
+        try {
+          const started = await command("bridge.link", { pairId, chatId: c.id, remoteChatId: chatSelect.value });
+          linkOp = started.operationId;
+        } catch (e) { showToast(e.message, true); }
+        busy = false;
+        await live.reload(); renderMain();
+      }, "primary", "link");
+      connect.disabled = busy;
+      parts.push(groups.size ? field("Чат на другой машине", chatSelect, "Чаты этой и другой машины продолжают работать отдельно; соединяется только будущая переписка.") : el("p", { class: "help" }, "На другой машине нет доступных чатов."),
+        groups.size ? el("p", { class: "dialog-note" }, "После активации участники получают общие адреса, и они сохраняются; вернуться к прежним коротким адресам пока нельзя.") : null,
+        groups.size ? connect : null, notice(operationOf(linkOp)));
+    }
+    return parts;
+  }
+
+  function draw() {
+    if (!live.current()) return;
+    if (!machines) {
+      body.replaceChildren(el("p", { class: "form-error", role: "alert" }, `Состояние связи машин недоступно: ${failure || "нет ответа"}.`),
+        button("Обновить", () => live.reload(), "quiet", "refresh"));
+      return;
+    }
+    if (machines.error) {
+      body.replaceChildren(brokenMachines(), button("Обновить", () => live.reload(), "quiet", "refresh"));
+      return;
+    }
+    const link = linkOf(c.id);
+    body.replaceChildren(...(link ? linked(link) : choose()).flat().filter(Boolean));
+    live.schedule();
+  }
+  draw();
 }
 
 function connectEvents() {
@@ -2157,6 +2633,8 @@ function connectEvents() {
 $("#new-project").onclick = () => editProject();
 $("#environment-button").onclick = showEnvironment;
 $("#telegram-button").onclick = showTelegramSettings;
+$("#telegram-button").after(el("button", { id: "machines-button", type: "button", class: "environment-button", onclick: () => showMachines() },
+  el("span", {}, "Машины"), el("span", { class: "arrow" }, "↗")));
 $("#home-link").onclick = (e) => {
   e.preventDefault();
   selectedProject = selectedChat = selectedAgent = null;
@@ -2187,6 +2665,8 @@ async function boot() {
     state.providers = providers(catalog.providers);
     renderSidebar();
     renderMain();
+    // Once, for the neighbours' chat catalogs; the chat buttons already came with the state.
+    loadMachines().catch(() => {});
   } catch (e) {
     $("#main").replaceChildren(
       el(

@@ -58,14 +58,15 @@ test('local command boundary rejects absent keys and cross origin; CLI can use a
   assert.equal(response.project.name, 'Remote');
 });
 
-test('control is one resumable ordinary chat; service does not create mappings or expose credentials', async t => {
+test('control is one resumable managed chat; service does not create mappings or expose credentials', async t => {
   const f = await fixture(t);
   writeFileSync(path.join(f.home, 'config', 'telegram-control.json'), JSON.stringify({ v: 1, provider: 'fake', model: 'small', effort: null }));
   let callbacks, bound;
-  const fakeBridge = { status: () => ({ enabled: false }), bindControl: item => { bound = item; }, start: async () => {}, stop: async () => {}, close: async () => {}, configure: async () => {} };
+  const fakeBridge = { status: () => ({ enabled: true, control: { telegramBound: true } }), bindControl: item => { bound = item; }, start: async () => {}, stop: async () => {}, close: async () => {}, configure: async () => {} };
   const service = createTelegramService({ ...f, bridgeFactory: options => { callbacks = options; return fakeBridge; } });
   const [a, b] = await Promise.all([service.prepareControl(), service.prepareControl()]);
   assert.deepEqual(a, b); assert.equal(f.manager.snapshot().chats.length, 1); assert.deepEqual(bound, a);
+  assert.equal(f.manager.chat(a.chatId).agents[0].name, 'Управляющий агент');
   await callbacks.onControl('hello', { source: 'telegram', fromId: 1234 });
   await until(() => f.manager.history(a.chatId, a.agentId).events.some(e => e.type === 'input' && e.data.text === 'hello'));
   assert.equal(service.status().controlAgent.model, 'small');
@@ -82,6 +83,13 @@ test('control is one resumable ordinary chat; service does not create mappings o
   const status = await callbacks.onCommand({ name: 'status' }, { source: 'telegram' });
   assert.match(status.text, /Telegram Control/);
   assert.equal(f.manager.snapshot().projects[0].paths[0], path.join(f.home, 'workspaces', 'control'));
+  // A control chat created earlier keeps its participant name and session when it is ensured again.
+  const existing = f.manager.chat(a.chatId), session = existing.agents[0].session.id;
+  existing.agents[0].name = 'Прежнее имя · Control'; f.manager.storage.saveChat(a.chatId);
+  assert.deepEqual(await service.prepareControl(), a);
+  assert.equal(f.manager.chat(a.chatId).agents[0].name, 'Прежнее имя · Control');
+  assert.equal(f.manager.chat(a.chatId).agents[0].session.id, session);
+  assert.equal(f.manager.snapshot().chats.length, 1);
 });
 
 test('broken control settings leave the editor usable and can be repaired by saving settings', async t => {
@@ -136,7 +144,7 @@ test('owner-authorized controller and direct owner commands can approve and chan
 test('updated controller instructions arrive once on next real GUI input, survive restart, and do not start a turn on change', async t => {
   const f = await fixture(t);
   writeFileSync(path.join(f.home, 'config', 'telegram-control.json'), JSON.stringify({ v: 1, provider: 'fake', model: 'small' }));
-  const bridge = { status: () => ({ enabled: false }), bindControl() {}, configure: async () => {}, close: async () => {} };
+  const bridge = { status: () => ({ enabled: true, control: { telegramBound: true } }), bindControl() {}, configure: async () => {}, close: async () => {} };
   const service = createTelegramService({ ...f, bridgeFactory: () => bridge });
   t.after(() => service.close());
   const binding = await service.prepareControl();

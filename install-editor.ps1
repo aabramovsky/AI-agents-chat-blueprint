@@ -47,6 +47,15 @@ $launchCmd = Join-Path $installRoot 'Start Editor.cmd'
 $launchPs = Join-Path $installRoot 'Start Editor.ps1'
 $cmdText = "@echo off`r`n`"%SystemRoot%\System32\WindowsPowerShell\v1.0\powershell.exe`" -NoProfile -ExecutionPolicy Bypass -WindowStyle Hidden -File `"%~dp0Start Editor.ps1`" %*`r`nexit /b %ERRORLEVEL%`r`n"
 $psText = @'
+# Agents Chat managed launcher v2
+# Writes nothing into Editor: the program prepares and checks its data folder, then keeps its temporary
+# files there. A folder written into first would no longer be an empty one for the program to take.
+$ErrorActionPreference = 'Stop'
+& (Join-Path $PSScriptRoot 'Application/chat.ps1') editor --home (Join-Path $PSScriptRoot 'Editor') @args
+exit $LASTEXITCODE
+'@
+# Launchers this installer wrote before: replaced without -UpdateLaunchers, as they are exactly its own text.
+$previousPsTexts = @(@'
 # Agents Chat managed launcher v1
 $ErrorActionPreference = 'Stop'
 $editorData = Join-Path $PSScriptRoot 'Editor'
@@ -55,13 +64,17 @@ $runtimeTemp = Join-Path $editorData 'cache/temp'
 $env:TEMP = $runtimeTemp; $env:TMP = $runtimeTemp
 & (Join-Path $PSScriptRoot 'Application/chat.ps1') editor --home $editorData @args
 exit $LASTEXITCODE
-'@
-foreach ($item in @(@($launchCmd,$cmdText),@($launchPs,$psText))) {
-    if ((Test-Path -LiteralPath $item[0]) -and (Get-Content -Raw -LiteralPath $item[0]) -ne $item[1] -and -not $UpdateLaunchers) {
+'@)
+foreach ($item in @(@($launchCmd,$cmdText,@()),@($launchPs,$psText,$previousPsTexts))) {
+    if (-not (Test-Path -LiteralPath $item[0])) { continue }
+    $existing = Get-Content -Raw -LiteralPath $item[0]
+    if ($existing -cne $item[1] -and $item[2] -cnotcontains $existing -and -not $UpdateLaunchers) {
         throw "Existing launcher differs: $($item[0]). Inspect it; use -UpdateLaunchers only for this installation's launcher."
     }
 }
-$cache = Join-Path $editor 'cache/install'
+# Nothing is written into Editor before the program has prepared it: the program install keeps its
+# temporary files inside Application.
+$cache = Join-Path $application '.local/install-temp'
 [IO.Directory]::CreateDirectory($cache) | Out-Null
 $priorTemp=$env:TEMP; $priorTmp=$env:TMP
 try {
@@ -70,6 +83,13 @@ try {
     if ($RuntimeArchive) { $installArgs += @('-RuntimeArchive',[IO.Path]::GetFullPath($RuntimeArchive)) }
     & powershell.exe @installArgs
     if ($LASTEXITCODE -ne 0) { throw 'Program installation failed. Previous data retained.' }
+    # The installed program makes a new data folder or checks the existing one; a folder of another kind or
+    # version is refused before this installer writes anything into it.
+    $prepared = & (Join-Path $application 'chat.ps1') editor --home $editor --prepare
+    if ($LASTEXITCODE -ne 0) { throw "The data folder $editor is not usable by this program; nothing was written into it. The program in Application is updated." }
+    $cache = Join-Path $editor 'cache/install'
+    [IO.Directory]::CreateDirectory($cache) | Out-Null
+    $env:TEMP=$cache; $env:TMP=$cache
     [IO.File]::WriteAllText($launchCmd,$cmdText,[Text.ASCIIEncoding]::new())
     [IO.File]::WriteAllText($launchPs,$psText,[Text.UTF8Encoding]::new($true))
     $selection = Get-Content -Raw -LiteralPath (Join-Path $application '.local/installation.json') | ConvertFrom-Json

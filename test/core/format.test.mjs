@@ -6,10 +6,10 @@ import { parseMessage, buildMessage, validateNew } from '../../src/core/format.m
 import { makeId, parseId, resolveRef, threadMatches, isValidThread, isValidNewId, RefError, normalizeThread, threadProblem } from '../../src/core/ids.mjs';
 
 test('T1: version 3 round trip', () => {
-  const fields = { createdAt: '2026-11-28T17:30:00+03:00', from: 'fable', to: ['codex', 'tester'], thread: 'square/review',
+  const fields = { createdAt: '2026-11-28T17:30:00+03:00', from: 'agent-1', to: ['codex', 'tester'], thread: 'square/review',
     type: 'review-request', needsReply: true, inReplyTo: '20261128-142000_codex_square-arch_0a1b2c3d4e5f.md',
     closes: ['20261128-141000_codex_a_0a1b2c3d4e50.md'], urgent: true };
-  assert.deepEqual(validateNew(fields, 'Привет', { roster: ['fable', 'codex', 'tester'] }), []);
+  assert.deepEqual(validateNew(fields, 'Привет', { roster: ['agent-1', 'codex', 'tester'] }), []);
   const parsed = parseMessage(buildMessage(fields, 'Привет'));
   assert.equal(parsed.valid, true);
   assert.equal(parsed.version, 3);
@@ -50,15 +50,15 @@ test('T1: malformed input never throws and is marked invalid', () => {
 });
 
 test('validation of new messages names every problem', () => {
-  const errors = validateNew({ from: 'Fable', to: ['nobody'], thread: 'Bad Thread', type: 'status' }, 'x', { roster: ['codex'] });
+  const errors = validateNew({ from: 'Agent-1', to: ['nobody'], thread: 'Bad Thread', type: 'status' }, 'x', { roster: ['codex'] });
   assert.equal(errors.length, 4);
   assert.match(errors.join('\n'), /unknown participant "nobody" \(known: codex\)/);
   assert.deepEqual(validateNew({ from: 'a', to: [], thread: 'meta/participants', type: 'participant', participant: 'a' }, 'role'), []);
 });
 
 test('identifiers and references', () => {
-  const id = makeId({ from: 'fable', slug: 'review-r1', now: new Date(Date.UTC(2026, 10, 28, 14, 30, 0)) });
-  assert.match(id, /^20261128-143000_fable_review-r1_[0-9a-f]{12}\.md$/);
+  const id = makeId({ from: 'agent-1', slug: 'review-r1', now: new Date(Date.UTC(2026, 10, 28, 14, 30, 0)) });
+  assert.match(id, /^20261128-143000_agent-1_review-r1_[0-9a-f]{12}\.md$/);
   assert.equal(isValidNewId(id), true);
   assert.equal(parseId('20261102-013635_legacy-executor_remaining-extents-screen_7ae8204a.md').hex, '7ae8204a');
   assert.equal(parseId('20260925-215641_legacy-executor_protocol-extension-proposal.md').hex, null);

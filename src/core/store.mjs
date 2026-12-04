@@ -6,6 +6,7 @@ import path from 'node:path';
 import { git, identity } from './git.mjs';
 import { parseMessage, MAX_MESSAGE_BYTES } from './format.mjs';
 import { isReadableId, attachmentDir, ATTACHMENT_NAME_RE } from './ids.mjs';
+import { guardPublication, readBinding } from './identity.mjs';
 
 export const BRANCH = 'refs/heads/main';
 export const MAX_ATTACHMENT_BYTES = 8 * 1024 * 1024;
@@ -210,7 +211,7 @@ export class Store {
    * Publish one message with its attachments (section 4.2).
    * Returns { commit, duplicate }. Throws StoreError('conflict') when the id exists with other bytes.
    */
-  publish({ id, bytes, attachments = [], author, committer = 'achat', subject }) {
+  publish({ id, bytes, attachments = [], author, committer = 'achat', subject, bridgeRevision = null }) {
     const body = toBuffer(bytes);
     if (!isReadableId(id)) throw new StoreError(`invalid message id: ${id}`, 'invalid');
     if (body.length > MAX_MESSAGE_BYTES) throw new StoreError(`message is larger than ${MAX_MESSAGE_BYTES} bytes`, 'too-large');
@@ -241,6 +242,7 @@ export class Store {
           if (existing === gitBlobId(body, parent.length)) return { commit: parent, duplicate: true };
           throw new StoreError(`message ${id} already exists with different content`, 'conflict');
         }
+        guardPublication(path.dirname(this.gitDir), { id, bytes: body, bridgeRevision });
         const tag = `${process.pid}-${randomBytes(6).toString('hex')}`;
         const temporaryRef = `refs/achat/tmp/${tag}`;
         const marks = path.join(this.gitDir, `achat-marks.${tag}`);
@@ -323,6 +325,7 @@ export class Store {
   integrate(remoteCommit, { committer = 'achat-sync' } = {}) {
     for (let attempt = 0; attempt < MAX_PUBLISH_ATTEMPTS; attempt++) {
       const local = this.head();
+      if (readBinding(path.dirname(this.gitDir))) throw new StoreError('Git integrate is disabled for a linked conversation', 'bridge-conflict');
       if (!local) throw new StoreError('the store has no history: run init', 'empty');
       if (remoteCommit === local || this.isAncestor(remoteCommit, local)) return { state: 'uptodate', received: [], reason: null, head: local };
       const forward = this.isAncestor(local, remoteCommit);

@@ -8,6 +8,7 @@ import { fileURLToPath } from 'node:url';
 import { openChat, initChat, join, leave, send, reply, retryOutgoing, statusOf, who, snapshot, ChatError, EXIT } from '../core/chat.mjs';
 import { inbox, notify, markInline, read, ack, wait } from '../core/delivery.mjs';
 import { owedBy, owedTo, threadMessages, currentSummaries } from '../core/views.mjs';
+import { wireId } from '../core/identity.mjs';
 import { resolveRef, parseId, attachmentDir, RefError } from '../core/ids.mjs';
 import { parseMessage } from '../core/format.mjs';
 import { Store, StoreError } from '../core/store.mjs';
@@ -262,8 +263,8 @@ const commands = {
     if (!options.as) throw new ChatError('a participant id is required: --as <id>', EXIT.USAGE, 'no-participant');
     const snap = snapshot(ctx);
     const rows = options.mine
-      ? owedTo(options.as, snap.index).map(o => ({ id: o.message.id, thread: o.message.fields.thread, first_line: o.message.firstLine, waiting_for: o.waitingFor }))
-      : owedBy(options.as, snap.index).map(m => ({ id: m.id, from: m.fields.from, thread: m.fields.thread, first_line: m.firstLine }));
+      ? owedTo(wireId(snap.binding, options.as), snap.index).map(o => ({ id: o.message.id, thread: o.message.fields.thread, first_line: o.message.firstLine, waiting_for: o.waitingFor }))
+      : owedBy(wireId(snap.binding, options.as), snap.index).map(m => ({ id: m.id, from: m.fields.from, thread: m.fields.thread, first_line: m.firstLine }));
     return { data: { participant: options.as, mine: Boolean(options.mine), requests: rows }, code: rows.length ? EXIT.OK : EXIT.NOTHING,
       text: rows.length ? rows.map(r => `${parseId(r.id)?.hex ?? r.id}  [${r.thread}] ${r.from ? `от ${r.from}` : `ждём: ${r.waiting_for.join(', ')}`}\n   ${r.first_line}`).join('\n')
         : (options.mine ? 'Все твои запросы получили ответ.' : 'Долгов по ответам нет.') };
@@ -272,7 +273,8 @@ const commands = {
   async who(options) {
     const ctx = openChat(chatRoot(options));
     const rows = who(ctx);
-    return { data: { participants: rows }, text: rows.map(r => `${r.id}  последнее сообщение: ${r.last_message_at ?? '—'}`
+    return { data: { participants: rows }, text: rows.map(r => `${r.id} — ${r.name}${options.as && r.localAgentId === options.as ? ` · это вы (--as ${options.as})` : ''}`
+      + `${r.machineAddress ? ` · машина ${r.machineName} [${r.machineAddress}]` : ''}  последнее сообщение: ${r.last_message_at ?? '—'}`
       + `${r.local_session ? `  · сессия на этой машине: ${r.local_session.harness ?? '?'} ${r.local_session.alive ? 'активна' : 'неактивна'}` : ''}`).join('\n') };
   },
 

@@ -22,6 +22,7 @@ import { fakeDriver } from './providers/fake.mjs';
 import { resumeProblem, sessionBinding, samePath } from './session-binding.mjs';
 import { StorageHealth } from './storage-health.mjs';
 import { agentFolders, folderListProblem } from './agent-folders.mjs';
+import { normalizeAppearance, appearanceProblem } from './ui/appearance.js';
 
 export { EditorError };
 
@@ -63,6 +64,8 @@ class Manager {
     this.worker = null;                      // thread for the chat core, started with the first chat
     this.closed = false;
     this.inputContexts = new Map();
+    this.controlTask = null;
+    this.controlSources = new Map();
   }
 
   // A component may attach revised instructions to the next actual input, including
@@ -208,6 +211,7 @@ class Manager {
       id: chat.id, projectId: chat.projectId, name: chat.name, store: chat.store, state: runtime.state,
       createdAt: chat.createdAt, updatedAt: chat.updatedAt, storageFault: runtime.health?.view() ?? null,
       teamRevision: chat.teamRevision ?? 0,
+      ...(chat.control ? { control: clone(chat.control), controlConnected: this.controlSources.get(chat.control.source) === true } : {}),
       agents: chat.agents.map(agent => {
         const live = this.agentRuntime(chat.id, agent.id);
         return { ...clone(agent), state: live.state, inChat: live.inChat, error: live.error, approvals: [...live.approvals.values()].map(clone),
@@ -219,10 +223,26 @@ class Manager {
   }
 
   snapshot() {
-    return { schema: SCHEMA, projects: clone(this.catalog.projects), chats: this.catalog.chats.map(chat => this.viewChat(chat)), problems: clone(this.storage.problems ?? []) };
+    return { schema: SCHEMA, appearance: normalizeAppearance(this.catalog.settings.appearance), projects: clone(this.catalog.projects), chats: this.catalog.chats.map(chat => this.viewChat(chat)), problems: clone(this.storage.problems ?? []) };
   }
 
   changed(chatId = null) { this.events.emit('state', { chatId }); }
+
+  configureAppearance(changes) {
+    const problem = appearanceProblem(changes);
+    if (problem) fail('invalid', problem.message, { field: problem.field });
+    const previous = this.catalog.settings.appearance;
+    const next = normalizeAppearance({ ...normalizeAppearance(previous), ...changes });
+    this.catalog.settings.appearance = next;
+    try { this.storage.saveSettings(); }
+    catch (error) {
+      if (previous === undefined) delete this.catalog.settings.appearance;
+      else this.catalog.settings.appearance = previous;
+      throw error;
+    }
+    this.changed();
+    return { ...next };
+  }
 
   attachments(chatId, agentId = null) {
     const chat = this.chat(chatId);
@@ -284,6 +304,88 @@ class Manager {
 
   // ---- projects and chats --------------------------------------------------------------------
 
+  // Internal adapter contract. Neither the command dispatcher nor HTTP accepts
+  // these markers from a client. A source owns one controller in the shared group.
+  setControlSource(source, connected) {
+    if (this.controlSources.get(source) === connected) return;
+    this.controlSources.set(source, connected);
+    this.changed();
+  }
+
+  ensureControlChat(options) {
+    const task = (this.controlTask ?? Promise.resolve()).catch(() => {}).then(() => this.#prepareControlChat(options));
+    this.controlTask = task;
+    return task.finally(() => { if (this.controlTask === task) this.controlTask = null; });
+  }
+
+  async #prepareControlChat({ source, projectId, chatId, agentId, name, agent, paths }) {
+    if (this.closed || this.closing) fail('conflict', 'the manager is closed');
+    if (!AGENT_ID.test(source ?? '') || !AGENT_ID.test(agentId ?? '')) fail('invalid', 'Некорректный источник управления.');
+    const home = this.storage.checkHome();
+    if (!home.ok) fail('storage-unavailable', `Каталог данных недоступен: ${this.storage.paths.home}. ${home.detail}`, home);
+    const matches = this.catalog.chats.filter(c => c.control?.source === source);
+    if (matches.length > 1) fail('conflict', `Найдено несколько управляющих чатов одного источника: ${matches.map(c => c.dir).join('; ')}`);
+    let chat = matches[0] ?? this.catalog.chats.find(c => c.id === chatId);
+    if (chat) {
+      const found = this.storage.checkChat(chat.id), runtime = this.chatRuntime(chat.id);
+      if (found.kind === 'missing' && found.definite && runtime.state === 'stopped' && !runtime.membershipTask && !runtime.pending) {
+        const parent = this.project(chat.projectId), parentState = this.storage.checkProject(parent.id);
+        const removeParent = parentState.kind === 'missing' && parentState.definite;
+        if (!parentState.ok && (!removeParent || this.catalog.chats.some(c => c.projectId === parent.id && c.id !== chat.id)))
+          fail('storage-unavailable', `Папка проекта недоступна; данные и записи сохранены: ${parent.dir}. ${parentState.detail}`, parentState);
+        this.storage.removeChat(chat.id); // Surviving files are retained, never overwritten.
+        runtime.health?.close(); this.runtime.delete(chat.id);
+        if (removeParent) this.storage.removeProject(parent.id);
+        chat = null;
+      }
+    }
+    if (chat) {
+      this.storage.guardChat(chat.id);
+      if (chat.control && chat.control.source !== source) fail('conflict', 'Этот управляющий чат принадлежит другому источнику.');
+      if (chat.control && chat.control.agentId !== agentId) fail('conflict', 'Привязка управляющего агента изменена извне. Проверьте настройки источника; данные сохранены.');
+      if (chat.agents.length !== 1 || chat.agents[0].id !== agentId)
+        fail('conflict', 'Состав управляющего чата изменён извне. Верните единственного управляющего агента; данные сохранены.');
+      const project = this.project(chat.projectId);
+      if (this.catalog.projects.some(p => p.kind === 'control' && p.id !== project.id))
+        fail('conflict', `Служебная группа уже существует в другом проекте: ${this.catalog.projects.filter(p => p.kind === 'control' || p.id === project.id).map(p => p.dir).join('; ')}. Автоматический перенос не выполняется.`);
+      if (!chat.control) {
+        chat.control = { source, agentId };
+        try { this.storage.saveChat(chat.id); } catch (error) { delete chat.control; throw error; }
+      }
+      if (project.kind !== 'control') {
+        project.kind = 'control';
+        try { this.storage.saveProject(project.id); } catch (error) { delete project.kind; throw error; }
+      }
+      this.changed(chat.id);
+      return this.viewChat(chat);
+    }
+    // Missing catalog entry can also mean an unreadable descriptor. Do not turn
+    // an ambiguous old binding into a second controller or discard its context.
+    const groups = this.catalog.projects.filter(p => p.kind === 'control');
+    if (groups.length > 1) fail('conflict', `Найдено несколько служебных групп управления: ${groups.map(p => p.dir).join('; ')}`);
+    let project = groups[0] ?? this.catalog.projects.find(p => p.id === projectId);
+    const problems = chatId ? this.storage.problems.filter(p => {
+      if (p.missingDescriptor || !['damaged-descriptor', 'unknown-schema', 'duplicate-id'].includes(p.kind)) return false;
+      const relative = project && path.relative(project.dir, p.path);
+      return p.ids?.some(id => id === chatId || id === projectId)
+        || (project && !path.isAbsolute(relative) && relative !== '..' && !relative.startsWith('..' + path.sep))
+        || (!project && samePath(path.dirname(p.path), this.storage.paths.projectsDir));
+    }) : [];
+    if (problems.length) fail('storage-unavailable', `Прежний управляющий чат не найден, но есть непрочитанные папки данных: ${problems.map(p => p.path).join('; ')}. Исправьте их и перезапустите программу; новый чат пока не создаётся.`);
+    if (!project) project = this.storage.createProject({ name: 'Управление программой', paths }, { kind: 'control' });
+    else if (project.kind !== 'control') {
+      project.kind = 'control';
+      try { this.storage.saveProject(project.id); } catch (error) { delete project.kind; throw error; }
+    }
+    chat = await this.storage.createChat({ projectId: project.id, name, agents: this.team([agent]) }, {
+      control: { source, agentId },
+      createStore: (root, id) => ChatLink.create(this.worker ??= new ChatWorker(), root, { chatId: id }),
+    });
+    this.chatRuntime(chat.id).link = await this.openLink(chat);
+    this.changed(chat.id);
+    return this.viewChat(chat);
+  }
+
   saveProject({ id = null, name, paths } = {}) {
     if (!Array.isArray(paths) || !paths.length) fail('invalid', 'a project needs at least one folder');
     const folders = [...new Set(paths.map(p => path.resolve(label(p, 'a folder path', 1000))))];
@@ -291,6 +393,7 @@ class Manager {
     if (missing.length) fail('invalid', `not a folder: ${missing.join(', ')}`, { missing });
     if (id) {
       const current = this.project(id);
+      if (current.kind === 'control') fail('conflict', 'Служебной группой управляет программа. Настройте источник удалённого управления.');
       const changedRoots = current.paths.length !== folders.length || current.paths.some((folder, index) => !samePath(folder, folders[index]));
       if (changedRoots && this.catalog.chats.some(chat => chat.projectId === id && this.chatRuntime(chat.id).state !== 'stopped'))
         fail('conflict', 'Остановите чаты проекта перед изменением его папок. Название можно изменить во время работы.');
@@ -308,7 +411,7 @@ class Manager {
   }
 
   deleteProject(id) {
-    this.project(id);
+    if (this.project(id).kind === 'control') fail('conflict', 'Служебную группу нельзя удалить. Отключите источник управления в его настройках.');
     if (this.catalog.chats.some(chat => chat.projectId === id)) fail('conflict', 'the project still has chats');
     const removed = this.storage.removeProject(id);
     this.changed();
@@ -351,9 +454,9 @@ class Manager {
   }
 
   /** Create a stopped chat with its message store. Starting it is a separate call. */
-  async createChat({ projectId, name, agents } = {}) {
-    this.project(projectId);
-    const chat = await this.storage.createChat({ projectId, name: label(name, 'the chat name'), agents: this.team(agents) },
+  async createChat({ projectId, name, agents, creationOperation } = {}) {
+    if (this.project(projectId).kind === 'control') fail('conflict', 'Чаты в служебной группе создаются только при подключении источника управления.');
+    const chat = await this.storage.createChat({ projectId, name: label(name, 'the chat name'), agents: this.team(agents), creationOperation },
       { createStore: (root, chatId) => ChatLink.create(this.worker ??= new ChatWorker(), root, { chatId }) });
     const link = await this.openLink(chat);
     this.chatRuntime(chat.id).link = link;
@@ -362,6 +465,9 @@ class Manager {
   }
 
   updateChat(id, { name = undefined, agents = undefined, teamRevision = undefined } = {}) {
+    const managed = this.chat(id).control;
+    if (managed && agents !== undefined && (!Array.isArray(agents) || agents.length !== 1 || agents[0]?.id !== managed.agentId))
+      fail('conflict', 'Состав управляющего чата задаёт программа. Можно изменить модель, effort и разрешения управляющего агента.');
     if (agents !== undefined && this.chatRuntime(id).state !== 'stopped') fail('conflict', 'the team can be changed only while the chat is stopped');
     if (agents !== undefined) return this.changeTeam(id, async (chat, runtime, link) => {
       if (teamRevision !== undefined && teamRevision !== (chat.teamRevision ?? 0)) fail('conflict', 'Состав уже изменился в другом окне. Откройте форму заново.');
@@ -412,6 +518,7 @@ class Manager {
   }
 
   addAgent(id, spec) {
+    if (this.chat(id).control) fail('conflict', 'В управляющий чат нельзя добавлять участников.');
     return this.changeTeam(id, async (chat, runtime, link) => {
       if (spec?.coordinator) fail('invalid', 'Новый участник не заменяет координатора');
       const agent = this.team([spec])[0]; agent.coordinator = false;
@@ -440,11 +547,12 @@ class Manager {
   async guests(chatId) {
     const chat = this.chat(chatId), runtime = this.chatRuntime(chatId);
     const link = runtime.link ??= await this.openLink(chat);
-    return { guests: (await link.guests()).filter(row => !row.managed && !chat.agents.some(agent => agent.id === row.id)) };
+    return { guests: (await link.guests()).filter(row => !row.remote && !row.managed && !chat.agents.some(agent => agent.id === row.id)) };
   }
 
   async inviteGuest(chatId, { name } = {}) {
     const chat = this.chat(chatId), runtime = this.chatRuntime(chatId);
+    if (chat.control) fail('conflict', 'Внешние участники подключаются к рабочим чатам, не к управляющим.');
     const link = runtime.link ??= await this.openLink(chat);
     name = label(name, 'имя внешнего участника').normalize('NFC');
     if (name.length > 80 || /[\x00-\x1f\x7f]/.test(name)) fail('invalid', 'Имя должно быть одной строкой до 80 символов.');
@@ -465,7 +573,7 @@ class Manager {
   }
 
   deleteChat(id) {
-    this.chat(id);
+    if (this.chat(id).control) fail('conflict', 'Управляющий чат обслуживает программа. Отключите источник управления в его настройках.');
     if (this.chatRuntime(id).state !== 'stopped' || this.chatRuntime(id).membershipTask) fail('conflict', 'stop the chat and finish changing its team before deleting it');
     const removed = this.storage.removeChat(id);
     this.chatRuntime(id).health?.close();
@@ -705,7 +813,7 @@ class Manager {
     if (attachments.length) attachments = this.attachments(chatId, agentId).resolve(attachments.map(file => file.id));
     const componentContext = this.inputContexts.get(`${chatId}/${agentId}`)?.();
     const supplement = [componentContext?.text, agent.session?.contextPending, live.rosterContext && roster
-      ? `Текущие участники общего чата: ${(roster ?? []).map(p => `${p.name} (${p.id})`).join(', ')}. Актуальный список — ${link.launcher} who.` : null,
+      ? `Текущие участники общего чата: ${(roster ?? []).map(p => `${p.name} (${p.id})`).join(', ')}. Актуальный список — ${link.launcher} who. В --to используй адрес из списка; твой --as остаётся ${agentId}.` : null,
       cards.length ? 'Сведения об участниках (справка, сама по себе не требует ответа):\n' + cards.map(card =>
         `- ${card.name} (${card.participant}): ${card.text}`).join('\n') : null].filter(Boolean).join('\n');
     const sentText = supplement ? `${text}\n\n[agents-chat: состав и контекст]\n${supplement}` : text;

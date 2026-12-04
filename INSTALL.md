@@ -70,7 +70,12 @@ from the machine and locks; do not ask the owner to select dependency versions.
 
 Inspect the destination first. Preserve chats, settings, authorization, foreign
 files and shortcuts. Editor 0.3 data is incompatible with 0.4+: request another
-data location rather than deleting or silently migrating it. Stop this Manager
+data location rather than deleting or silently migrating it. The installer lets
+the program prepare or verify `Editor` before writing anything there, and stops
+without changes if the folder belongs to something else or a newer version.
+A clean 0.8.0 installation that never started left an `Editor` with only its
+installer's `cache/` and `config/` files, which is refused as well: show the
+owner its contents and, with consent, move it aside or use another data path. Stop this Manager
 normally before replacing active components. Closing its window does not stop
 it. If teams are busy and a restart was not authorized, finish preparation and
 arrange the restart time; never stop an unrelated process.
@@ -153,6 +158,10 @@ default to `Telegram/data/results`; another destination needs a specific task.
 `Connect.cmd --logout` revokes this installation's own Telegram session; deleting
 its files alone does not revoke it. Existing foreign integrations are untouched.
 
+Shared chats with another installation are set up later in the GUI under
+**Machines**, only when the owner asks; pairing is Windows-only in this version
+and each installation needs its own Telegram bot. The installer does not pair.
+
 If installation is inside a code repository, ignore that exact directory while
 preserving other ignore rules. Report installed version, paths, shortcuts,
 selected/ready components, actual checks and any concrete remaining login step.
@@ -177,7 +186,7 @@ $Project = '<target project root>'
 $Target = '<exact CLI chat destination supplied by the owner>'
 $PackageDir = Join-Path $Blueprint 'package'
 
-$Receipt = Get-Content (Join-Path $Blueprint 'docs\releases\0.8.0\artifact.json') -Raw | ConvertFrom-Json
+$Receipt = Get-Content (Join-Path $Blueprint 'docs\releases\0.9.2\artifact.json') -Raw | ConvertFrom-Json
 $Archive = Join-Path $Blueprint $Receipt.archive
 if ((Get-FileHash $Archive -Algorithm SHA256).Hash.ToLowerInvariant() -ne $Receipt.sha256) {
     throw 'Package checksum mismatch'
@@ -195,8 +204,8 @@ Choose another extraction folder if `package` already contains work. For offline
 Linux/macOS, from the repository folder (compare the printed SHA-256 with `artifact.json` before extracting):
 
 ```sh
-sha256sum docs/releases/0.8.0/agents-chat-0.8.0.zip  # macOS: shasum -a 256 <archive>
-unzip docs/releases/0.8.0/agents-chat-0.8.0.zip -d package
+sha256sum docs/releases/0.9.2/agents-chat-0.9.2.zip  # macOS: shasum -a 256 <archive>
+unzip docs/releases/0.9.2/agents-chat-0.9.2.zip -d package
 sh package/install.sh --target '<owner-supplied-CLI-chat-path>'
 '<owner-supplied-CLI-chat-path>/chat.sh' init
 ```

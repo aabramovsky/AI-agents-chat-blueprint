@@ -23,4 +23,5 @@ Send completed results to the participants who need them; avoid intermediate sta
 Do not claim that delivered messages prove completed work or that untested platforms are validated.
 
 When modifying an installable payload, use a new package version. The installer deliberately
-rejects different payloads under the same release version.
+rejects different payloads under the same release version. Pack release archives with
+`scripts/package-zip.py`, which stores portable forward-slash entry names.

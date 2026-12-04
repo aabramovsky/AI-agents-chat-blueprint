@@ -28,6 +28,7 @@ const assets = new Map([
   ["/desktop.js", ["desktop.js", "text/javascript; charset=utf-8"]],
   ["/permission-modes.js", ["../permissions.mjs", "text/javascript; charset=utf-8"]],
   ["/attachments.js", ["attachments.js", "text/javascript; charset=utf-8"]],
+  ["/appearance.js", ["appearance.js", "text/javascript; charset=utf-8"]],
   ["/style.css", ["style.css", "text/css; charset=utf-8"]],
   ["/favicon.ico", ["icon.ico", "image/vnd.microsoft.icon"]],
   ["/icon.svg", ["icon.svg", "image/svg+xml"]],
@@ -170,6 +171,17 @@ export async function startServer({
   let cataloguePromise = null;
   const marker = homePaths(home).hostFile;
   const commands = createCommands({ manager, telegram: () => telegramService });
+  // Pairs and links for every state event: the chat's button follows a link changed by the controller or by the
+  // neighbour. Operations and their results (catalogs, plans) stay with machine.status. A failure of the optional
+  // bridge is reported here and never fails the state of local chats.
+  function machinesSummary() {
+    const service = telegramService?.machines;
+    if (!service) return null;
+    try {
+      const { identity = null, peers = [], links = [], error = null } = service.status();
+      return { identity, peers, links, error };
+    } catch (error) { return { identity: null, peers: [], links: [], error: String(error?.message ?? error).slice(0, 300) }; }
+  }
   async function catalog(refresh = false) {
     if (!refresh && catalogue.length) return catalogue;
     if (!cataloguePromise)
@@ -318,11 +330,14 @@ export async function startServer({
           ...manager.snapshot(),
           dataDir: home,
           providers: catalogue,
+          machines: machinesSummary(),
         });
       if (url.pathname === "/api/catalog" && req.method === "GET")
         return json(res, 200, {
           providers: await catalog(url.searchParams.get("refresh") === "1"),
         });
+      if (url.pathname === '/api/settings/appearance' && req.method === 'PATCH')
+        return json(res, 200, { appearance: manager.configureAppearance(await body(req)) });
       if (url.pathname === "/api/discover" && req.method === "POST") {
         await body(req);
         return json(res, 200, { providers: await catalog(true) });

@@ -1,4 +1,4 @@
-// Regression cases found during the independent review of the personal connector.
+// Regression cases of the personal connector.
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { EventEmitter } from 'node:events';

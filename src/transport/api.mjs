@@ -24,7 +24,7 @@ export function createTransport(ctx) {
 }
 
 /** Put one received record into the store. Returns 'accepted' | 'duplicate' | { rejected: reason }. */
-export function importRecord(ctx, record, transportName) {
+export function importRecord(ctx, record, transportName, { bridgeRevision = null } = {}) {
   if (!isReadableId(record.id)) return { rejected: 'invalid id' };
   const parsed = parseMessage(record.bytes);
   const declared = parsed.fields.attachments;
@@ -36,7 +36,7 @@ export function importRecord(ctx, record, transportName) {
   }
   try {
     const result = ctx.store.publish({ id: record.id, bytes: record.bytes, attachments: given.filter(g => declared.some(a => a.name === g.name)),
-      author: parsed.fields.from || 'unknown', committer: `transport-${transportName}`, subject: `${parsed.fields.from || 'unknown'}: ${record.id}` });
+      author: parsed.fields.from || 'unknown', committer: `transport-${transportName}`, subject: `${parsed.fields.from || 'unknown'}: ${record.id}`, bridgeRevision });
     return result.duplicate ? 'duplicate' : 'accepted';
   } catch (error) {
     if (error instanceof StoreError && ['conflict', 'too-large', 'invalid'].includes(error.kind)) return { rejected: error.message, retryable: false };

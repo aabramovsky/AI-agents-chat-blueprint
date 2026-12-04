@@ -46,9 +46,10 @@ export class State {
     renameSync(temporary, file);
   }
 
-  /** Run fn while holding the state lock. Only local file work may happen inside. */
-  withLock(fn) {
-    const lock = path.join(this.stateDir, 'lock.d');
+  /** The ordinary state lock is for short file work; imports use a separate queue. */
+  withLock(fn, name = 'lock.d') {
+    if (!['lock.d', 'bridge-import.d'].includes(name)) throw new StateError('invalid lock name', 'invalid');
+    const lock = path.join(this.stateDir, name);
     const owner = path.join(lock, 'owner.json');
     mkdirSync(this.stateDir, { recursive: true });
     const started = Date.now();
@@ -79,7 +80,10 @@ export class State {
   updateConfig(fn) { return this.withLock(() => { const c = this.config(); const next = fn(c) ?? c; this.writeJson(this.configPath(), next); return next; }); }
 
   // Participant: baseline, read marks, session binding, notification counters.
-  participantPath(id) { return path.join(this.stateDir, 'participants', `${id}.json`); }
+  participantPath(id) {
+    if (typeof id !== 'string' || !/^[a-z0-9][a-z0-9-]{0,31}$/.test(id)) throw new StateError('a local participant id is required', 'invalid');
+    return path.join(this.stateDir, 'participants', `${id}.json`);
+  }
   participant(id) { return this.readJson(this.participantPath(id), null); }
   updateParticipant(id, fn) {
     return this.withLock(() => {
@@ -112,10 +116,11 @@ export class State {
 
   // Outgoing drafts: the exact bytes of a message, kept until it is in the store.
   outgoingDir(id) { return path.join(this.stateDir, 'outgoing', id.replace(/\.md$/, '')); }
-  saveOutgoing(id, bytes, attachments) {
+  saveOutgoing(id, bytes, attachments, bridgeRevision = null) {
     const dir = this.outgoingDir(id);
     mkdirSync(path.join(dir, 'attachments'), { recursive: true });
     for (const a of attachments) writeFileSync(path.join(dir, 'attachments', a.name), a.bytes);
+    this.writeJson(path.join(dir, 'identity.json'), { bridgeRevision });
     const temporary = path.join(dir, 'message.tmp');
     writeFileSync(temporary, bytes);
     renameSync(temporary, path.join(dir, 'message.md'));   // the draft exists once this rename is done
@@ -125,7 +130,7 @@ export class State {
     if (!existsSync(path.join(dir, 'message.md'))) return null;
     let names = [];
     try { names = readdirSync(path.join(dir, 'attachments')); } catch { /* none */ }
-    return { id, bytes: readFileSync(path.join(dir, 'message.md')),
+    return { id, bytes: readFileSync(path.join(dir, 'message.md')), bridgeRevision: this.readJson(path.join(dir, 'identity.json'))?.bridgeRevision ?? null,
       attachments: names.map(name => ({ name, bytes: readFileSync(path.join(dir, 'attachments', name)) })) };
   }
   dropOutgoing(id) { rmSync(this.outgoingDir(id), { recursive: true, force: true }); }

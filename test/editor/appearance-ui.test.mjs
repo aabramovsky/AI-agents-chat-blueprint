@@ -1,0 +1,160 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import { readFileSync, writeFileSync } from 'node:fs';
+import { spawnSync } from 'node:child_process';
+import { fileURLToPath } from 'node:url';
+import { join } from 'node:path';
+import { scratch, cleanup } from '../core/helpers.mjs';
+import { prepareDesktop } from '../../src/editor/native/desktop.mjs';
+
+test('appearance window: actual WebView2 previews, cancels, saves, resets, renames and keeps team/control boundaries', {
+  skip: process.platform !== 'win32' || process.arch !== 'x64', timeout: 90000,
+}, async t => {
+  const root = fileURLToPath(new URL('../../', import.meta.url)), temp = scratch('achat-appearance-ui');
+  t.after(() => cleanup(temp));
+  const executable = await prepareDesktop(temp);
+  const read = file => readFileSync(join(root, file), 'utf8');
+  const moduleSource = (file, names) => `const {${names}} = (()=>{${read('src/editor/' + file).replace(/^import .*;\r?\n/gm, '').replace(/\bexport /g, '')}\nreturn {${names}};})();`;
+  const support = moduleSource('ui/appearance.js', 'DEFAULT_APPEARANCE,COLOR_PRESETS,FONT_OPTIONS,FONT_MIN,FONT_MAX,normalizeAppearance,appearanceColors,applyAppearance,contrast')
+    + moduleSource('ui/attachments.js', 'AttachmentDrafts,attachmentCaption,previewUrl,setAttachmentKey')
+    + moduleSource('permissions.mjs', 'canonicalPermission,permissionOptions') + moduleSource('ui/links.js', 'parseLinks');
+  const app = read('src/editor/ui/app.js').replace(/^import .*;\r?\n/gm, '').replace(/boot\(\);\s*$/, '');
+  const checks = `
+(async()=>{
+ const out={checks:[]};
+ function check(value,message){if(!value)throw new Error(message);out.checks.push(message);}
+ const sleep=ms=>new Promise(r=>setTimeout(r,ms));
+ if(!crypto.randomUUID){let n=0;crypto.randomUUID=()=>String(++n).padStart(8,'0')+'-0000-4000-8000-000000000000';}
+ const control=label=>document.querySelector('[aria-label="'+label+'"]');
+ const click=text=>[...document.querySelectorAll('#editor-dialog button')].find(b=>b.textContent===text).click();
+ const input=(label,value)=>{const n=control(label);n.value=value;n.dispatchEvent(new Event('input',{bubbles:true}));return n;};
+ const d=()=>document.querySelector('#editor-dialog');
+ const settle=async()=>{for(let n=0;n<50&&modalBusy;n++)await sleep(10);};
+ try{
+ const member={id:'lead',name:'Координатор',provider:'codex',model:'test-model',effort:'high',permissions:'full',coordinator:true,state:'idle'};
+ state={appearance:{...DEFAULT_APPEARANCE},projects:[{id:'p1',name:'Проект',paths:['P:/Work']},{id:'pc',kind:'control',name:'Управление программой',paths:[]}],chats:[{id:'c1',projectId:'p1',name:'Чат один',state:'running',agents:[member]},{id:'c2',projectId:'p1',name:'Чат два',state:'stopped',agents:[{...member,state:'stopped'}]},{id:'cc',projectId:'pc',name:'Telegram Control',state:'stopped',control:{source:'telegram',agentId:'lead'},controlConnected:true,agents:[{...member,state:'stopped'}]}],providers:[{id:'codex',available:true,models:[{id:'test-model',efforts:['high']}]}]};
+ const requests=[];let failSettings=false,failRename=false;
+ api=async(path,method,body)=>{requests.push({path,method,body});if(path==='/api/settings/appearance'){
+ if(failSettings)throw new Error('test disk failure'); state.appearance=normalizeAppearance({...state.appearance,...body});return {appearance:state.appearance};}
+ if(path.startsWith('/api/chats/')&&method==='PATCH'){if(failRename)throw new Error('chat folder unavailable');const c=state.chats.find(c=>path==='/api/chats/'+c.id);Object.assign(c,body);return {chat:c};}
+ throw new Error('unexpected '+path);};
+ refresh=async()=>{renderSidebar();renderMain();}; connectEvents=()=>{};
+ selectedProject='p1';selectedChat='c1';selectedAgent='lead';connected=true;renderSidebar();renderMain();
+ check(document.querySelector('.topbar-actions').lastElementChild.getAttribute('aria-label')==='Настройки чата','chat gear is last action');
+ check(control('Настройки чата').textContent==='','gear has no text');
+ const shell=document.querySelector('.app-shell');
+ for(const width of [1280,1024,800,600]){
+ shell.style.width=width+'px';
+ const header=document.querySelector('.topbar'),actions=header.querySelector('.topbar-actions');
+ const h=header.getBoundingClientRect();
+ const buttons=[...actions.children].map(n=>n.getBoundingClientRect());
+ check(!header.querySelector('.breadcrumb')&&buttons.every(r=>r.left>=h.left&&r.right<=h.right+1&&r.bottom<=h.bottom+1),'header has only actions fitting at '+width+' CSS pixels');
+ }
+ shell.style.width='';
+ // Check real flow widths, including an unbroken path, beyond the old 900/960px caps.
+ const log=document.querySelector('.transcript');log.replaceChildren(renderEvent({type:'assistant',text:'P:/'+ 'long-path-'.repeat(300)},member));
+ let previousWidth=0;
+ for(const width of [900,1280,1900]){
+ shell.style.width=width+'px';
+ const message=log.querySelector('.message'),composer=document.querySelector('.composer');
+ const contentWidth=log.clientWidth-parseFloat(getComputedStyle(log).paddingLeft)-parseFloat(getComputedStyle(log).paddingRight);
+ const messageWidth=message.getBoundingClientRect().width;
+ check(Math.abs(messageWidth-contentWidth)<2&&messageWidth>previousWidth&&log.scrollWidth<=log.clientWidth+1,'message fills available width without overflow at '+width);
+ const area=document.querySelector('.composer-area'),style=getComputedStyle(area);
+ check(Math.abs(composer.getBoundingClientRect().width-(area.clientWidth-parseFloat(style.paddingLeft)-parseFloat(style.paddingRight)))<2,'composer fills available width at '+width);
+ previousWidth=messageWidth;
+ }
+ shell.style.width='900px';check(log.querySelector('.message').getBoundingClientRect().width<previousWidth,'message narrows with window');shell.style.width='';
+ const oldInput=document.querySelector('#message-input'); oldInput.value='draft stays'; drafts.set('c1/lead','draft stays');
+ control('Настройки чата').click();
+ check(d().textContent.includes('Этот чат')&&d().textContent.includes('Оформление — для всех чатов'),'scope sections visible');
+ check(control('Название чата').value==='Чат один','name moved to settings');
+ check(control('Автоматический цвет текста').checked,'old preferences default to automatic text');
+ input('Размер шрифта — ползунок','17');control('Шрифт сообщений').value='Georgia';
+ for(const preset of COLOR_PRESETS){
+ control('Цветовая схема: '+preset.name).click();
+ check(control('Код цвета фона').value===preset.backgroundColor&&control('Код цвета текста').value===preset.textColor&&control('Размер шрифта').value==='17'&&control('Шрифт сообщений').value==='Georgia','preset changes only colors: '+preset.name);
+ check(control('Цветовая схема: '+preset.name).getAttribute('aria-pressed')==='true'&&!control('Автоматический цвет текста').checked&&d().querySelector('.appearance-contrast').hidden,'preset selection and contrast: '+preset.name);
+ }
+ input('Код цвета текста',control('Код цвета фона').value);
+ check(!d().querySelector('.appearance-contrast').hidden,'low-contrast manual choice shows warning');
+ control('Автоматический цвет текста').click();check(d().querySelector('.appearance-contrast').hidden,'automatic color restores readability');
+ check([...d().querySelectorAll('button')].find(b=>b.textContent==='Убрать чат из списка').disabled,'running chat cannot be removed');
+ input('Размер шрифта — ползунок','22');
+ check(control('Размер шрифта').value==='22','slider updates number');
+ check(getComputedStyle(d().querySelector('.message-text')).fontSize==='22px','preview follows size');
+ check(getComputedStyle(oldInput).fontSize==='13px','preview does not alter live conversation');
+ input('Код цвета фона','#181c28');check(control('Цвет фона').value==='#181c28','hex updates picker');
+ check(getComputedStyle(d().querySelector('.composer')).backgroundColor==='rgb(24, 28, 40)','preview input shares selected background');
+ click('Отмена'); check(requests.length===0&&state.appearance.fontSize===13,'cancel does not save');
+ control('Настройки чата').click();input('Размер шрифта','20');control('Размер шрифта').dispatchEvent(new FocusEvent('blur'));
+ check(control('Размер шрифта — ползунок').value==='20','number updates slider');
+ input('Название чата','Переименован');input('Код цвета фона','#121722');input('Код цвета текста','#e3d3bd');control('Шрифт сообщений').value='Georgia';control('Шрифт сообщений').dispatchEvent(new Event('change'));
+ click('Сохранить');await settle();
+ check(!d().open&&state.chats[0].name==='Переименован','name and appearance save');
+ check(document.querySelector('#message-input')===oldInput&&oldInput.value==='draft stays','save retains input node and draft');
+ check(getComputedStyle(oldInput).fontSize==='20px'&&getComputedStyle(oldInput).fontFamily.includes('Georgia'),'retained composer receives new style');
+ check(state.appearance.textColor==='#e3d3bd'&&getComputedStyle(oldInput).color==='rgb(227, 211, 189)','custom color reaches retained composer');
+ check(getComputedStyle(document.querySelector('.composer-area')).backgroundColor==='rgb(18, 23, 34)','live input area receives background');
+ const hexRgb=value=>'#'+value.match(/[0-9]+/g).slice(0,3).map(v=>Number(v).toString(16).padStart(2,'0')).join('');
+ const attach=[...document.querySelectorAll('.composer-footer button')].find(b=>b.textContent==='Прикрепить');
+ check(contrast(hexRgb(getComputedStyle(attach).color),state.appearance.backgroundColor)>=4.5,'attach action readable on dark background');
+ check(!getComputedStyle(attach).fontFamily.includes('Georgia')&&!getComputedStyle(document.querySelector('#agent-permissions')).fontFamily.includes('Georgia'),'controls keep system font');
+ const kbdStyle=getComputedStyle(document.querySelector('.composer-hint .kbd'));
+ check(contrast(hexRgb(kbdStyle.color),hexRgb(kbdStyle.backgroundColor))>=4.5,'keyboard hint readable on dark background');
+ const requestsBeforeTeam=requests.length;editChat(state.chats[0]);click('Готово');await settle();check(requests.length===requestsBeforeTeam,'running team has no empty save request');
+ selectedChat='c2';selectedAgent='lead';renderMain();
+ check(getComputedStyle(document.querySelector('#message-input')).fontSize==='20px','second chat shares preferences');
+ editChat(state.chats[1]);check(!d().textContent.includes('Название чата')&&!d().textContent.includes('Убрать чат из списка'),'existing team form is only team');d().close();
+ editChat(null,'p1');check(d().textContent.includes('Название чата'),'new team form still asks for name');d().close();
+ control('Настройки чата').click();click('Default');
+ check(control('Размер шрифта').value==='13'&&control('Код цвета фона').value==='#ffffff'&&control('Шрифт сообщений').value==='default','Default restores all draft fields');
+ check(state.appearance.fontSize===20,'Default waits for save');click('Сохранить');await settle();
+ check(JSON.stringify(state.appearance)===JSON.stringify(DEFAULT_APPEARANCE),'Default saves full defaults');
+ control('Настройки чата').click();input('Код цвета текста','#bad');click('Сохранить');await settle();
+ check(d().open&&control('Код цвета текста').getAttribute('aria-invalid')==='true','invalid manual text color cannot be saved');click('Отмена');
+ control('Настройки чата').click();input('Название чата','Частичный успех');input('Размер шрифта — ползунок','18');failSettings=true;click('Сохранить');await settle();
+ check(d().open&&!document.querySelector('#dialog-form-error').hidden&&control('Шрифт сообщений').getAttribute('aria-invalid')==='true','disk error keeps editable form with visible error');
+ check(state.chats[1].name==='Частичный успех'&&state.appearance.fontSize===13,'partial failure does not pretend appearance saved');
+ failSettings=false;click('Сохранить');await settle();check(!d().open&&state.appearance.fontSize===18,'retry saves remaining change');
+ const renames=requests.filter(r=>r.path==='/api/chats/c2');check(renames.length===1,'retry does not repeat successful rename');
+ control('Настройки чата').click();input('Название чата','Новая попытка');input('Размер шрифта — ползунок','21');failRename=true;click('Сохранить');await settle();
+ check(d().open&&control('Название чата').getAttribute('aria-invalid')==='true'&&d().textContent.includes('Оформление сохранено для всех чатов.'),'failed rename reports successful global save');
+ check(state.appearance.fontSize===21&&getComputedStyle(document.querySelector('#message-input')).fontSize==='21px','failed local operation does not block shared style');
+ const appearanceWrites=requests.filter(r=>r.path==='/api/settings/appearance').length;failRename=false;click('Сохранить');await settle();
+ check(!d().open&&requests.filter(r=>r.path==='/api/settings/appearance').length===appearanceWrites,'retry does not repeat successful appearance save');
+ selectedProject='pc';selectedChat='cc';selectedAgent='lead';renderMain();control('Настройки чата').click();
+ check(!control('Название чата')&&!d().textContent.includes('Убрать чат из списка'),'control settings offer no local operations');
+ check(d().textContent.includes('Оформление — для всех чатов'),'control can change shared appearance');d().close();
+ selectedProject='p1';selectedChat=null;renderMain();check(document.querySelector('.topbar-actions').lastElementChild.getAttribute('aria-label')==='Настройки проекта','project gear same right-hand position');
+ check(!document.querySelector('.topbar .breadcrumb'),'project header does not repeat sidebar name');
+ control('Настройки проекта').click();check(d().textContent.includes('Название проекта')&&!d().textContent.includes('Оформление — для всех чатов'),'project gear opens project settings');d().close();
+ selectedChat='c2';selectedAgent='lead';renderMain();control('Настройки чата').click();
+ input('Размер шрифта','999');control('Размер шрифта').dispatchEvent(new FocusEvent('blur'));check(control('Размер шрифта').value==='24','size clamps on blur');
+ input('Код цвета фона','#bad');click('Сохранить');await settle();check(d().open&&control('Код цвета фона').getAttribute('aria-invalid')==='true','invalid color remains visible and unsaved');
+ input('Код цвета фона','#202635');input('Размер шрифта — ползунок','16');
+ out.screenshot='appearance.png';
+ }catch(error){out.error=String(error.stack);}
+ window.__result=JSON.stringify(out);document.title='done';
+})();`;
+  let html = read('src/editor/ui/index.html').replace('<script type="module" src="/app.js"></script>', '')
+    .replace('<link rel="stylesheet" href="/style.css" />', '<style>' + read('src/editor/ui/style.css') + '</style>')
+    .replace('</body>', '<script>' + support + app + checks + '</script></body>');
+  writeFileSync(join(temp, 'page.html'), html);
+  // Reuse the native test host's off-screen, non-activating WebView setup.
+  let ps = read('test/editor/fixtures/composer.ps1');
+  const a = ps.indexOf('$app = '), b = ps.indexOf('$form = ', a);
+  ps = ps.slice(0, a) + "$html = [IO.File]::ReadAllText((Join-Path $Scratch 'page.html'))\n" + ps.slice(b);
+  ps = ps.replace('Drawing.Size(800, 600)', 'Drawing.Size(1280, 1000)');
+  ps = ps.replace('  $result = $view.CoreWebView2.ExecuteScriptAsync', `  $png = [IO.File]::Create((Join-Path $Scratch 'appearance.png'))
+  try { Wait-Task ($view.CoreWebView2.CapturePreviewAsync([Microsoft.Web.WebView2.Core.CoreWebView2CapturePreviewImageFormat]::Png, $png)) } finally { $png.Dispose() }
+  $result = $view.CoreWebView2.ExecuteScriptAsync`);
+  writeFileSync(join(temp, 'probe.ps1'), '\uFEFF' + ps);
+  const result = spawnSync('powershell.exe', ['-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', join(temp, 'probe.ps1'), '-Root', root, '-Scratch', temp, '-Executable', executable], {
+    windowsHide: true, encoding: 'utf8', timeout: 70000, env: { ...process.env, TEMP: temp, TMP: temp },
+  });
+  assert.equal(result.status, 0, result.stderr || String(result.error));
+  const out = JSON.parse(result.stdout); assert.equal(out.error, undefined, JSON.stringify(out));
+  assert.ok(out.checks.length >= 25, JSON.stringify(out));
+  if (process.env.ACHAT_TEST_KEEP) console.log(JSON.stringify({ temp, ...out }));
+});

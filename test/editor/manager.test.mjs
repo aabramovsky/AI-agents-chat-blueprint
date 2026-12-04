@@ -170,7 +170,7 @@ test('validation: ids, coordinator, provider, folders, and what a running chat r
   await s.manager.stopChat(chat.id);
   s.manager.deleteChat(chat.id);
   s.manager.deleteProject(project.id);
-  assert.deepEqual(s.manager.snapshot(), { schema: 1, projects: [], chats: [], problems: [] });
+  assert.deepEqual(s.manager.snapshot(), { schema: 1, appearance: { fontFamily: 'default', fontSize: 13, backgroundColor: '#ffffff', textColor: 'auto' }, projects: [], chats: [], problems: [] });
 });
 
 test('discovery lists the provider with its models and remembers the executable', async t => {
@@ -277,7 +277,7 @@ test('starting a chat opens the sessions, sends the entry prompt and journals th
 
   // The standing instructions name the folders, the team and the chat commands.
   const text = s.manager.chatRuntime(chat.id).link.instructions({ project, chat: s.manager.chat(chat.id), agent: s.manager.chat(chat.id).agents[1] });
-  for (const part of [...s.folders.map(p => path.resolve(p)), 'AGENTS.md', 'lead — Координатор, координатор', 'worker — Исполнитель (это ты)', 'send --as worker', 'Координатор команды — lead']) {
+  for (const part of [...s.folders.map(p => path.resolve(p)), 'AGENTS.md', 'lead — Координатор, координатор', 'worker — Исполнитель (это ты; --as worker)', 'send --as worker', 'Координатор команды — lead']) {
     assert.ok(text.includes(part), `instructions lack: ${part}`);
   }
 });

@@ -1,8 +1,121 @@
 # Validation and supported environments
 
+## 0.9.2 neutral texts
+
+Current package: [0.9.2 receipt and SHA-256](releases/0.9.2/artifact.json),
+117 payload files, 686602 bytes. It is the 0.9.1 program with neutral examples
+and input hints, a neutral name for a newly created control agent and the
+pairing trust warning in the packaged editor guide. Compared with 0.9.1, the
+payload changes guide text, two input hints, the initial name of a new control
+agent, three source header comments, the version and the release notes. An
+existing control chat keeps its participant name and session when it is
+prepared again; a test covers both cases. All payload hashes matched the source
+commit, the package manifest, the archive by its raw entry names, Windows
+`Expand-Archive` and standard `unzip` under WSL.
+
+The 0.9.2 public source tree passed **385 tests: 384 passed, 0 failed, 1 skipped**
+on Windows x64 / Node 24.22.3; the skip is the optional legacy-chat corpus. The
+run includes the Telegram component's Python suite and installer on their pinned
+runtime and a clean installation that starts the Manager through its launcher.
+The whole suite also ran under Ubuntu 22.04 WSL2 with portable Node 24.22.3 and
+the system Git 2.34.1: 385 tests, 362 passed, 6 failed, 17 skipped. All six
+failures are store merges through Git, which need `git merge-tree --write-tree`
+from Git 2.38, the version the installer requires; the skips are Windows-only
+checks and optional runtimes. This is a compatibility check, not Linux support.
+The public archive installed through the CI steps on Windows and, extracted with
+standard `unzip`, through `install.sh` under WSL; both delivered an inline
+question, and `doctor` under WSL reported only the old Git. A clean desktop
+installation from it started through Explorer in 1.4 s and stopped through its
+API.
+
+## 0.9.1 shared chats between installations
+
+The 0.9.1 package, 117 payload files and 686669 bytes, was not published;
+0.9.2 replaces it. All payload hashes matched the source, the package manifest,
+the archive by its raw entry names, Windows `Expand-Archive`, standard `unzip`
+under WSL, a fresh installation and the upgraded working installation. The code
+and the archive passed independent review.
+
+Focused checks on Windows x64 / Node 24.22.3, December 2026:
+
+- From a clean source export, core, transport, adapters, membership, machines
+  and Telegram: **186 passed, 0 failed, 1 skipped** (optional legacy corpus).
+- The same export under Ubuntu 22.04 WSL2 with portable Node 24.22.3:
+  machines and Telegram **99 passed, 0 failed, 2 skipped** (Windows DPAPI and
+  WebView2). The end-to-end test of two Manager/worker pairs passed. WSL used a
+  test secret store and Git 2.34.1, below the installer's Git >=2.38; this is a
+  compatibility check, not Linux support.
+- Records, recovery, ordering and the machine service with two Managers, fake
+  Telegram and fake models: 13/13, including byte-identical records, separate
+  old histories, one mirror per request, pause/backlog/resume and a lost first
+  handshake reply. Registry and Telegram service: 23/23. A concurrent writer race
+  at the store: 2/2. WebView2 checks of Machines, linking, cancellation and
+  recovery: 44.
+
+Live check: two separate processes on one Windows computer and network, each
+with its own Manager, worker, store, DPAPI secrets and temporary Telegram bot;
+fake models. All **11 steps passed** in 117 s. Accepting an invitation twice
+gave one pair and activation one conversation. Text reached the other store in
+about 2.4 s in both directions, also after restarts; a 64 KiB attachment in about
+4.8 s, with identical message and attachment bytes. Nothing was delivered during
+a 15 s pause; three records from both sides arrived about 10 s after resuming.
+An ordinary restart and a crash with restart kept positions and history, and a
+message sent to a stopped peer arrived after it started. All ten messages and
+twenty copies matched byte for byte; each bot had at most one `getUpdates` in
+flight and no 409 conflict occurred. The temporary bots and test data were
+removed afterwards.
+
+The 0.9.0 candidate was not released: its clean installation was refused at the
+first start, because the installer and launcher wrote into `Editor` before the
+program prepared it. The 0.8.0 installer writes in the same order, so a clean
+0.8.0 installation meets the same refusal. In 0.9.1 the installer runs the
+program's preparation first and the launcher writes nothing there. A test
+installs the real package, starts the Manager through `Start Editor.cmd`, stops
+it, and checks that foreign folders stay untouched, an unmodified earlier
+launcher is replaced and a modified one is kept: 2/2. A clean installation
+opened the native window when started through Explorer.
+
+The archive stores forward slashes in its raw entry names, so standard `unzip`
+extracts it; it is packed by `scripts/package-zip.py` (3/3 tests, including a
+race with an archive created by another process).
+
+Upgrading the working installation stopped and resumed three idle teams and
+preserved eight native session bindings, the earlier journal records and the
+appearance settings. Telegram came back online and the local speech self-test
+passed on GPU. The Machines window opens; no links were created there because a
+second machine was not yet available.
+
+The 0.9.1 public source tree passed **385 tests: 384 passed, 0 failed, 1 skipped** on
+Windows x64 / Node 24.22.3; the skip is the optional legacy-chat corpus. This run
+includes the Telegram component's Python suite and installer on their pinned
+runtime and a clean installation that starts the Manager through its launcher.
+Under Ubuntu 22.04 WSL2 with Node 24.22.3, the
+machine, Telegram, speech, packaging, appearance, control-group and manager tests
+passed: 163 tests, 161 passed, 0 failed, 2 Windows-only skips. The 0.9.1 archive installed
+through the CI steps on Windows and, extracted with standard `unzip`, through
+`install.sh` under WSL; both delivered an inline question. A clean desktop
+installation from it started through Explorer and stopped through its API.
+
+Not established: two computers in different networks, pairing on Linux or macOS
+(there is no key store for them yet), the 16 MiB transfer limit, long offline
+periods, load, and the bridge with real models.
+
+## Features included since 0.8.0
+
+0.8.1 and 0.8.2 made the control project a managed group: listed first and
+highlighted, hidden without a control source, refusing manual chats and
+participants in the GUI, HTTP API and control CLI. Checked with focused tests
+(66/66 after the last change), independent probes and 12 WebView2 scenarios;
+quota exhaustion was simulated with a test provider. 0.8.3–0.8.5 added the
+settings gear and shared appearance: focused suites 37/37 and 8/8, 66 WebView2
+checks of settings and widths, automatic text color on 4096 backgrounds and all
+five presets. Saving appearance after a downgrade to 0.8.4 drops the newer text
+color field; chat data is unaffected. These intermediate packages were local and
+are not published; 0.9.1 and 0.9.2 contain their changes.
+
 ## 0.8.0 bundled Telegram and portable installation
 
-Current package: [0.8.0 receipt and SHA-256](releases/0.8.0/artifact.json).
+Package: [0.8.0 receipt and SHA-256](releases/0.8.0/artifact.json).
 3 December 2026, Windows x64 / Node 24.22.3: **300 passed, 0 failed, 1 skipped**
 with concurrency limited to four. The skip is the optional external legacy-chat
 corpus. This run includes the component wrapper's 80 Python checks on its pinned
@@ -13,7 +126,8 @@ were independently reviewed; all 109 payload hashes
 matched source, archive, fresh installation and the upgraded working installation.
 
 A clean install into a Unicode path worked without system Node, Python, uv or an
-external Telegram plugin. Local runtime repair and synthetic speech warmup passed
+external Telegram plugin. A later analysis found that the first start of a clean
+0.8.0 installation is refused; see the 0.9.1 section above. Local runtime repair and synthetic speech warmup passed
 on GPU. An earlier unbounded test run was stopped after two recovery timeouts;
 those tests passed separately and in the bounded full run. The stopped run is
 not counted as successful acceptance.

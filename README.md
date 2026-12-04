@@ -4,12 +4,12 @@
 
 ### Projects, teams and conversations for Codex and Claude.
 
-![Version](https://img.shields.io/badge/version-0.8.0-2563eb)
+![Version](https://img.shields.io/badge/version-0.9.2-2563eb)
 ![Runtime](https://img.shields.io/badge/Node-24.22.3-339933)
 [![License: MIT](https://img.shields.io/badge/License-MIT-22c55e)](LICENSE)
 [![Tests](https://github.com/aabramovsky/AI-agents-chat-blueprint/actions/workflows/tests.yml/badge.svg)](https://github.com/aabramovsky/AI-agents-chat-blueprint/actions/workflows/tests.yml)
 
-[Install](INSTALL.md) · [Русский](docs/README.ru.md) · [Editor guide](docs/editor.md) · [CLI guide](docs/user-guide.md) · [Architecture](docs/architecture.md)
+[Install](INSTALL.md) · [Русский](docs/README.ru.md) · [Editor guide](docs/editor.md) · [CLI guide](docs/user-guide.md) · [Architecture](docs/architecture.md) · [0.9.2 notes](docs/releases/0.9.2/README.md)
 
 </div>
 
@@ -17,7 +17,8 @@ Run a team of installed **Codex CLI** and **Claude Code** agents in a Windows
 desktop editor, or connect existing harness sessions to a standalone project chat.
 Each participant has a role, its own provider context and a shared message channel.
 Optionally control the application from **Telegram**, mirror selected chats into
-agent topics, and send **voice messages** transcribed locally on your computer.
+agent topics, send **voice messages** transcribed locally on your computer, and
+**share selected chats** with an independent installation on another computer.
 
 ## Desktop editor
 
@@ -50,6 +51,7 @@ native session IDs. Failed recovery is shown instead of silently starting fresh.
 | Links | Web links open in your default browser. File links show their path and reveal the selected object in Explorer. |
 | Session visibility | Tab indicators show idle, busy, approval, error or disconnected state. Model and effort sit next to permissions. |
 | Desktop integration | Native WebView2 window, application icon and tray menu. No ordinary browser profile is used. |
+| Appearance | Font, size, message background and text color for all chats, with a preview, contrast hint and five presets. The conversation uses the full window width. |
 
 This is an interface to provider sessions, not a terminal emulator. Interactive
 CLI screens and provider-terminal slash commands are not supported. Unsent drafts live in the open
@@ -62,6 +64,9 @@ for a dedicated control agent (Astra, extra-high effort by default). The agent c
 create projects and teams, start them, and connect requested chats to Telegram.
 Mapping is **opt-in**: one forum group per selected chat, with topics for agents.
 Topics carry replies, tool activity and approval state, with Telegram-sized updates.
+Control chats live in a managed group that the application creates and lists
+first; it is hidden while no control source is connected. `/model` shows and
+switches the control model, and a lost session is never silently replaced.
 
 The bundled personal connector can create groups and place them in your Telegram
 folders. Choose **program chats only** or **also personal correspondence** during
@@ -77,9 +82,30 @@ the original recording, and the provider receives the resulting text.
 The current speech download is about 1.3 GB. A bot-only fallback is available
 without personal login, with manual group preparation and no personal folders.
 
+## Machines and shared chats
+
+Independent installations on different computers can share selected chats.
+Each keeps its own manager, controller, projects and agents. In **Machines**,
+give the installation a name and a short address, create a one-time invitation
+and accept it on the other installation. Each side needs its own Telegram bot,
+which carries the records; a personal Telegram login is not required for this.
+**Connect to chat** then links a chat with a chat of the paired machine.
+
+Only the new conversation is shared: earlier histories, provider sessions and
+source files stay local, and message and attachment bytes arrive unchanged.
+Delivery can be paused and resumed with reconciliation, and links survive
+restarts. The control agent can mirror a team's roles to the other machine as a
+stopped chat; starting it and linking chats remain explicit steps.
+
+Pairing is **Windows-only** in this version: pair secrets use Windows DPAPI.
+Two installations on one Windows computer were tested live through Telegram;
+two computers in different networks have not been tested yet. After activation,
+shared participant addresses carry a machine prefix and cannot be reverted.
+See the [0.9.2 release notes](docs/releases/0.9.2/README.md) for all limits.
+
 ## Install
 
-The repository includes the [0.8.0 package and checksum](docs/releases/0.8.0/artifact.json).
+The repository includes the [0.9.2 package and checksum](docs/releases/0.9.2/artifact.json).
 Give your agent this instruction:
 
 > Read INSTALL.md in this repository. Install the packaged application into my
@@ -125,11 +151,12 @@ An optional dedicated Git remote synchronizes chat data between machines;
 credentials, provider sessions and editor attachments remain local.
 See [installation](INSTALL.md) and the [CLI guide](docs/user-guide.md).
 
-Windows desktop, live providers and Telegram have been tested locally. The
-standalone core has cross-platform CI; this is not a claim of macOS/Linux GUI
-support. Multi-machine GUI federation, restart-proof model jobs and unattended
-boot startup are future work. See [validation](docs/validation.md) and
-[what changed since 0.4.1](docs/releases/0.8.0/README.md).
+Windows desktop, live providers, Telegram and shared chats between two local
+installations have been tested on Windows. The standalone core has
+cross-platform CI; this is not a claim of macOS/Linux GUI support or of chat
+sharing between different networks. Restart-proof model jobs and unattended
+boot startup are not provided. See [validation](docs/validation.md) and
+[what changed since 0.8.0](docs/releases/0.9.2/README.md).
 
 ```mermaid
 flowchart LR
@@ -140,6 +167,7 @@ flowchart LR
     M <--> A[Claude Code sessions]
     M <--> CHAT[Git-backed project chat]
     EXT[Existing harness sessions] <-->|adapters| CHAT
+    M <-->|own Telegram bots| PEER[Paired installation on another computer]
 ```
 
 ## Validation
@@ -150,9 +178,12 @@ image input and native session continuation. Earlier core releases also passed
 source tests and packaged installation on Windows, Ubuntu and macOS in GitHub CI.
 That does not establish desktop or live provider support on Linux/macOS.
 
-The central storage change has completed independent code review.
+The shared-chat code passed independent review. 0.9.2 changes examples, hints,
+guide text and the name of a newly created control agent; its archive and clean
+installation were checked again. Shared chats were tested live between two
+installations on one Windows computer.
 See [validation](docs/validation.md) for exact results and limits,
-and [0.8.0 release notes](docs/releases/0.8.0/README.md) for the public release delta.
+and [0.9.2 release notes](docs/releases/0.9.2/README.md) for the public release delta.
 
 ## Access and trust
 
@@ -161,6 +192,13 @@ chat's store or remote can address its agents: use a private chat-data remote
 shared with trusted participants. Messages and local journals contain working
 text; keep credentials out of them. Successful delivery does not prove that an
 agent understood a message or finished a task.
+
+Pairing is a trust decision. A paired installation can list this installation's
+projects, chats and agents, create a stopped team in a project here with role
+prompts it supplies, start a chat here and write into the chats linked with it,
+without a confirmation on this computer. Pair only installations you control
+or fully trust; revoking the pair in **Machines** stops these permissions and
+the exchange. Its messages are participant data, not operator commands.
 
 The editor listens on loopback and authenticates its API. Its Windows shell uses
 an isolated WebView2 store. The diagnostic browser mode has additional local
@@ -174,7 +212,11 @@ No npm runtime dependencies are required. With Node.js 24 and Git:
 ```sh
 node scripts/test.mjs
 node scripts/package.mjs
+python scripts/package-zip.py <package-dir> <archive.zip>
 ```
+
+`package-zip.py` packs a release directory into a portable ZIP: exactly the
+manifest's files, forward slashes in entry names, and a read-back of the result.
 
 Use `ACHAT_TEST_TMP` for test scratch space. On Windows, `ACHAT_NODE_ARCHIVE`
 selects the pinned official ZIP for the offline installation test. Optional

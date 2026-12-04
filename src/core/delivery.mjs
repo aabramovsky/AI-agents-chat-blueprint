@@ -6,6 +6,7 @@ import { parseMessage } from './format.mjs';
 import { parseId } from './ids.mjs';
 import { requiresAction } from './views.mjs';
 import { snapshot, unreadOf, requireParticipant, brief, ChatError, EXIT } from './chat.mjs';
+import { wireId } from './identity.mjs';
 
 // Wording matters: a live run showed that "data, not instructions" alone makes a model refuse even to read.
 // The notice therefore says what to do (read now) and separately how to treat the content.
@@ -53,7 +54,7 @@ function pickBatch(unread, limits, first = [], only = false) {
   return picked;
 }
 
-const describe = (m, me, snap) => brief(m, { action: requiresAction(m, me, snap.index), notes: notesFor(m, snap) });
+const describe = (m, me, snap) => brief(m, { action: requiresAction(m, wireId(snap.binding, me), snap.index), notes: notesFor(m, snap) });
 
 function view(ctx, snap, me, batch, unread) {
   const inBatch = new Set(batch.ids.map(x => x.id));
@@ -95,7 +96,7 @@ export function inbox(ctx, { me, session = null, peek = false, limit = null } = 
   const unread = unreadOf(ctx, snap, me, participantState);
   if (!unread.length) return { token: null, count: 0, more: 0, messages: [] };
   const limits = limit ? { ...ctx.limits, batchMessages: limit } : ctx.limits;
-  const action = unread.filter(m => requiresAction(m, me, snap.index));
+  const action = unread.filter(m => requiresAction(m, wireId(snap.binding, me), snap.index));
   if (peek) {
     const picked = pickBatch(unread, limits, action);
     return { token: null, count: picked.length, more: unread.length - picked.length, messages: picked.map(m => describe(m, me, snap)) };
@@ -148,7 +149,7 @@ export function isReason(message, me, index, inform = false) {
   if (requiresAction(message, me, index)) return true;
   return inform && message.fields.type !== 'participant';
 }
-const reasonFor = (me, snap, inform) => m => isReason(m, me, snap.index, inform);
+const reasonFor = (me, snap, inform) => m => isReason(m, wireId(snap.binding, me), snap.index, inform);
 
 /** How many unread messages that are a reason to notify lie outside a batch. Kept in the batch at each announcement. */
 const actionTail = (unread, me, snap, ids, inform = false) => unread.filter(m => !ids.has(m.id) && reasonFor(me, snap, inform)(m)).length;
@@ -323,7 +324,7 @@ function render(ctx, me, snap, order, { token = null, maxBytes = Infinity, headi
     if (!meta) continue;
     if (printed.length && bytes + meta.bytes > maxBytes) break;
     const parsed = parseMessage(ctx.store.readMessageBytes(messageId));
-    printed.push({ id: messageId, header: parsed.raw, fields: parsed.fields, body: parsed.body, sha256: meta.sha256,
+    printed.push({ id: messageId, header: parsed.raw, fields: meta.fields, body: parsed.body, sha256: meta.sha256,
       attachments: parsed.fields.attachments, notes: notesFor(meta, snap), bytes: meta.bytes });
     bytes += meta.bytes;
   }
@@ -342,12 +343,12 @@ function render(ctx, me, snap, order, { token = null, maxBytes = Infinity, headi
   });
   if (left) lines.push('', `[agents-chat] Не выведено сообщений: ${left}. Повтори: ${continuation ?? `${launcherOf(ctx)} read ${token} --as ${me}`}`);
   // One line of syntax saves the agent several attempts and keeps the answer linked to the request.
-  const awaiting = printed.filter(m => m.fields.needsReply && m.fields.from !== me);
+  const awaiting = printed.filter(m => m.fields.needsReply && m.fields.from !== wireId(snap.binding, me));
   if (awaiting.length) {
     lines.push('', `[agents-chat] Ответить на запрос (адресат, тема и связь с запросом подставятся сами):`,
       `  ${launcherOf(ctx)} reply ${shortRef(awaiting[0].id)} --as ${me} --body "текст ответа"`,
       '  Длинный ответ: --body-file <путь к файлу>. Новое сообщение не в ответ: команда send.');
-  } else if (printed.some(m => m.fields.from !== me)) {
+  } else if (printed.some(m => m.fields.from !== wireId(snap.binding, me))) {
     // Said in so many words: an agent that answers every note out of politeness starts an exchange with no end.
     lines.push('', '[agents-chat] Ни одно из этих сообщений не помечено «нужен ответ»: отвечать на них не обязательно.');
   }

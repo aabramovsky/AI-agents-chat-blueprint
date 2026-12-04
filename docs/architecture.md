@@ -97,8 +97,12 @@ Updates install beside the previous version; rollback selects that previous rele
 See the [full specification](specification.md) and [adapter contract](adapters-and-installation.md)
 for implementation details, the [user guide](user-guide.md) for commands, and [validation](validation.md) for
 tested platforms and concrete limitations. The Git transport interface is available
-for future implementations. Telegram is supported by the application layer;
-Discord and multi-machine GUI federation are not implemented.
+for future implementations. Telegram is supported by the application layer, and
+independent installations can share chats through it, as described
+[below](#connecting-independent-installations); Discord is not implemented.
+`scripts/package-zip.py` packs the release directory into the archive kept in
+`docs/releases`: only the manifest's files, forward slashes in entry names, and
+a read-back of raw names and bytes.
 
 ## Desktop editor and session manager
 
@@ -183,3 +187,44 @@ Voice input is downloaded, decoded and transcribed locally by the optional
 Whisper/VAD bundle, then passed as text through the ordinary delivery path.
 Speech binaries, models, caches and temporary files live under the installation.
 The current native shell, personal connector and speech installation target Windows.
+
+The control project is a managed group. The application creates its control
+chats when a control source connects; manual chats, participants and guests are
+refused there by the GUI, HTTP API and control CLI alike. Model changes and the
+recovery of a lost control session are explicit owner commands.
+
+## Connecting independent installations
+
+Each installation keeps its own Manager, controller, projects, teams and stores;
+there is no primary Manager, and stopping a link does not stop local sessions.
+A machine has a display name, a short permanent address and an internal
+installation ID. Pairing uses a one-time invitation valid for 24 hours; pair
+secrets are protected with Windows DPAPI, so pairing is Windows-only for now.
+
+A link joins one local chat of each installation into one conversation. Linking
+projects remembers local correspondences but neither links every chat nor
+connects controllers. History before the link stays local and unchanged. After
+activation, every new inter-agent record is transferred with its bytes intact;
+participants get flat shared IDs with a machine prefix, such as
+`mac-coordinator`, while each local session binding is kept. A model receives
+only the messages addressed to it; transfer, membership announcements and
+retries are not model turns. Transcripts and native sessions are not copied.
+
+The first transport is Telegram: each installation uses its own bot, and the
+existing bridge routes verified frames from the paired machine to the machine
+service without a second `getUpdates` poller for the same bot. Each
+installation sends its own records from an outgoing queue over its chat store;
+gaps are reconciled against the originating installation. A packet is accepted
+only for its installation, participant and conversation, and the text of an
+inter-agent message never becomes an operator command by itself.
+
+Operations and links are saved atomically under `Editor/state/machines`;
+machine and pair settings live in the configuration, and incoming positions in
+each chat's local state. Changing operations are idempotent: a repeat returns
+the saved result, and an unknown outcome after a crash is reported rather than
+repeated for the owner. A conflict stops delivery of that chat only. If the
+bridge state cannot be written, only the bridge stops until the application is
+restarted; local chats continue. The GUI and the controller use the same
+`machine.*` and `bridge.*` commands, implemented in `src/editor/machines/`.
+Two installations on one Windows computer were verified through Telegram; two
+computers in different networks are a separate, pending acceptance.

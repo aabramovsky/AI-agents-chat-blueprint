@@ -80,7 +80,9 @@ test('desktop installer stores everything below explicit Unicode root, keeps pre
   result = install([]); assert.equal(result.status, 0, result.stderr + result.stdout);
   assert.equal(JSON.parse(readFileSync(preferences)).telegramAccess, 'personal');
   const launcher = join(target, 'Start Editor.ps1');
-  assert.match(readFileSync(launcher, 'utf8'), /cache\/temp/);
+  // The launcher writes nothing into Editor; the program makes its temporary folder after preparing the data folder.
+  assert.match(readFileSync(launcher, 'utf8'), /managed launcher v2/);
+  assert.doesNotMatch(readFileSync(launcher, 'utf8'), /CreateDirectory|cache\/temp/);
   writeFileSync(launcher, 'foreign script');
   result = install([]); assert.notEqual(result.status, 0);
   assert.equal(readFileSync(launcher, 'utf8'), 'foreign script');

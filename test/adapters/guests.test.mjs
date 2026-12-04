@@ -16,7 +16,7 @@ function fixture(t) {
 }
 test('Claude guest connect/resume never asks for or installs project hooks, preserves inform, and reconnects with its name', async t => {
   const { root, ctx } = fixture(t), deps = { env: { CLAUDE_CODE_SESSION_ID: 'external' } };
-  const name = `Фейбл O'Neil "$x"`;
+  const name = `Агент 1 O'Neil "$x"`;
   const result = await connect({ chat: root, as: 'guest', harness: 'claude', guest: true, inform: true, 'name-base64': Buffer.from(name).toString('base64'), project: root }, deps);
   assert.equal(who(ctx).find(p => p.id === 'guest').name, name);
   assert.equal(result.nextStep, undefined); assert.equal(result.instructions, null);

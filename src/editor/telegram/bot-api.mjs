@@ -6,6 +6,7 @@
 //   const api = createBotApi({ token });
 //   await api.call('getMe')                          → the `result` of the answer
 //   await api.call('getUpdates', { timeout: 25 }, { timeoutMs: 35000, signal })
+//   await api.sendDocument({ chat_id, caption }, { name, bytes }, { timeoutMs, signal })   multipart upload
 //
 // Errors are TelegramError with `kind`:
 //   unauthorized  the token is not accepted (401, 404)
@@ -35,7 +36,25 @@ export function createBotApi({ token, apiBase = 'https://api.telegram.org', fetc
   const base = `${root}/bot${token}/`;
   const clean = text => String(text ?? '').split(token).join('[token]');
 
-  async function call(method, params = {}, { timeoutMs = 20000, signal = null } = {}) {
+  const call = (method, params = {}, options = {}) =>
+    request(method, { headers: { 'content-type': 'application/json' }, body: JSON.stringify(params) }, options);
+
+  /**
+   * sendDocument with the file in a multipart body. `file`: { name, bytes, type }. Other parameters are sent as
+   * form fields, objects as JSON. Errors are the same as those of call(); the bytes are never reported.
+   */
+  async function sendDocument(params = {}, { name, bytes, type = 'application/octet-stream' } = {}, { timeoutMs = 120000, signal = null } = {}) {
+    if (typeof name !== 'string' || !name || !(bytes instanceof Uint8Array)) throw new Error('sendDocument needs a file name and bytes');
+    const form = new FormData();
+    for (const [key, value] of Object.entries(params)) {
+      if (value === undefined || value === null) continue;
+      form.append(key, typeof value === 'object' ? JSON.stringify(value) : String(value));
+    }
+    form.append('document', new Blob([bytes], { type }), name);
+    return request('sendDocument', { body: form }, { timeoutMs, signal });
+  }
+
+  async function request(method, init, { timeoutMs = 20000, signal = null } = {}) {
     if (!/^[A-Za-z]+$/.test(method)) throw new Error('invalid Bot API method name');
     const controller = new AbortController();
     const abort = () => controller.abort();
@@ -43,9 +62,7 @@ export function createBotApi({ token, apiBase = 'https://api.telegram.org', fetc
     if (signal) { if (signal.aborted) abort(); else signal.addEventListener('abort', abort, { once: true }); }
     let response, body;
     try {
-      response = await fetchImpl(base + method, {
-        method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify(params), signal: controller.signal,
-      });
+      response = await fetchImpl(base + method, { method: 'POST', ...init, signal: controller.signal });
       body = await response.text();
     } catch (error) {
       // The cause of a failed fetch names the host at most; the address with the token is never copied.
@@ -96,5 +113,5 @@ export function createBotApi({ token, apiBase = 'https://api.telegram.org', fetc
     } finally { controller.abort(); clearTimeout(timer); signal?.removeEventListener('abort', abort); }
   }
 
-  return { call, downloadFile };
+  return { call, sendDocument, downloadFile };
 }

@@ -3,6 +3,18 @@
 import { EditorError } from './storage.mjs';
 
 export const COMMANDS = [
+  ['machine.status', {}, 'Местная машина, соседи, связи чатов и результаты операций'],
+  ['machine.configure', { address: 'win', displayName: 'Рабочий Windows' }, 'Задать адрес и название; адрес фиксируется при первом соединении'],
+  ['machine.invite', {}, 'Создать одноразовое приглашение другой установки (24 часа); передать только владельцу'],
+  ['machine.accept', { invitation: 'achat-invite:...' }, 'Подключить независимую установку по приглашению'],
+  ['machine.revoke', { pairId: 'uuid' }, 'Отозвать доверие машине и приостановить доставку её чатов'],
+  ['machine.remote', { pairId: 'uuid', operation: 'catalog', args: {} }, 'Запросить каталог соседа; результат по operationId в machine.status. Также capabilities, project.bind, team.start'],
+  ['bridge.link', { pairId: 'uuid', chatId: 'local-chat', remoteChatId: 'remote-chat' }, 'Соединить выбранные чаты с этого момента, сохранив прежние истории локальными. После активации общие адреса остаются: возврата к коротким адресам пока нет'],
+  ['bridge.pause', { chatId: 'local-chat' }, 'Приостановить доставку; новые общие сообщения ждут отправки'],
+  ['bridge.resume', { chatId: 'local-chat' }, 'Возобновить доставку сохранённой очереди'],
+  ['bridge.cancel', { chatId: 'local-chat' }, 'Отменить подготовку до начала активации; после активации доступна только пауза'],
+  ['bridge.mirror.plan', { pairId: 'uuid', chatId: 'local-chat', remoteProjectId: 'remote-project' }, 'Проверить состав/роли на другой машине; недоступные модели/effort требуют выбора владельца'],
+  ['bridge.mirror.apply', { pairId: 'uuid', chatId: 'local-chat', remoteProjectId: 'remote-project', operationId: 'uuid' }, 'Создать согласованную остановленную команду; agents задаёт явные замены. Не переносит историю/сессии/исходники'],
   ['status', {}, 'Проекты, чаты, участники и состояние'],
   ['environment', {}, 'Установленные провайдеры, модели и effort'],
   ['project.save', { name: 'Проект', paths: ['P:/Projects/example'] }, 'Создать проект; с id — изменить'],
@@ -16,6 +28,7 @@ export const COMMANDS = [
   ['agent.start', { chatId: 'chat-id', agentId: 'expert' }, 'Запустить отдельного участника'],
   ['agent.input', { chatId: 'chat-id', agentId: 'coordinator', text: 'Задача', whenBusy: 'queue' }, 'Сообщение владельца; queue ждёт конца текущего хода'],
   ['agent.interrupt', { chatId: 'chat-id', agentId: 'coordinator' }, 'Прервать ход участника'],
+  ['agent.recover', { chatId: 'chat-id', agentId: 'coordinator' }, 'Явно начать новую сессию участника, который требует восстановления; чат должен быть запущен'],
   ['agent.permissions', { chatId: 'chat-id', agentId: 'coordinator', permissions: 'full' }, 'Переключить поддерживаемый режим разрешений'],
   ['agent.approval', { chatId: 'chat-id', agentId: 'coordinator', approvalId: 'id', decision: 'allow' }, 'Ответить на существующий запрос allow/deny'],
   ['agent.history', { chatId: 'chat-id', agentId: 'coordinator', tail: 20 }, 'Последние события вкладки'],
@@ -46,6 +59,11 @@ export function createCommands({ manager, telegram = () => null } = {}) {
     const { operation, args = {} } = request;
     if (!object(args)) invalid('args должен быть объектом');
     if (operation === 'help') return { commands: COMMANDS.map(([operation, example, description]) => ({ operation, example, description })) };
+    if (typeof operation === 'string' && /^(machine|bridge)\./.test(operation)) {
+      const machines = telegram()?.machines;
+      if (!machines) throw new EditorError('not-running', 'Межмашинная связь недоступна');
+      return machines.execute(operation, args, origin);
+    }
     switch (operation) {
       case 'status': return manager.snapshot();
       case 'environment': return { providers: await manager.discover() };
@@ -64,6 +82,7 @@ export function createCommands({ manager, telegram = () => null } = {}) {
       case 'agent.start': return { chat: await manager.startMember(id(args, 'chatId'), id(args, 'agentId')) };
       case 'agent.input': return manager.sendInput(id(args, 'chatId'), id(args, 'agentId'), { ...args, origin });
       case 'agent.interrupt': await manager.interrupt(id(args, 'chatId'), id(args, 'agentId')); return { ok: true };
+      case 'agent.recover': return { chat: await manager.recover(id(args, 'chatId'), id(args, 'agentId')) };
       case 'agent.permissions': return { chat: await manager.setPermissions(id(args, 'chatId'), id(args, 'agentId'), { permissions: args.permissions }) };
       case 'agent.approval': await manager.resolveApproval(id(args, 'chatId'), id(args, 'agentId'), id(args, 'approvalId'), { decision: args.decision }); return { ok: true };
       case 'agent.history': return manager.history(id(args, 'chatId'), id(args, 'agentId'), { tail: Math.min(200, Math.max(1, Number(args.tail) || 20)), limit: 200 });

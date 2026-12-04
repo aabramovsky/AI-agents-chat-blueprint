@@ -5,7 +5,7 @@ import { scratch, cleanup } from './helpers.mjs';
 
 test('participant names are Unicode display labels, independent of delivery IDs and role text', t => {
   const root = scratch('names'); t.after(() => cleanup(root));
-  const ctx = initChat(root), name = 'Фейбл «ревью» "A" $x';
+  const ctx = initChat(root), name = 'Агент 1 «ревью» "A" $x';
   join(ctx, { me: 'peer-1', session: 'outside', name, roleText: 'Review the architecture' });
   assert.equal(who(ctx)[0].name, name);
   assert.equal(who(ctx)[0].id, 'peer-1');
