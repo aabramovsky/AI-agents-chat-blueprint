@@ -12,6 +12,13 @@ of any particular hosted model. Desktop support is scoped to Windows.
 Historical source snapshots, local provider binaries and private message
 corpora are optional test inputs and are excluded from the repository.
 
+Automatic takeover after a crash requires proof that the previous writer
+has exited in the same process domain. Windows and Linux can provide this
+information. On macOS, or when identification is unavailable, a remaining
+owner marker blocks restart pending offline inspection. Tests exercise
+this refusal before setting aside only the marker of their own exited child
+in a disposable fixture. They then verify the recovered data.
+
 ## 0.9.2 neutral texts
 
 Historical package: [0.9.2 receipt and SHA-256](releases/0.9.2/artifact.json),

@@ -12,6 +12,7 @@ import { StorageHealth } from '../../src/editor/storage-health.mjs';
 import { journalPaths } from '../../src/editor/journal-parts.mjs';
 import { classifyHome, homePaths, PATH_BUDGET, writeJsonFile } from '../../src/editor/layout.mjs';
 import { scratch, cleanup } from '../core/helpers.mjs';
+import { inspectExitedFixture } from '../core/offline-fixture.mjs';
 
 const worker = fileURLToPath(new URL('./journal-fault-worker.mjs', import.meta.url));
 const at = '2026-12-13T14:00:00.000Z';
@@ -196,6 +197,7 @@ for (const [stage, marker, guard, saved] of [
     const h = homePaths(f.home);
     assert.deepEqual([json(h.storageFile).schema, json(h.guardFile).targetLayout], [marker, guard]);
     assert.equal(existsSync(journalPaths(first.file).index), false);
+    inspectExitedFixture(h.lockDir, child.pid, () => f.open(), { code: 'conflict' });
     const storage = f.open();
     assert.equal(storage.rootId, rootId);
     const recovered = storage.journal(f.chat.id, 'a');

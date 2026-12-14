@@ -10,6 +10,7 @@ import { Storage } from '../../src/editor/storage.mjs';
 import { classifyHome, prepareHome, homePaths, acquireLock, lockOwner, LAYOUT } from '../../src/editor/layout.mjs';
 import { processDomain } from '../../src/core/process-domain.mjs';
 import { scratch, cleanup } from '../core/helpers.mjs';
+import { inspectExitedFixture } from '../core/offline-fixture.mjs';
 
 const CONTENDER = fileURLToPath(new URL('./lock-contender.mjs', import.meta.url));
 const HOST = os.hostname();
@@ -182,9 +183,10 @@ test('lock: of several processes that start together on a new directory exactly 
 
   // The owner is alive: this process is refused as well.
   assert.throws(() => new Storage(dir).open(), error => error.code === 'conflict' && error.details.pid === holders[0].child.pid);
-  // The owner ends without releasing. Its lock is stale and is taken over.
+  // Reap all contenders before attempting recovery.
   for (const c of contenders) c.child.stdin.end();
   await Promise.all(contenders.map(c => c.exited));
+  inspectExitedFixture(homePaths(dir).lockDir, holders[0].child.pid, () => new Storage(dir).open(), { code: 'conflict' });
   const storage = new Storage(dir).open();
   assert.equal(lockOwner(path.join(dir, 'run', 'manager.lock')).pid, process.pid);
   assert.equal(readdirSync(path.join(dir, 'run', 'manager.lock')).length, 1, 'the lock names one owner');

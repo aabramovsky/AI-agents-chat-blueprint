@@ -9,6 +9,7 @@ import { writeAtomic } from '../../src/core/atomic-file.mjs';
 import { initChat, openChat, join, send, snapshot, unreadOf } from '../../src/core/chat.mjs';
 import { read } from '../../src/core/delivery.mjs';
 import { scratch, cleanup } from './helpers.mjs';
+import { inspectExitedFixture } from './offline-fixture.mjs';
 
 const worker = fileURLToPath(new URL('./checkpoint-writer.mjs', import.meta.url));
 function setup(t) {
@@ -43,6 +44,8 @@ for (const point of ['after-temp-flush', 'after-checkpoint', 'after-primary']) {
     const { dir, file } = setup(t);
     const result = crash(dir, point); assert.equal(result.status, 73, result.stderr);
     const fresh = new State(dir);
+    inspectExitedFixture(path.join(fresh.stateDir, 'lock.d'), result.pid,
+      () => fresh.acquireLock('lock.d', { waitMs: 0 }), { kind: 'busy' });
     const found = fresh.participant('alice');
     assert.equal(!!found.read.completed, point !== 'after-temp-flush');
     assert.equal(found.baseline, 'b'.repeat(40));

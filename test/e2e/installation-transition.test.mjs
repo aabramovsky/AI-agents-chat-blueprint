@@ -14,6 +14,7 @@ import { directConversationFiles, publishRouteFile } from '../../src/editor/mana
 import { selectionPath, transitionPath } from '../../src/editor/installation-context.mjs';
 import { openManager } from '../../src/editor/manager.mjs';
 import { scratch, cleanup } from '../core/helpers.mjs';
+import { inspectExitedFixture } from '../core/offline-fixture.mjs';
 
 const base = fileURLToPath(new URL('../..', import.meta.url));
 const releaseWorker = fileURLToPath(new URL('./installation-release-worker.mjs', import.meta.url));
@@ -373,6 +374,7 @@ test('finalize-editor retains its published identity and reports a failed home r
   assert.equal(identity.editorRootId, json(homePaths(f.home).storageFile).rootId);
   assert.throws(() => f.finish(pending), /directory is in use/);
   await attempt.finish();
+  inspectExitedFixture(lock, attempt.child.pid, () => f.finish(pending), /directory is in use/);
   assert.equal(f.finish(pending).editorStatus, 'bound');
   assert.deepEqual(f.select(), identity);
   assert.equal(existsSync(lock), false);
