@@ -9,7 +9,7 @@
 import { mkdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { randomUUID } from 'node:crypto';
 import path from 'node:path';
-import { PERMISSIONS, DriverError } from './contract.mjs';
+import { PERMISSIONS, DriverError, IdleBoundary } from './contract.mjs';
 import { attachmentText } from './inputs.mjs';
 
 const CANCEL = Symbol('cancelled');
@@ -33,6 +33,7 @@ class FakeSession {
     this.emit = emit; this.step = step; this.options = options;
     this.sessions = registry(options.dataDir);
     this.turn = null; this.turns = 0; this.items = 0; this.closed = false; this.waiting = new Map();
+    this.idle = new IdleBoundary(() => this.isIdle());
     this.ready = new Promise((resolve, reject) => setTimeout(() => {
       const model = MODELS.find(m => m.id === options.model);
       if (!model) return reject(new DriverError('start-failed', `unknown model: ${options.model}`));
@@ -50,11 +51,31 @@ class FakeSession {
     this.ready.catch(() => {});
   }
 
-  send(text, attachments = []) {
+  send(text, attachments = [], { trace } = {}) {
     text = attachmentText(text, attachments);
     if (this.closed) return;
-    if (this.turn) { this.turn.extra.push(text); this.release(); return; }
-    this.run(text);
+    const observation = trace?.attempt(this.turn ? 'steer' : 'turn');
+    if (this.turn) { this.turn.extra.push(text); this.release(); }
+    else this.run(text);
+    observation?.report('accepted', trace.current());
+  }
+
+  async sendTracked(text, attachments, options) {
+    if (this.closed) return { status: 'cancelled' };
+    this.send(text, attachments, options);
+    return { status: 'accepted', threadId: this.id, turnId: this.turn?.id };
+  }
+
+  isIdle() { return Boolean(this.id && !this.closed && !this.turn); }
+
+  waitForIdle(signal) { return this.idle.wait(signal); }
+
+  currentModelSettings() { return { model: this.options.model, effort: this.options.effort ?? null }; }
+
+  async setModelSettings(pair, { beforeControl }) {
+    beforeControl();
+    Object.assign(this.options, pair);
+    return { ...pair, observedModel: `fake-${pair.model}-1` };
   }
 
   async setPermissions(mode) {
@@ -82,6 +103,7 @@ class FakeSession {
     }
     this.turn = null;
     if (!this.closed) this.emit('turn-completed', { turnId: turn.id, ...outcome });
+    this.idle.changed();
   }
 
   pause(ms) {
@@ -181,6 +203,11 @@ export function fakeDriver({ step = 15 } = {}) {
       return { ok: true, error: null, executable: 'fake', version: '1', permissions: PERMISSIONS, models: MODELS };
     },
     open(options, emit) { dataDirs.add(options.dataDir); return new FakeSession(options, emit, step); },
+    async deleteSession({ dataDir, binding }) {
+      const sessions = registry(dataDir);
+      sessions.drop(binding.id);
+      return !sessions.get(binding.id);
+    },
     forget(sessionId) { for (const dir of dataDirs) registry(dir).drop(sessionId); },
   };
 }

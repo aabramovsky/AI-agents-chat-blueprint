@@ -4,8 +4,12 @@ import { existsSync, mkdirSync, readFileSync } from 'node:fs';
 import { join, resolve, relative, isAbsolute } from 'node:path';
 import { createInterface } from 'node:readline';
 import { nativeEnvironment } from '../native-env.mjs';
+import { describedText, programText } from '../layout.mjs';
 
-const failure = (code, message) => Object.assign(new Error(message), { code });
+/** A failure of the connector link: `code` as before, canonical Russian message and its catalog descriptor. */
+const failure = (code, key) => { const { text, i18n } = programText(key); return Object.assign(new Error(text), { code, i18n }); };
+/** A damaged installation of the connector: the older English text stays for diagnostics. */
+const damaged = (text, key) => Object.assign(new Error(text), { i18n: describedText(text, key).i18n });
 
 export function createConnectorClient({ root, launch = spawn, timeoutMs = 120000 } = {}) {
   root = resolve(root);
@@ -13,11 +17,11 @@ export function createConnectorClient({ root, launch = spawn, timeoutMs = 120000
   const pending = new Map();
   function component() {
     const info = JSON.parse(readFileSync(join(root, 'app', 'component.json'), 'utf8'));
-    if (info.protocol !== 1) throw new Error('unsupported protocol');
+    if (info.protocol !== 1) throw damaged('unsupported protocol', 'errors.connector.protocol');
     const files = {};
     for (const key of ['python', 'helper', 'connect']) {
       const file = resolve(root, info[key]), local = relative(root, file);
-      if (!local || local.startsWith('..') || isAbsolute(local) || !existsSync(file)) throw new Error('invalid component path');
+      if (!local || local.startsWith('..') || isAbsolute(local) || !existsSync(file)) throw damaged('invalid component path', 'errors.connector.componentPath');
       files[key] = file;
     }
     return files;
@@ -27,11 +31,11 @@ export function createConnectorClient({ root, launch = spawn, timeoutMs = 120000
     pending.clear();
   }
   function start() {
-    if (stopping) throw failure('not-running', 'Коннектор Telegram завершает предыдущий процесс. Повторите после остановки.');
+    if (stopping) throw failure('not-running', 'errors.connector.stopping');
     if (child) return child;
     let files;
     try { files = component(); }
-    catch { throw Object.assign(failure('not-installed', 'Сначала установите или восстановите компонент Telegram по INSTALL.md.'), { definite: true }); }
+    catch { throw Object.assign(failure('not-installed', 'errors.connector.notInstalled'), { definite: true }); }
     const cache = join(root, 'cache'); mkdirSync(cache, { recursive: true });
     const process = launch(files.python, ['-B', '-u', files.helper, '--root', root], {
       cwd: root, windowsHide: true, shell: false, stdio: ['pipe', 'pipe', 'pipe'],
@@ -51,13 +55,16 @@ export function createConnectorClient({ root, launch = spawn, timeoutMs = 120000
       let response;
       try { response = JSON.parse(line); } catch { void stop(); return; }
       if (response.event === 'fatal') {
-        rejectPending(failure(response.code || 'connector', response.holder === 'login' ? 'Сейчас открыт локальный вход Telegram. Завершите его перед обращением.' : 'Эта Telegram-сессия уже используется другим процессом коннектора.'));
+        rejectPending(failure(response.code || 'connector', response.holder === 'login' ? 'errors.connector.loginOpen' : 'errors.connector.sessionBusy'));
         return;
       }
       const request = pending.get(response.id);
       if (!request) return;
       pending.delete(response.id); clearTimeout(request.timer);
-      if (response.error) request.reject(Object.assign(failure(response.error.code || 'connector', response.error.message || 'Ошибка коннектора Telegram.'), {
+      // The connector's own message is foreign text and stays as it is; only the missing one is the program's.
+      if (response.error) request.reject(Object.assign(response.error.message
+        ? Object.assign(new Error(response.error.message), { code: response.error.code || 'connector' })
+        : failure(response.error.code || 'connector', 'errors.connector.failed'), {
         ...(response.error.retryAfter != null ? { retryAfter: response.error.retryAfter } : {}),
         ...(response.error.unknownOutcome ? { unknownOutcome: true } : {}),
         ...(Array.isArray(response.error.candidates) ? { candidates: response.error.candidates } : {}),
@@ -66,22 +73,22 @@ export function createConnectorClient({ root, launch = spawn, timeoutMs = 120000
     });
     process.stderr.resume(); // Never echo arbitrary Python/library/credential diagnostics.
     process.stdin.on('error', () => {});
-    process.on('error', () => rejectPending(failure('not-running', 'Не удалось запустить коннектор Telegram.')));
+    process.on('error', () => rejectPending(failure('not-running', 'errors.connector.startFailed')));
     process.on('close', () => {
       reader.close();
       if (child === process) child = null;
-      rejectPending(failure('connector-lost', 'Коннектор Telegram завершился. Результат начатой записи неизвестен; проверьте его перед повтором. Фоновые задания не возобновляются.'));
+      rejectPending(failure('connector-lost', 'errors.connector.lost'));
     });
     return process;
   }
   async function call(method, args = {}) {
     const frame = JSON.stringify({ id: serial + 1, method, args }) + '\n';
-    if (Buffer.byteLength(frame) > 1024 * 1024) throw failure('invalid', 'Запрос Telegram слишком велик. Передайте данные файлом.');
+    if (Buffer.byteLength(frame) > 1024 * 1024) throw failure('invalid', 'errors.connector.tooLarge');
     const process = start(), id = ++serial;
     return new Promise((resolveRequest, reject) => {
       const timer = setTimeout(() => {
         pending.delete(id);
-        reject(Object.assign(failure('timeout', 'Telegram не ответил вовремя. Операция могла выполниться; проверьте результат перед повтором. Другие запросы и задания продолжаются.'), { unknownOutcome: true }));
+        reject(Object.assign(failure('timeout', 'errors.connector.timeout'), { unknownOutcome: true }));
       }, timeoutMs);
       pending.set(id, { resolve: resolveRequest, reject, timer });
       process.stdin.write(frame, error => {
@@ -93,7 +100,7 @@ export function createConnectorClient({ root, launch = spawn, timeoutMs = 120000
     if (stopping) return stopping;
     const process = child;
     if (!process) return Promise.resolve();
-    rejectPending(failure('connector-stopped', 'Коннектор остановлен. Уже отправленная операция могла выполниться; автоматического повтора нет.'));
+    rejectPending(failure('connector-stopped', 'errors.connector.stopped'));
     stopping = new Promise(resolveStop => {
       const timer = setTimeout(() => process.kill(), 5000);
       process.once('close', () => { clearTimeout(timer); resolveStop(); });
@@ -103,7 +110,7 @@ export function createConnectorClient({ root, launch = spawn, timeoutMs = 120000
   }
   return { call, stop, connectFile: () => {
     try { return component().connect; }
-    catch { throw failure('not-installed', 'Сначала установите или восстановите компонент Telegram по INSTALL.md.'); }
+    catch { throw failure('not-installed', 'errors.connector.notInstalled'); }
   }, status: () => {
     let installed = false;
     try { component(); installed = true; } catch { /* absent or incomplete optional component */ }

@@ -3,26 +3,32 @@
 //   use-tool   a command that asks for approval unless the policy is `never`
 //   slow       the turn lasts about a second       no-steer   turn/steer is refused during this turn
 //   ask-user   a request this client does not support
-// Every message received is appended to the file named by STANDIN_LOG.
-import { appendFileSync } from 'node:fs';
+// STANDIN_LOG records requests. STANDIN_OUTPUT_LOG optionally records replies and notifications.
+import { appendFileSync, existsSync } from 'node:fs';
 import { createInterface } from 'node:readline';
+import path from 'node:path';
 
 const args = process.argv.slice(2);
 if (args.includes('--version')) { console.log('codex-cli 9.9.9'); process.exit(0); }
 if (args[0] !== 'app-server') { console.error('unsupported'); process.exit(2); }
 
-const out = value => process.stdout.write(`${JSON.stringify(value)}\n`);
+const out = value => {
+  const line = `${JSON.stringify(value)}\n`;
+  if (process.env.STANDIN_OUTPUT_LOG) appendFileSync(process.env.STANDIN_OUTPUT_LOG, line);
+  return process.stdout.write(line);
+};
 const notify = (method, params) => out({ method, params });
 const sleep = ms => new Promise(resolve => setTimeout(resolve, ms));
+async function waitForGate(file) { while (file && !existsSync(file)) await sleep(10); }
 let thread = null, policy = 'never', turns = 0, active = null, nextRequest = 100;
 let settings = {};
 const startSettings = params => {
   policy = params.approvalPolicy ?? 'never';
-  settings = { approvalPolicy: policy, approvalsReviewer: params.approvalsReviewer ?? 'user',
+  settings = { model: params.model, effort: null, approvalPolicy: policy, approvalsReviewer: params.approvalsReviewer ?? 'user',
     sandboxPolicy: { type: params.sandbox === 'danger-full-access' ? 'dangerFullAccess' : 'workspaceWrite' } };
   return { thread: { id: thread }, model: params.model, ...settings, sandbox: settings.sandboxPolicy, cwd: params.cwd };
 };
-const answers = new Map();
+const answers = new Map(), steerGates = new Set();
 const ask = (method, params) => new Promise(resolve => { const id = nextRequest++; answers.set(id, resolve); out({ id, method, params }); });
 
 async function turn(text, id) {
@@ -55,10 +61,25 @@ async function turn(text, id) {
     notify('item/completed', { item: { type: 'reasoning', id: `think-${id}`, summary: [], content: [] }, ...common });
     notify('item/completed', { item: { type: 'agentMessage', id: message, text: answer, phase: 'final_answer' }, ...common });
   }
+  if (text.includes('hold-result')) await waitForGate(process.env.STANDIN_RESULT_GATE);
+  if (text.includes('measure-usage')) {
+    const counts = n => ({ inputTokens: 100 * n, cachedInputTokens: 60 * n, outputTokens: 10 * n, reasoningOutputTokens: 4 * n });
+    const sample = (n, identity = common) => notify('thread/tokenUsage/updated',
+      { ...identity, tokenUsage: { total: counts(n), last: counts(1), modelContextWindow: n === 32 ? 500 : 1000 } });
+    sample(10, { ...common, turnId: 'old' });
+    sample(11);
+    sample(11);
+    notify('item/completed', { ...common, item: { type: 'contextCompaction' } });
+    sample(12);
+    sample(32, { ...common, threadId: 'other' });
+  }
+  if (text.includes('hold-replayed-turn')) await waitForGate(process.env.STANDIN_REPLAY_TURN_GATE);
   active = null;
   notify('thread/status/changed', { threadId: thread, status: { type: 'idle' } });
-  notify('turn/completed', { threadId: thread, turn: { id, status: state.interrupted ? 'interrupted' : text.includes('fail') ? 'failed' : 'completed',
-    error: text.includes('fail') ? { message: 'model refused' } : null } });
+  const modelError = text.includes('model-missing');
+  const failed = modelError || text.includes('fail');
+  notify('turn/completed', { threadId: thread, turn: { id, status: state.interrupted ? 'interrupted' : failed ? 'failed' : 'completed',
+    error: modelError ? { message: 'model not found', codexErrorInfo: 'modelNotFound' } : failed ? { message: 'model refused' } : null } });
 }
 
 const text = params => params.input?.[0]?.text ?? '';
@@ -78,9 +99,13 @@ createInterface({ input: process.stdin }).on('line', line => {
   switch (method) {
     case 'initialize': return reply({ userAgent: 'stand-in' });
     case 'initialized': return;
+    case 'account/rateLimits/read': return reply({ rateLimits: { limitId: 'codex',
+      primary: { usedPercent: 24, windowDurationMins: 10080, resetsAt: 1800000000 } } });
     case 'model/list': return reply({ nextCursor: null, data: [
       { id: 'large', model: 'standin-large', displayName: 'Stand-in Large', hidden: false, isDefault: true, defaultReasoningEffort: 'low',
         supportedReasoningEfforts: [{ reasoningEffort: 'low', description: '' }, { reasoningEffort: 'high', description: '' }] },
+      ...(process.env.STANDIN_MODEL_TEST ? [{ id: 'fast', model: 'standin-fast', displayName: 'Stand-in Fast',
+        hidden: false, isDefault: false, defaultReasoningEffort: 'high', supportedReasoningEfforts: [{ reasoningEffort: 'high', description: '' }] }] : []),
       { id: 'secret', model: 'standin-hidden', displayName: 'Hidden', hidden: true, isDefault: false, supportedReasoningEfforts: [] }] });
     case 'thread/start':
       thread = 'thread-1'; policy = params.approvalPolicy ?? 'never';
@@ -91,24 +116,75 @@ createInterface({ input: process.stdin }).on('line', line => {
       return reply(startSettings(params));
     case 'thread/settings/update':
       if (process.env.STANDIN_NO_SETTINGS) return refuse('unknown method: thread/settings/update');
-      setTimeout(() => {
-        settings = { approvalPolicy: params.approvalPolicy, approvalsReviewer: params.approvalsReviewer, sandboxPolicy: params.sandboxPolicy };
+      setTimeout(async () => {
+        if (!params.model) await waitForGate(process.env.STANDIN_PERMISSION_GATE);
+        const { threadId, ...next } = params;
+        settings = { ...settings, ...next };
         policy = settings.approvalPolicy;
-        notify('thread/settings/updated', { threadId: thread, threadSettings: settings });
-        reply({});
+        if (process.env.STANDIN_SETTINGS_ACK_FIRST) reply({});
+        if (!process.env.STANDIN_NO_SETTINGS_EVENT) notify('thread/settings/updated', { threadId: thread, threadSettings: settings });
+        if (!process.env.STANDIN_SETTINGS_ACK_FIRST) reply({});
       }, Number(process.env.STANDIN_SETTINGS_DELAY ?? 0));
       return;
+    case 'thread/read':
+      return reply({ thread: { id: process.env.STANDIN_READ_WRONG_ID ? 'wrong' : thread,
+        model: settings.model, ...(process.env.STANDIN_READ_MISSING_EFFORT ? {} : { reasoningEffort: settings.effort }) } });
     case 'turn/start': {
-      if (text(params).includes('refuse-turn')) return refuse('the model is not available');
-      const turnId = `turn-${++turns}`;
-      reply({ turn: { id: turnId, status: 'inProgress' } });
-      turn(text(params), turnId);
+      const input = text(params);
+      if (input.includes('refuse-turn')) return refuse('the model is not available');
+      const accept = async () => {
+        if (input.includes('gated-start')) await waitForGate(process.env.STANDIN_START_GATE);
+        if (input.includes('reject-start')) return refuse('invalid start request');
+        const turnId = `turn-${++turns}`;
+        const ack = () => reply(input.includes('missing-start-id') ? {} : { turn: { id: input.includes('bad-start-id') ? 'wrong-turn' : turnId, status: 'inProgress' } });
+        if (input.includes('complete-before-ack')) {
+          await turn(input, turnId);
+          await waitForGate(process.env.STANDIN_ACK_GATE);
+          ack();
+        } else if (input.includes('started-before-ack')) {
+          const completion = turn(input, turnId);
+          await waitForGate(process.env.STANDIN_ACK_GATE);
+          ack();
+          await completion;
+        } else {
+          ack();
+          if (input.includes('gated-start')) await waitForGate(process.env.STANDIN_ACK_GATE);
+          await turn(input, turnId);
+        }
+      };
+      void accept();
       return;
     }
-    case 'turn/steer':
-      if (!active || active.id !== params.expectedTurnId || active.refuseSteer) return refuse('no active turn to steer');
-      active.steered.push(text(params));
-      return reply({ turnId: active.id });
+    case 'turn/steer': {
+      const gate = text(params).match(/\back-steer-([a-z]+)\b/);
+      if (gate && process.env.STANDIN_STEER_REPLY_DIR && !steerGates.has(gate[1])) {
+        steerGates.add(gate[1]);
+        const accepted = active?.id === params.expectedTurnId && !active.refuseSteer && !text(params).includes('reject-steer');
+        if (accepted) active.steered.push(text(params));
+        void waitForGate(path.join(process.env.STANDIN_STEER_REPLY_DIR, gate[1])).then(() => {
+          if (!accepted) return refuse('no active turn to steer');
+          return reply({ turnId: text(params).includes('bad-steer-id') ? 'wrong-turn' : params.expectedTurnId });
+        });
+        return;
+      }
+      const steer = () => {
+        if (!active || active.id !== params.expectedTurnId || active.refuseSteer) {
+          if (process.env.STANDIN_STEER_GATE) {
+            void waitForGate(process.env.STANDIN_STEER_GATE).then(() => refuse('no active turn to steer'));
+            return;
+          }
+          if (process.env.STANDIN_STEER_DELAY) return setTimeout(() => refuse('no active turn to steer'), Number(process.env.STANDIN_STEER_DELAY));
+          return refuse('no active turn to steer');
+        }
+        active.steered.push(text(params));
+        return reply({ turnId: active.id });
+      };
+      if (gate?.[1] === 'second' && process.env.STANDIN_REPLAY_STEER_GATE) {
+        void waitForGate(process.env.STANDIN_REPLAY_STEER_GATE).then(steer);
+        return;
+      }
+      return steer();
+    }
     case 'turn/interrupt':
       if (active) active.interrupted = true;
       for (const [request, waiting] of answers) { answers.delete(request); waiting({ decision: 'cancel' }); }

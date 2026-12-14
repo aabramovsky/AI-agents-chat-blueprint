@@ -4,53 +4,83 @@
     <meta charset="utf-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1" />
     <meta name="color-scheme" content="light dark" />
-    <title>Agents Chat — редактор чатов</title>
+    <title data-i18n="ui.app.title">Agents Chat — редактор чатов</title>
     <link rel="icon" href="/favicon.ico" />
     <link rel="stylesheet" href="/style.css" />
     <script type="module" src="/app.js"></script>
   </head>
   <body>
     <div id="app" class="app-shell">
-      <aside class="sidebar" aria-label="Проекты и чаты">
-        <a class="brand" href="#" id="home-link">
-          <img class="brand-mark" src="/icon.svg" alt="" aria-hidden="true" />
-          <span>Agents Chat<small>Рабочее пространство</small></span>
-        </a>
-        <div class="sidebar-heading">
-          <span>ПРОЕКТЫ</span
-          ><button
-            class="icon-button"
-            id="new-project"
-            aria-label="Создать проект"
-            title="Создать проект"
-          >
-            +
+      <aside class="sidebar" id="sidebar" aria-label="Проекты и чаты" data-i18n-aria-label="ui.sidebar.label">
+        <div class="sidebar-header">
+          <a class="brand" href="#" id="home-link">
+            <img class="brand-mark" src="/icon.svg" alt="" aria-hidden="true" />
+            <span>Agents Chat<small data-i18n="ui.sidebar.workspace">Рабочее пространство</small></span>
+          </a>
+          <button type="button" class="icon-button sidebar-toggle" id="sidebar-toggle" aria-controls="sidebar-content"
+            aria-expanded="true" data-i18n-aria-label="ui.sidebar.collapse" aria-label="Свернуть боковую панель"
+            data-i18n-title="ui.sidebar.collapse" title="Свернуть боковую панель">
+            <span aria-hidden="true"></span>
           </button>
         </div>
-        <nav
-          id="project-list"
-          class="project-list"
-          aria-label="Список проектов"
-        ></nav>
-        <div class="sidebar-bottom">
-          <button id="telegram-button" class="environment-button">
-            <span>Telegram</span><span class="arrow">↗</span>
-          </button>
-          <button id="environment-button" class="environment-button">
-            <span class="status-dot" id="environment-dot"></span
-            ><span>Среда и модели</span><span class="arrow">↗</span>
-          </button>
-          <p>Закрытие окна не останавливает агентов.</p>
+        <div id="sidebar-content" class="sidebar-content">
+          <div class="sidebar-heading">
+            <span data-i18n="ui.sidebar.projects">ПРОЕКТЫ</span>
+            <button type="button" id="collapse-projects" class="icon-button" aria-controls="project-list"
+              aria-label="Свернуть все" data-i18n-aria-label="ui.sidebar.collapseAll"
+              title="Свернуть все" data-i18n-title="ui.sidebar.collapseAll"></button>
+            <button type="button" id="expand-projects" class="icon-button" aria-controls="project-list"
+              aria-label="Развернуть все" data-i18n-aria-label="ui.sidebar.expandAll"
+              title="Развернуть все" data-i18n-title="ui.sidebar.expandAll"></button>
+            <button
+              class="icon-button"
+              id="new-project"
+              aria-label="Создать проект"
+              data-i18n-aria-label="ui.sidebar.newProject"
+              title="Создать проект"
+              data-i18n-title="ui.sidebar.newProject"
+            >
+              +
+            </button>
+          </div>
+          <nav
+            id="project-list"
+            class="project-list"
+            aria-label="Список проектов"
+            data-i18n-aria-label="ui.sidebar.projectList"
+          ></nav>
+          <div class="sidebar-bottom">
+            <button id="retained-button" type="button" class="environment-button">
+              <span data-i18n="ui.retained.title">Сохранённая история</span><span class="arrow">↗</span>
+            </button>
+            <button id="telegram-button" class="environment-button">
+              <span>Telegram</span><span class="arrow">↗</span>
+            </button>
+            <button id="machines-button" type="button" class="environment-button">
+              <span data-i18n="ui.machines.title">Машины</span><span class="arrow">↗</span>
+            </button>
+            <button id="environment-button" class="environment-button">
+              <span class="status-dot" id="environment-dot"></span
+              ><span data-i18n="ui.sidebar.environment">Среда и модели</span><span class="arrow">↗</span>
+            </button>
+            <p data-i18n="ui.sidebar.closeKeepsAgents">Закрытие окна не останавливает агентов.</p>
+            <div class="language-switch" role="group" aria-label="Язык программы" data-i18n-aria-label="ui.language.label">
+              <button type="button" data-language="ru" lang="ru" aria-pressed="false">Русский</button
+              ><button type="button" data-language="en" lang="en" aria-pressed="false">English</button>
+            </div>
+          </div>
         </div>
+        <div id="sidebar-divider" class="sidebar-divider" role="separator" aria-orientation="vertical"
+          data-i18n-aria-label="ui.sidebar.resize" aria-label="Ширина боковой панели" aria-controls="sidebar-content" tabindex="0"></div>
       </aside>
       <main class="main-pane" id="main" tabindex="-1">
         <div class="loading-state">
-          <span class="spinner"></span>Подключаем рабочее пространство…
+          <span class="spinner"></span><span data-i18n="ui.app.loading">Подключаем рабочее пространство…</span>
         </div>
       </main>
     </div>
     <div id="toast" role="status" aria-live="polite" class="toast" hidden></div>
     <dialog id="editor-dialog" aria-labelledby="dialog-title"></dialog>
-    <noscript>Для редактора нужно включить JavaScript.</noscript>
+    <noscript data-i18n="ui.app.noscript">Для редактора нужно включить JavaScript.</noscript>
   </body>
 </html>

@@ -1,10 +1,13 @@
 import { existsSync, readFileSync, writeFileSync, mkdirSync, rmSync, readdirSync } from 'node:fs';
 import { join, resolve, dirname } from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { isDeepStrictEqual } from 'node:util';
 import { local, load, save, log } from './common.mjs';
 import { openChat, join as joinChat, leave } from '../core/chat.mjs';
 import { notify, markInline } from '../core/delivery.mjs';
 import { bindings, launchCommand, waitCommand, installProjectInstructions } from './recovery.mjs';
+import { adapterInstallation, adapterIsEditorGuest } from '../editor/installation-context.mjs';
+import { ensureRouteFiles, managedHookFiles, managedHookInvocation } from '../editor/managed-routes.mjs';
 
 const releaseRoot = resolve(dirname(fileURLToPath(import.meta.url)), '../..');
 
@@ -115,10 +118,22 @@ export function hook(root, id, event, { invoke = notifyInProcess, acknowledgeInl
   }
 }
 
+function verifyOwnedHookGroups(config, owned, additions = []) {
+  for (const entry of [...owned, ...additions]) {
+    const matches = (config.hooks?.[entry.event] ?? []).filter(group => isDeepStrictEqual(group, entry.group));
+    if (matches.length > 1 || (matches.length === 1 && !owned.some(value => isDeepStrictEqual(value, entry)))) {
+      throw new Error(`Ambiguous managed hook ownership for ${entry.event}`);
+    }
+  }
+}
+
 export function installHooks(root, id, project, { isolatedEnv = false } = {}) {
+  const managed = adapterInstallation(process.env.ACHAT_APPLICATION, root);
+  if (adapterIsEditorGuest(root, managed)) throw new Error('Editor guests do not install project hooks');
   const dir = local(root, id);
   const binding = load(join(dir, 'binding.json'));
   if (binding?.harness !== 'claude') throw new Error('Connect this participant to Claude with its --session first');
+  if (binding.guest) throw new Error('Editor guests do not install project hooks');
   const configFile = join(resolve(project), '.claude', 'settings.local.json');
   const config = load(configFile, {});
   const recordFile = join(dir, 'hooks-installation.json');
@@ -132,29 +147,36 @@ export function installHooks(root, id, project, { isolatedEnv = false } = {}) {
   const permissions = rules.filter(rule => owned.has(rule) || !config.permissions.allow.includes(rule));
   config.permissions.allow = config.permissions.allow.filter(rule => !previous?.permissions?.includes(rule) || rules.includes(rule) || shared.has(rule));
   for (const rule of rules) if (!config.permissions.allow.includes(rule)) config.permissions.allow.push(rule);
-  if (!previous && existsSync(configFile)) writeFileSync(join(dir, `settings-backup-${Date.now()}.json`), readFileSync(configFile));
   const wrapperCommand = process.platform === 'win32'
     ? join(process.env.SystemRoot ?? 'C:/Windows', 'System32/WindowsPowerShell/v1.0/powershell.exe') : '/bin/sh';
   const wrapperArgs = process.platform === 'win32'
     ? ['-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', join(releaseRoot, 'bootstrap/hook.ps1'), '-Chat', resolve(root), '-Agent', id]
     : [join(releaseRoot, 'bootstrap/hook.sh'), resolve(root), id];
-  const command = isolatedEnv ? wrapperCommand : process.execPath;
-  const args = isolatedEnv ? wrapperArgs : [join(releaseRoot, 'src/adapters/cli.mjs'), 'hook', '--chat', resolve(root), '--as', id];
-  const entries = ['SessionStart', 'SessionEnd', 'UserPromptSubmit', 'Stop', 'PostToolUse'].map(event => ({ event, group: { hooks: [{ type: 'command', command, args, timeout: 10 }] } }));
+  const invocation = managed ? managedHookInvocation(resolve(root), id) : {
+    command: isolatedEnv ? wrapperCommand : process.execPath,
+    args: isolatedEnv ? wrapperArgs : [join(releaseRoot, 'src/adapters/cli.mjs'), 'hook', '--chat', resolve(root), '--as', id],
+  };
+  const entries = ['SessionStart', 'SessionEnd', 'UserPromptSubmit', 'Stop', 'PostToolUse'].map(event => ({ event, group: { hooks: [{ type: 'command', ...invocation, timeout: 10 }] } }));
+  if (managed) {
+    verifyOwnedHookGroups(config, previous?.entries ?? [], entries);
+    ensureRouteFiles(root, managedHookFiles());
+  }
+  const sameGroup = managed ? isDeepStrictEqual : (a, b) => JSON.stringify(a) === JSON.stringify(b);
+  if (!previous && existsSync(configFile)) writeFileSync(join(dir, `settings-backup-${Date.now()}.json`), readFileSync(configFile));
   config.hooks ??= {};
   for (const old of previous?.entries ?? []) {
-    config.hooks[old.event] = (config.hooks[old.event] ?? []).filter(g => JSON.stringify(g) !== JSON.stringify(old.group));
+    config.hooks[old.event] = (config.hooks[old.event] ?? []).filter(group => !sameGroup(group, old.group));
   }
   for (const { event, group } of entries) {
     config.hooks[event] ??= [];
-    if (!config.hooks[event].some(g => JSON.stringify(g) === JSON.stringify(group))) config.hooks[event].push(group);
+    if (!config.hooks[event].some(current => sameGroup(current, group))) config.hooks[event].push(group);
   }
   mkdirSync(dirname(configFile), { recursive: true });
   save(configFile, config);
   save(recordFile, { configFile, entries, permissions, isolatedEnv });
   save(join(dir, 'binding.json'), { ...binding, project: resolve(project) });
   const instructions = installProjectInstructions(root, id, project);
-  return { configFile, events: entries.map(e => e.event), launch: isolatedEnv ? 'isolated-environment-wrapper' : 'direct-node', busyFile: join(dir, 'busy'),
+  return { configFile, events: entries.map(e => e.event), launch: managed ? 'managed-conversation-wrapper' : isolatedEnv ? 'isolated-environment-wrapper' : 'direct-node', busyFile: join(dir, 'busy'),
     permissions: rules, instructions,
     review: 'Check Claude hooks and reload settings if required. Live support depends on the installed harness version.' };
 }
@@ -165,11 +187,14 @@ export function uninstallHooks(root, id) {
   if (!record) return { removed: 0 };
   const config = load(record.configFile);
   if (!config) return { removed: 0, warning: 'Settings file was removed externally' };
+  const managed = adapterInstallation(process.env.ACHAT_APPLICATION, root);
+  if (managed) verifyOwnedHookGroups(config, record.entries);
+  const sameGroup = managed ? isDeepStrictEqual : (a, b) => JSON.stringify(a) === JSON.stringify(b);
   config.hooks ??= {};
   let removed = 0;
   for (const { event, group } of record.entries) {
     const before = config.hooks?.[event] ?? [];
-    config.hooks[event] = before.filter(g => JSON.stringify(g) !== JSON.stringify(group));
+    config.hooks[event] = before.filter(current => !sameGroup(current, group));
     removed += before.length - config.hooks[event].length;
   }
   const shared = otherPermissions(root, id, record.configFile);

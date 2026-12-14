@@ -4,43 +4,100 @@
 //
 //   id, label
 //   discover({ executable, env })  -> Promise<{ ok, error, executable, version, models, permissions }>
+//   readLimits?({ executable, env }) -> native account snapshot or null, never generates a turn
 //       models: [{ id, label, efforts[], defaultEffort, isDefault }]
 //   open(options, emit)            -> session
 //       options: { executable, cwd, addDirs[], model, effort, permissions, instructions,
-//                  resume (provider session id or null), env, dataDir }
+//                  resume (provider session id or null), env, dataDir, profileId? }
 //
 // A session:
 //
 //   ready                 Promise<{ sessionId, model }>; rejects with DriverError('resume-failed' | 'start-failed')
+//   sendTracked(text, attachments, { inputId })  required for Codex and OpenCode chat batches;
+//       one attempt, resolves accepted { threadId, turnId }, rejected { error, retryable? },
+//       or cancelled; the caller owns retries. An unknown Codex RPC remains pending.
+//   lookupInput(inputId) OpenCode only. Check the same msg_ ID in inbox and history.
+//       Resolve accepted { threadId: native session ID, turnId: inputId } or unknown.
+//   stopInput?()          cancel input receipts and fence continuations before waiting for Stop
+//   send and sendTracked take optional trace in the third argument. trace.attempt(delivery)
+//   observes one real request. report(status, turnKey) supplies evidence only and cannot
+//   change delivery or schedule retries. input-delivered is a verified native inbox delivery.
 //   send(text)            starts a turn when the agent is idle; while a turn runs the text enters that turn
 //   interrupt()           asks the provider to stop the current turn
 //   approve(id, decision) answers an approval request: 'allow' or 'deny'
 //   setPermissions(mode)  Promise; changes settings, reports confirmed state through `permissions`
-//   close()               Promise; ends the process, the provider session stays resumable
+//   inputBlock?(), canSendInline?()     provider input gate and immediate inline dispatch readiness
+//   isIdle(), waitForIdle(signal)       confirmed quiescence after provider continuations
+//   setModelSettings(pair, { beforeControl }) -> Promise<{ model, effort }>  same process
+//   close()               Promise; confirms execution stopped, session stays resumable.
+//                         Reject without exit if unconfirmed; fence input and allow retry.
 //
 // The driver reports through emit(type, data). The vocabulary follows the Agent Client Protocol
 // (session, prompt, update, permission request, cancel, load), so an ACP driver can be added later:
 //
 //   turn-started   { turnId }
-//   turn-completed { turnId, outcome: ok | interrupted | failed, error? }
+//   limits         raw local event filtered by Manager before storage or display
+//   limits-reset   authentication changed; discard old live samples
+//   context-window { turnId, contextWindow: { used, limit } | null }  latest call, transient until completion
+//   measurement v1 is optional, scoped to one execution. Calls explain the total, never add to it.
+//   An OpenCode exit may supply fragment {turnId,measurement} only for an unfinished execution.
+//   turn-completed { turnId, measurement?, outcome: ok | interrupted | failed, error?, usage?: { input, cached, output, reasoning }, contextWindow? }
 //   text           { itemId, channel: answer | reasoning, delta }  or  { itemId, channel, text, done: true }
 //   tool           { itemId, name, title, status: started | completed | failed, output? }
 //   approval       { approvalId, status: requested, title, detail }
 //   notice         { level: info | warning | error, code, text }
 //   permissions    { effective, pending: mode for the next turn or null, unavailable: { mode: reason } }
-//   exit           { code, expected }      the provider process ended
+//   stop-unconfirmed {}                    automatic close failed, session retained for Stop
+//   exit           { code, expected }      process ended or session stopped on shared server
 //
 // One input is not one turn: text sent while a turn runs is taken into that turn and gets no result of
 // its own. Turns are therefore counted by the provider's events, never by the inputs sent.
 import { existsSync, statSync } from 'node:fs';
 import { spawn } from 'node:child_process';
 import path from 'node:path';
+import { describedText, programText } from '../layout.mjs';
 
 export const PERMISSIONS = ['full', 'edits', 'ask'];
 export const OUTPUT_EXCERPT = 2000;
 
 export class DriverError extends Error {
-  constructor(code, message) { super(message); this.code = code; }
+  constructor(code, message, { i18n = null } = {}) { super(message); this.code = code; if (i18n) this.i18n = i18n; }
+}
+/** Cancelable waiting for an idle boundary, checked after synchronous callbacks and continuations. */
+export class IdleBoundary {
+  constructor(isIdle) { this.isIdle = isIdle; this.waiters = new Set(); }
+  wait(signal) {
+    signal.throwIfAborted();
+    if (this.isIdle()) return Promise.resolve();
+    return new Promise((resolve, reject) => {
+      const finish = error => {
+        this.waiters.delete(finish);
+        signal.removeEventListener('abort', abort);
+        if (error) reject(error); else resolve();
+      };
+      const abort = () => finish(signal.reason);
+      this.waiters.add(finish);
+      signal.addEventListener('abort', abort, { once: true });
+    });
+  }
+  changed() {
+    if (!this.waiters.size) return;
+    queueMicrotask(() => { if (this.isIdle()) for (const finish of this.waiters) finish(); });
+  }
+}
+
+/** A DriverError of this program: the canonical Russian message and its catalog descriptor. A provider's own words stay params. */
+export function driverError(code, key, params = {}) {
+  const { text, i18n } = programText(key, params);
+  return new DriverError(code, text, { i18n });
+}
+/** An Error of a driver whose older English message stays canonical for diagnostics; a person reads its descriptor. */
+export function describedFailure(message, key, params = {}) {
+  return Object.assign(new Error(message), { i18n: describedText(message, key, params).i18n });
+}
+/** A failed discovery `{ error, errorI18n }`: the older English text stays canonical; the window renders the descriptor. */
+export function discoveryError(message, key, params = {}, labels = undefined) {
+  return { error: message, errorI18n: programText(key, params, labels).i18n };
 }
 
 /** Feed complete lines of a stream to `onLine`; a partial last line waits for its end. */
@@ -94,7 +151,7 @@ export function run(executable, args, { timeout = 15000, env = process.env, cwd 
     }
     let stdout = '', stderr = '', done = false;
     const finish = result => { if (done) return; done = true; clearTimeout(timer); resolve({ stdout, stderr, ...result }); };
-    const timer = setTimeout(() => { child.kill(); finish({ code: null, error: 'timed out' }); }, timeout);
+    const timer = setTimeout(() => { child.kill(); finish({ code: null, error: 'timed out', errorI18n: describedText('timed out', 'errors.driver.timedOut').i18n }); }, timeout);
     child.stdout.on('data', d => { stdout += d; });
     child.stderr.on('data', d => { stderr = (stderr + d).slice(-4000); });
     child.on('error', error => finish({ code: null, error: error.message }));
@@ -112,5 +169,8 @@ export const command = (executable, args) => (/\.[cm]?js$/i.test(executable) ? [
 export function providerEnv(base = process.env, extra = {}) {
   const env = { ...base, ...extra };
   delete env.NODE_OPTIONS; delete env.NODE_PATH;
+  // A nested launcher must never inherit its parent's private task channel.
+  for (const key of Object.keys(env)) if (key.toUpperCase() === 'ACHAT_TASK_CHANNEL' &&
+    (key !== 'ACHAT_TASK_CHANNEL' || !extra.ACHAT_TASK_CHANNEL)) delete env[key];
   return env;
 }

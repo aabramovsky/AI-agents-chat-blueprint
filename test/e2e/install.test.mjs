@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { mkdtempSync, mkdirSync, readFileSync, writeFileSync, copyFileSync, existsSync } from 'node:fs';
+import { mkdtempSync, mkdirSync, readFileSync, writeFileSync, copyFileSync, cpSync, existsSync } from 'node:fs';
 import { join, resolve, dirname } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { createHash } from 'node:crypto';
@@ -14,9 +14,10 @@ const sha = data => createHash('sha256').update(data).digest('hex');
 
 function fixture(root, version, marker, { editor = false } = {}) {
   const pkg = join(root, `package-${version}`); mkdirSync(pkg, { recursive: true });
-  const paths = ['install.ps1', 'install-editor.ps1', 'runtime-lock.json', 'bootstrap/install.mjs', 'bootstrap/chat.ps1', 'bootstrap/chat.cmd', 'bootstrap/chat.sh'];
+  const paths = ['install.ps1', 'install-editor.ps1', 'runtime-lock.json', 'bootstrap/install.mjs', 'bootstrap/transition-data.mjs', 'bootstrap/route-transition.mjs', 'bootstrap/chat.ps1', 'bootstrap/chat.cmd', 'bootstrap/chat.sh'];
   if (editor) paths.push('bootstrap/editor.cmd', 'bootstrap/editor.sh');
   for (const file of paths) { mkdirSync(dirname(join(pkg, file)), { recursive: true }); copyFileSync(join(source, file), join(pkg, file)); }
+  cpSync(join(source, 'src'), join(pkg, 'src'), { recursive: true });
   mkdirSync(join(pkg, 'src/cli'), { recursive: true });
   writeFileSync(join(pkg, 'src/cli/achat.mjs'), `console.log(JSON.stringify({fixture:${JSON.stringify(marker)},version:process.version,args:process.argv.slice(2),nodeOptions:process.env.NODE_OPTIONS??null}));`);
   paths.push('src/cli/achat.mjs');

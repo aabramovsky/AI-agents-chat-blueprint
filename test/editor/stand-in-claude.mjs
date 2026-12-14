@@ -9,7 +9,7 @@ import { createInterface } from 'node:readline';
 const args = process.argv.slice(2);
 const option = name => { const i = args.indexOf(name); return i >= 0 ? args[i + 1] : null; };
 if (args.includes('--version')) { console.log('9.9.9 (Stand-in)'); process.exit(0); }
-if (process.env.STANDIN_LOG) appendFileSync(process.env.STANDIN_LOG, `${JSON.stringify({ args })}\n`);
+if (process.env.STANDIN_LOG) appendFileSync(process.env.STANDIN_LOG, `${JSON.stringify({ args, effortEnv: process.env.CLAUDE_CODE_EFFORT_LEVEL ?? process.env.claude_code_effort_level, neighbor: process.env.STANDIN_NEIGHBOR })}\n`);
 const resume = option('--resume');
 if (resume === '00000000-0000-4000-8000-00000000dead') {
   // As the real tool does: the error on stderr, an error result, no answer to `initialize`, exit code 1.
@@ -27,11 +27,33 @@ const sleep = ms => new Promise(resolve => setTimeout(resolve, ms));
 const userText = text => ({ role: 'user', content: [{ type: 'text', text }] });
 let busy = false, count = 0, interrupted = false, approval = null, hold = false;
 const queue = [], steered = [];
+let model = option('--model') ?? 'haiku';
+const resolved = name => name === 'sonnet' ? 'claude-standin-2' : 'claude-standin-1';
+const replay = (text, uuid, id = session) => out({ type: 'user', session_id: id, uuid, isReplay: true, parent_tool_use_id: null, message: userText(text) });
 
-async function turn(text) {
+async function turn({ text, uuid }) {
   busy = true; interrupted = false; hold = text.includes('late');
-  out({ type: 'system', subtype: 'init', session_id: session, model: 'claude-standin-1', permissionMode: mode });
-  out({ type: 'user', isReplay: true, parent_tool_use_id: null, message: userText(text) });
+  out({ type: 'system', subtype: 'init', session_id: session, model: resolved(model), permissionMode: mode });
+  if (text.includes('bad-replay')) {
+    replay('service event', 'synthetic');
+    replay(text, uuid, 'wrong-session');
+  } else {
+    replay(text, uuid);
+    if (text.includes('duplicate-replay')) replay(text, uuid);
+  }
+  if (text === 'usage-on-final' || text === 'prior-message-replay') {
+    const message = { id:'staged', model:resolved(model) };
+    const usage = { input_tokens:25, cache_read_input_tokens:10, cache_creation_input_tokens:4, output_tokens:2 };
+    out({ type:'stream_event', session_id:session, event:{type:'message_start',message} });
+    for (const parent of ['nested',null,null]) {
+      out({type:'assistant',session_id:session,parent_tool_use_id:parent,
+        message:{...message,usage,content:[{type:'text',text:'staged'}]}});
+    }
+    out({type:'result',session_id:session,subtype:'success',result:'staged',
+      ...(text==='usage-on-final' && {usage})});
+    busy = false;
+    return;
+  }
   if (text.includes('use-tool')) {
     const message = `msg_${++count}`, id = `toolu_${count}`, input = { file_path: 'note.txt', content: 'x' };
     out({ type: 'stream_event', parent_tool_use_id: null, event: { type: 'message_start', message: { id: message } } });
@@ -56,13 +78,23 @@ async function turn(text) {
   } else {
     const message = `msg_${++count}`;
     const answer = `echo: ${text}${steered.splice(0).map(extra => ` +${extra}`).join('')}`;
-    out({ type: 'stream_event', parent_tool_use_id: null, event: { type: 'message_start', message: { id: message } } });
+    const measure = text.includes('measure-usage');
+    const info = measure ? { model: 'claude-standin-1', usage: { input_tokens: 25, cache_creation_input_tokens: 4,
+      cache_read_input_tokens: 10, output_tokens: 0 } } : {};
+    out({ type: 'stream_event', parent_tool_use_id: null, event: { type: 'message_start', message: { id: message, ...info } } });
     for (let i = 0; i < answer.length; i += 6) {
       out({ type: 'stream_event', parent_tool_use_id: null, event: { type: 'content_block_delta', index: 0, delta: { type: 'text_delta', text: answer.slice(i, i + 6) } } });
     }
     out({ type: 'assistant', parent_tool_use_id: null, message: { id: message, content: [{ type: 'text', text: answer }] } });
+    if (measure) {
+      out({ type: 'stream_event', event: { type: 'message_delta', usage: { output_tokens: 2 } } });
+      out({ type: 'stream_event', parent_tool_use_id: 'child', event: { type: 'message_delta', usage: { output_tokens: 900 } } });
+    }
     out({ type: 'rate_limit_event', rate_limit_info: {} });
-    out({ type: 'result', subtype: 'success', is_error: false, session_id: session, result: answer });
+    const usage = text.includes('measure-usage') ? { input_tokens: 50, cache_read_input_tokens: 15,
+      cache_creation_input_tokens: 7, output_tokens: 3, output_tokens_details: { thinking_tokens: 1 } } : undefined;
+    const modelUsage = measure ? { other: { contextWindow: 99 }, 'claude-standin-1': { contextWindow: 2000 } } : undefined;
+    out({ type: 'result', subtype: 'success', is_error: false, session_id: session, result: answer, usage, modelUsage });
   }
   busy = false; hold = false;
   if (queue.length) turn(queue.shift());
@@ -74,7 +106,22 @@ createInterface({ input: process.stdin }).on('line', line => {
   if (event.type === 'control_request' && event.request?.subtype === 'initialize') {
     out({ type: 'control_response', response: { subtype: 'success', request_id: event.request_id, response: { current_permission_mode: mode, account: { hidden: true },
       models: [{ value: 'haiku', resolvedModel: 'claude-standin-1', displayName: 'Stand-in Haiku', supportsEffort: true, supportedEffortLevels: ['low', 'high'] },
+        { value: 'sonnet', resolvedModel: 'claude-standin-2', displayName: 'Stand-in Sonnet', supportsEffort: true, supportedEffortLevels: ['low', 'high'] },
         { value: 'default', displayName: 'Default', supportsEffort: false }] } } });
+  } else if (event.type === 'control_request' && ['set_model', 'apply_flag_settings'].includes(event.request?.subtype)) {
+    if (process.env.STANDIN_CONTROL_LOG) appendFileSync(process.env.STANDIN_CONTROL_LOG, `${JSON.stringify(event.request)}\n`);
+    const run = () => {
+      const reply = (subtype, fields) => out({ type: 'control_response', response: { subtype, request_id: event.request_id, ...fields } });
+      if (event.request.subtype === 'set_model') {
+        if (process.env.STANDIN_REJECT_MODEL === event.request.model) return reply('error', { error: 'model refused' });
+        model = event.request.model;
+        replay('set model', 'service-model-replay');
+        return reply('success', { response: { model: resolved(model) } });
+      }
+      if (process.env.STANDIN_REJECT_EFFORT === event.request.settings?.effortLevel) return reply('error', { error: 'effort refused' });
+      reply('success', {});
+    };
+    setTimeout(run, Number(process.env.STANDIN_MODEL_DELAY ?? 0));
   } else if (event.type === 'control_request' && event.request?.subtype === 'set_permission_mode') {
     if (process.env.STANDIN_NO_BYPASS && event.request.mode === 'bypassPermissions') {
       out({ type: 'control_response', response: { subtype: 'error', request_id: event.request_id, error: 'Cannot set permission mode to bypassPermissions because it is disabled by settings or configuration' } });
@@ -93,8 +140,8 @@ createInterface({ input: process.stdin }).on('line', line => {
   } else if (event.type === 'user') {
     if (process.env.STANDIN_INPUT_LOG) appendFileSync(process.env.STANDIN_INPUT_LOG, `${JSON.stringify(event)}\n`);
     const text = event.message?.content?.[0]?.text ?? '';
-    if (!busy) turn(text);
-    else if (hold) queue.push(text);                                // taken only after the running turn
-    else { out({ type: 'user', isReplay: true, parent_tool_use_id: null, message: userText(text) }); steered.push(text); }
+    if (!busy) turn({ text, uuid: event.uuid });
+    else if (hold) queue.push({ text, uuid: event.uuid });           // taken only after the running turn
+    else { replay(text, event.uuid); steered.push(text); }
   }
 }).on('close', () => process.exit(0));

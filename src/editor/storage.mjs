@@ -10,11 +10,16 @@
 // directory is opened; a change is written by the call that names what changed. Nothing here creates a
 // project or a chat except the calls named `create…`: a folder that has gone is reported, never made anew.
 // The data directory is outside the package and holds no credentials.
-import { existsSync, readFileSync, appendFileSync, readdirSync, openSync, closeSync, rmSync, mkdirSync } from 'node:fs';
+import { existsSync, readFileSync, readdirSync, openSync, closeSync, rmSync, mkdirSync, lstatSync } from 'node:fs';
 import { randomBytes } from 'node:crypto';
 import path from 'node:path';
-import { EditorError, LAYOUT, homePaths, projectPaths, chatPaths, occupyHome, readJsonFile, writeJsonFile, renameBusy, makeDir,
+import { editorError, EditorError, programField, programText, LAYOUT, homePaths, projectPaths, chatPaths, classifyHome, occupyHome, protectJournalLayout, repairJournalLayout, readJsonFile, writeJsonFile, renameBusy, makeDir,
   freeName, projectRoom, chatRoom, removedChatRoom, removedProjectRoom, removedName, noteRemoved, forgetRemoved } from './layout.mjs';
+
+import { normalizeSidebar } from './ui/sidebar.js';
+import { Journal } from './journal.mjs';
+import { journalPaths } from './journal-parts.mjs';
+export { Journal };
 
 export { EditorError };
 export const SCHEMA = 1;                              // of the catalog view handed to the manager and the window
@@ -24,111 +29,65 @@ const AGENT_ID = /^[a-z0-9][a-z0-9-]{0,31}$/;         // the participant id rule
 const CONVERSATION = /^[A-Za-z0-9][A-Za-z0-9_-]{0,31}$/;
 const now = () => new Date().toISOString();
 const fail = (code, message, details) => { throw new EditorError(code, message, details); };
+/** An older English text of this program and its catalog descriptor; an own nested reason goes in `labels`. */
+const described = (text, key, params = {}, labels = undefined) => ({ text, i18n: programText(key, params, labels).i18n });
+const failWith = (code, why, details) => { throw new EditorError(code, why.text, details, why.i18n); };
+/** A reason kept as `detail`, its descriptor next to it. */
+const detailOf = why => ({ detail: why.text, detailI18n: why.i18n });
 const clone = value => (value === null || value === undefined ? value : JSON.parse(JSON.stringify(value)));
 const byAge = (a, b) => (a.createdAt < b.createdAt ? -1 : a.createdAt > b.createdAt ? 1 : a.id < b.id ? -1 : a.id > b.id ? 1 : 0);
 
 export const newId = prefix => `${prefix}-${randomBytes(4).toString('hex')}`;
 const longId = prefix => `${prefix}-${randomBytes(8).toString('hex')}`;
 
-/**
- * Append-only journal of one agent. Every stored event gets the next `seq`; a reader names the last
- * `seq` it has and receives what came after. A line torn by a crash is skipped on reading.
- * The journal never creates a folder: `before`, when given, runs ahead of every record and is where the
- * owner of the file checks that its place is still there.
- */
-export class Journal {
-  /** `cache`: how many of the latest events stay in memory; older ones are read from the file when asked for. */
-  constructor(file, { cache = 2000, before = null } = {}) {
-    this.file = file;
-    this.cache = cache;
-    this.before = before;
-    const { events, torn } = this.load();
-    this.last = events.length ? events[events.length - 1].seq : 0;
-    this.events = events.slice(-cache);
-    // A torn last line has no newline: the next record must not be glued to it.
-    this.needsNewline = torn;
-  }
-
-  load() {
-    let text = '';
-    try { text = readFileSync(this.file, 'utf8'); } catch (error) { if (error.code !== 'ENOENT') throw error; }
-    const events = [];
-    for (const line of text.split('\n')) {
-      if (!line) continue;
-      try { events.push(JSON.parse(line)); } catch { /* torn line */ }
-    }
-    return { events, torn: text.length > 0 && !text.endsWith('\n') };
-  }
-
-  /** `at`: when the event happened, if that is not now — a record kept in memory while the folder was out of reach. */
-  append(type, data, at = new Date().toISOString()) {
-    this.before?.();
-    const event = { seq: this.last + 1, at, type, data };
-    appendFileSync(this.file, `${this.needsNewline ? '\n' : ''}${JSON.stringify(event)}\n`);
-    this.needsNewline = false;
-    this.last = event.seq;
-    this.events.push(event);
-    if (this.events.length > this.cache * 2) this.events = this.events.slice(-this.cache);
-    return event;
-  }
-
-  /** Events after `after`, at most `limit`; with `tail`, the last `tail` events instead. */
-  read({ after = 0, limit = 500, tail = null } = {}) {
-    const first = this.events.length ? this.events[0].seq : this.last + 1;
-    if (tail !== null) {
-      const count = Math.max(0, Math.floor(tail));
-      const source = count <= this.events.length || first === 1 ? this.events : this.load().events;
-      return { events: count ? source.slice(-count) : [], last: this.last };
-    }
-    const source = after + 1 >= first ? this.events : this.load().events;
-    return { events: source.filter(e => e.seq > after).slice(0, limit), last: this.last };
-  }
-}
-
 const isRecord = value => Boolean(value) && typeof value === 'object' && !Array.isArray(value);
 const isText = value => typeof value === 'string' && value.trim().length > 0;
 
 /** Why a descriptor cannot be used, or null. A later schema is said apart from damage. */
-function descriptorProblem(read, kind) {
-  if (read.status === 'missing') return { kind: 'damaged-descriptor', missingDescriptor: true, detail: `${kind}.json is missing` };
-  if (read.status !== 'ok') return { kind: 'damaged-descriptor', detail: `${kind}.json cannot be read: ${read.detail}` };
+export function descriptorProblem(read, kind) {
+  const file = `${kind}.json`, schema = value => described(`${kind}.json has schema ${value.schema}; this program knows ${DESCRIPTOR}`,
+    'errors.storage.descriptor.schema', { file, schema: value.schema, known: DESCRIPTOR });
+  if (read.status === 'missing') return { kind: 'damaged-descriptor', missingDescriptor: true, ...detailOf(described(`${kind}.json is missing`, 'errors.storage.descriptor.missing', { file })) };
+  if (read.status !== 'ok') return { kind: 'damaged-descriptor', ...detailOf(described(`${kind}.json cannot be read: ${read.detail}`, 'errors.storage.descriptor.unreadable', { file, detail: read.detail })) };
   const value = read.value;
-  if (!isRecord(value) || !Number.isInteger(value.schema)) return { kind: 'damaged-descriptor', detail: `${kind}.json is not a ${kind} description` };
-  if (value.schema > DESCRIPTOR) return { kind: 'unknown-schema', detail: `${kind}.json has schema ${value.schema}; this program knows ${DESCRIPTOR}` };
+  if (!isRecord(value) || !Number.isInteger(value.schema)) return { kind: 'damaged-descriptor', ...detailOf(described(`${kind}.json is not a ${kind} description`,
+    kind === 'project' ? 'errors.storage.descriptor.projectNotDescription' : 'errors.storage.descriptor.chatNotDescription')) };
+  if (value.schema > DESCRIPTOR) return { kind: 'unknown-schema', ...detailOf(schema(value)) };
   // Exactly the schema this program writes: a number below it is damage, not an earlier format to guess at.
-  if (value.schema !== DESCRIPTOR) return { kind: 'damaged-descriptor', detail: `${kind}.json has schema ${value.schema}; this program knows ${DESCRIPTOR}` };
+  if (value.schema !== DESCRIPTOR) return { kind: 'damaged-descriptor', ...detailOf(schema(value)) };
   if (!(kind === 'project' ? PROJECT_ID : CHAT_ID).test(value.id ?? '') || !isText(value.name) || !isText(value.createdAt)) {
-    return { kind: 'damaged-descriptor', detail: `${kind}.json lacks a valid id, name or creation time` };
+    return { kind: 'damaged-descriptor', ...detailOf(described(`${kind}.json lacks a valid id, name or creation time`, 'errors.storage.descriptor.identity', { file })) };
   }
   if (kind === 'project' && (!Array.isArray(value.paths) || value.paths.some(p => typeof p !== 'string'))) {
-    return { kind: 'damaged-descriptor', detail: 'project.json has no list of folders' };
+    return { kind: 'damaged-descriptor', ...detailOf(described('project.json has no list of folders', 'errors.storage.descriptor.noFolders')) };
   }
   if (kind === 'project' && value.kind !== undefined && value.kind !== 'control')
-    return { kind: 'damaged-descriptor', detail: 'project.json: unknown project kind' };
+    return { kind: 'damaged-descriptor', ...detailOf(described('project.json: unknown project kind', 'errors.storage.descriptor.projectKind')) };
   if (kind === 'chat') {
     if (value.control !== undefined && (!isRecord(value.control) || !AGENT_ID.test(value.control.source ?? '') || !AGENT_ID.test(value.control.agentId ?? '')))
-      return { kind: 'damaged-descriptor', detail: 'chat.json: invalid control binding' };
+      return { kind: 'damaged-descriptor', ...detailOf(described('chat.json: invalid control binding', 'errors.storage.descriptor.control')) };
     const place = value.conversation;
     if (!isRecord(place) || place.kind !== 'managed' || !CONVERSATION.test(place.path ?? '')) {
-      return { kind: 'damaged-descriptor', detail: 'chat.json names a conversation root this program does not support' };
+      return { kind: 'damaged-descriptor', ...detailOf(described('chat.json names a conversation root this program does not support', 'errors.storage.descriptor.conversation')) };
     }
     const team = teamProblem(value.agents);
-    if (team) return { kind: 'damaged-descriptor', detail: `chat.json: ${team}` };
+    if (team) return { kind: 'damaged-descriptor', ...detailOf(described(`chat.json: ${team.text}`, 'errors.storage.descriptor.team', { detail: team.text }, { detail: team.i18n })) };
     if (value.teamRevision !== undefined && (!Number.isSafeInteger(value.teamRevision) || value.teamRevision < 0))
-      return { kind: 'damaged-descriptor', detail: 'chat.json: invalid teamRevision' };
+      return { kind: 'damaged-descriptor', ...detailOf(described('chat.json: invalid teamRevision', 'errors.storage.descriptor.teamRevision')) };
   }
   return null;
 }
 
+/** Why a team cannot be stored, as { text, i18n }, or null. */
 function teamProblem(agents) {
-  if (!Array.isArray(agents)) return 'the team is not a list';
+  if (!Array.isArray(agents)) return described('the team is not a list', 'errors.storage.team.notList');
   const seen = new Set();
   for (const agent of agents) {
-    if (!isRecord(agent) || !AGENT_ID.test(agent.id ?? '')) return 'a participant has no valid id';
-    if (seen.has(agent.id)) return `the participant id is used twice: ${agent.id}`;
-    if (!isText(agent.generation)) return `participant ${agent.id} has no generation`;
+    if (!isRecord(agent) || !AGENT_ID.test(agent.id ?? '')) return described('a participant has no valid id', 'errors.storage.team.noId');
+    if (seen.has(agent.id)) return described(`the participant id is used twice: ${agent.id}`, 'errors.storage.team.twice', { id: agent.id });
+    if (!isText(agent.generation)) return described(`participant ${agent.id} has no generation`, 'errors.storage.team.noGeneration', { id: agent.id });
     if (agent.paths != null && (!Array.isArray(agent.paths) || !agent.paths.length || agent.paths.some(p => !isText(p) || !path.isAbsolute(p))))
-      return `participant ${agent.id} needs a nonempty list of absolute folder paths or null`;
+      return described(`participant ${agent.id} needs a nonempty list of absolute folder paths or null`, 'errors.storage.team.paths', { id: agent.id });
     seen.add(agent.id);
   }
   return null;
@@ -139,28 +98,31 @@ function teamProblem(agents) {
  * absent one: the participant gets a marker that calls for an explicit recovery, in the form the manager
  * uses for a lost bindings file, and the damaged value stays in the file until a record replaces it.
  */
-const DAMAGED_RECORD = 'Запись привязки сессии повреждена. Нужно явное восстановление.';
+const DAMAGED_RECORD = () => programField('reason', 'errors.session.recordDamaged');
 function sessionOf(records, agentId) {
   if (!records?.has(agentId)) return null;
   const record = records.get(agentId);
-  return isRecord(record) ? clone(record) : { recoveryRequired: true, reason: DAMAGED_RECORD };
+  return isRecord(record) ? clone(record) : { recoveryRequired: true, ...DAMAGED_RECORD() };
 }
 
 // What is written into a descriptor: everything the manager keeps on the object, except what is derived
 // when the data directory is opened or belongs to another file.
 const persistAgent = ({ session, ...agent }) => clone(agent);
 const persistProject = ({ dir, ...project }) => ({ schema: DESCRIPTOR, ...clone(project) });
-const persistChat = ({ dir, store, projectId, bindings, agents, ...chat }) => ({ schema: DESCRIPTOR, ...clone(chat), agents: agents.map(persistAgent) });
+export const persistChat = ({ dir, store, projectId, bindings, agents, ...chat }) => ({ schema: DESCRIPTOR, ...clone(chat), agents: agents.map(persistAgent) });
 
 export class Storage {
-  constructor(home) {
+  constructor(home, { language, journalOptions } = {}) {
     this.paths = homePaths(home);
+    this.initialLanguage = language;
+    this.journalOptions = journalOptions;
     this.home = this.paths.home;
     this.catalog = null;
     this.problems = [];
     this.rootId = null;
     this.lock = null;
     this.settingsDamaged = false;
+    this.sidebarUnknown = false;
     this.journals = new Map();             // `${chatId}/${agentId}` -> Journal
     this.records = new Map();              // chatId -> every stored binding by participant id, also of participants no longer in the team
     this.holds = new Map();                // chatId -> open file descriptor
@@ -173,9 +135,10 @@ export class Storage {
    * the directory; the others are refused with EditorError('conflict') naming the owner.
    */
   open() {
-    const taken = occupyHome(this.home);
+    const taken = occupyHome(this.home, { language: this.initialLanguage });
     this.lock = taken.lock;
     this.rootId = taken.rootId;
+    this.layout = taken.layout;
     try { this.scan(); } catch (error) { this.close(); throw error; }
     return this;
   }
@@ -205,16 +168,17 @@ export class Storage {
     this.settingsDamaged = !settingsUsable && settings.status !== 'missing';
     if (this.settingsDamaged) {
       problems.push({ kind: 'damaged-settings', path: this.paths.settingsFile, ids: [],
-        detail: settings.status !== 'ok' ? `settings.json cannot be read: ${settings.detail}`
-          : isRecord(settings.value) && Number.isInteger(settings.value.schema) ? `settings.json has schema ${settings.value.schema}; this program knows ${DESCRIPTOR}`
-            : 'settings.json is not a settings description' });
+        ...detailOf(settings.status !== 'ok' ? described(`settings.json cannot be read: ${settings.detail}`, 'errors.storage.descriptor.unreadable', { file: 'settings.json', detail: settings.detail })
+          : isRecord(settings.value) && Number.isInteger(settings.value.schema)
+            ? described(`settings.json has schema ${settings.value.schema}; this program knows ${DESCRIPTOR}`, 'errors.storage.descriptor.schema', { file: 'settings.json', schema: settings.value.schema, known: DESCRIPTOR })
+            : described('settings.json is not a settings description', 'errors.storage.descriptor.settingsNotDescription')) });
     }
     const { schema: _schema, ...kept } = settingsUsable ? settings.value : {};
 
     for (const projectEntry of listFolders(this.paths.projectsDir)) {
       const projectDir = path.join(this.paths.projectsDir, projectEntry);
       if (projectEntry.startsWith('.')) {
-        if (projectEntry.startsWith('.new-')) problems.push({ kind: 'interrupted-create', path: projectDir, detail: 'a project that was being created', ids: [] });
+        if (projectEntry.startsWith('.new-')) problems.push({ kind: 'interrupted-create', path: projectDir, ...detailOf(described('a project that was being created', 'errors.storage.scan.projectCreating')), ids: [] });
         continue;
       }
       const at = projectPaths(projectDir);
@@ -226,7 +190,7 @@ export class Storage {
       for (const chatEntry of listFolders(at.chatsDir)) {
         const chatDir = path.join(at.chatsDir, chatEntry);
         if (chatEntry.startsWith('.')) {
-          if (chatEntry.startsWith('.new-')) problems.push({ kind: 'interrupted-create', path: chatDir, detail: 'a chat that was being created', ids: [] });
+          if (chatEntry.startsWith('.new-')) problems.push({ kind: 'interrupted-create', path: chatDir, ...detailOf(described('a chat that was being created', 'errors.storage.scan.chatCreating')), ids: [] });
           continue;
         }
         const chatRead = readJsonFile(chatPaths(chatDir).file);
@@ -242,7 +206,11 @@ export class Storage {
       const groups = new Map();
       for (const item of list) groups.set(item.id, [...(groups.get(item.id) ?? []), item]);
       for (const [id, group] of groups) {
-        if (group.length > 1) problems.push({ kind: 'duplicate-id', path: group[0].dir, detail: `${what} ${id} is found in ${group.length} folders: ${group.map(g => g.dir).join(', ')}`, ids: [id] });
+        if (group.length > 1) {
+          const params = { id, count: group.length, folders: group.map(g => g.dir).join(', ') };
+          problems.push({ kind: 'duplicate-id', path: group[0].dir, ids: [id], ...detailOf(described(`${what} ${id} is found in ${group.length} folders: ${params.folders}`,
+            what === 'project' ? 'errors.storage.scan.projectTwice' : 'errors.storage.scan.chatTwice', params)) });
+        }
       }
       return list.filter(item => groups.get(item.id).length === 1);
     };
@@ -260,15 +228,18 @@ export class Storage {
       chat.bindings = usable ? 'ok' : bindings.status === 'missing' ? 'missing' : 'damaged';
       if (!usable) {
         problems.push({ kind: 'damaged-bindings', path: at.bindingsFile, ids: [chat.id],
-          detail: bindings.status === 'missing' ? 'bindings.json is missing' : bindings.status !== 'ok' ? `bindings.json cannot be read: ${bindings.detail}`
-            : value?.chatId !== chat.id ? 'bindings.json belongs to another chat' : 'bindings.json is not a bindings description' });
+          ...detailOf(bindings.status === 'missing' ? described('bindings.json is missing', 'errors.storage.descriptor.missing', { file: 'bindings.json' })
+            : bindings.status !== 'ok' ? described(`bindings.json cannot be read: ${bindings.detail}`, 'errors.storage.descriptor.unreadable', { file: 'bindings.json', detail: bindings.detail })
+            : value?.chatId !== chat.id ? described('bindings.json belongs to another chat', 'errors.storage.scan.bindingsOtherChat')
+            : described('bindings.json is not a bindings description', 'errors.storage.scan.bindingsNotDescription')) });
       }
       // Every entry is kept as it was read, also one that is not a record: saving must not drop it silently.
       const records = new Map(usable ? Object.entries(value.agents) : []);
       this.records.set(chat.id, records);
       for (const agent of chat.agents) {
         if (records.has(agent.id) && !isRecord(records.get(agent.id))) {
-          problems.push({ kind: 'damaged-bindings', path: at.bindingsFile, ids: [chat.id], detail: `the record of participant ${agent.id} in bindings.json is not a record` });
+          problems.push({ kind: 'damaged-bindings', path: at.bindingsFile, ids: [chat.id],
+            ...detailOf(described(`the record of participant ${agent.id} in bindings.json is not a record`, 'errors.storage.scan.recordNotRecord', { id: agent.id })) });
         }
       }
       // The record is attached by participant id whatever its generation: whether it may be continued is the manager's question.
@@ -282,8 +253,8 @@ export class Storage {
 
   // ---- lookups --------------------------------------------------------------------------------------
 
-  #project(id) { return this.catalog.projects.find(p => p.id === id) ?? fail('not-found', `no such project: ${id}`); }
-  #chat(id) { return this.catalog.chats.find(c => c.id === id) ?? fail('not-found', `no such chat: ${id}`); }
+  #project(id) { return this.catalog.projects.find(p => p.id === id) ?? failWith('not-found', described(`no such project: ${id}`, 'errors.lookup.noProject', { id })); }
+  #chat(id) { return this.catalog.chats.find(c => c.id === id) ?? failWith('not-found', described(`no such chat: ${id}`, 'errors.lookup.noChat', { id })); }
   #at(chat) { return chatPaths(chat.dir, chat.conversation.path); }
 
   chatDir(chatId) { return this.#chat(chatId).dir; }
@@ -296,10 +267,34 @@ export class Storage {
 
   // ---- settings -------------------------------------------------------------------------------------
 
-  saveSettings() {
-    if (this.settingsDamaged) fail('invalid', `settings.json cannot be read and is not replaced; repair or remove it: ${this.paths.settingsFile}`);
+  #guardSettings() {
+    if (this.settingsDamaged) failWith('invalid', described(`settings.json cannot be read and is not replaced; repair or remove it: ${this.paths.settingsFile}`,
+      'errors.storage.settingsDamaged', { path: this.paths.settingsFile }));
     this.#guardHome();
-    if (!existsSync(this.paths.configDir)) fail('storage-unavailable', `the config folder is missing: ${this.paths.configDir}`, { kind: 'missing', definite: true });
+    if (!existsSync(this.paths.configDir)) failWith('storage-unavailable', described(`the config folder is missing: ${this.paths.configDir}`, 'errors.storage.configMissing', { path: this.paths.configDir }),
+      { kind: 'missing', definite: true });
+  }
+
+  reconcileSidebar() {
+    this.#guardSettings();
+    const found = readJsonFile(this.paths.settingsFile);
+    if (found.status !== 'ok' || !isRecord(found.value) || found.value.schema !== DESCRIPTOR)
+      failWith('storage-unavailable', described('The saved sidebar setting could not be confirmed.', 'settings.sidebar.unconfirmed'),
+        { sidebarStatus: 'unknown' });
+    const previous = normalizeSidebar(this.catalog.settings.sidebar);
+    const { sidebar } = found.value;
+    if (sidebar === undefined) delete this.catalog.settings.sidebar;
+    else this.catalog.settings.sidebar = sidebar;
+    const actual = normalizeSidebar(sidebar);
+    // Resolving an already exposed unknown also changes what other windows can observe.
+    const changed = this.sidebarUnknown || actual.width !== previous.width || actual.collapsed !== previous.collapsed;
+    this.sidebarUnknown = false;
+    if (changed) this.onSidebarChanged?.();
+  }
+
+  saveSettings() {
+    if (this.sidebarUnknown) this.reconcileSidebar();
+    else this.#guardSettings();
     writeJsonFile(this.paths.settingsFile, { schema: DESCRIPTOR, ...clone(this.catalog.settings) });
   }
 
@@ -312,40 +307,59 @@ export class Storage {
   //   replaced    the descriptor was read and carries another id
   //   unreadable  busy, access denied, not JSON, a schema this program does not know: nothing follows from one look
 
-  #look(file, expected, what, dir = path.dirname(file)) {
+  #look(file, expected, subject, dir = path.dirname(file)) {
     const read = readJsonFile(file);
-    const name = path.basename(file);
-    if (read.status === 'missing') return { ok: false, kind: 'missing', definite: true, detail: existsSync(dir) ? `${name} of ${what} is missing` : `the folder of ${what} is missing` };
-    if (read.status !== 'ok') return { ok: false, kind: 'unreadable', definite: false, detail: `${name} of ${what} cannot be read: ${read.detail}` };
+    const name = path.basename(file), what = subject.text;
+    const said = (text, key, params = {}) => detailOf(described(text, key, { file: name, what, ...params }, { what: subject.i18n }));
+    if (read.status === 'missing') return { ok: false, kind: 'missing', definite: true, ...(existsSync(dir) ? said(`${name} of ${what} is missing`, 'errors.storage.look.fileMissing')
+      : said(`the folder of ${what} is missing`, 'errors.storage.look.folderMissing')) };
+    if (read.status !== 'ok') return { ok: false, kind: 'unreadable', definite: false, ...said(`${name} of ${what} cannot be read: ${read.detail}`, 'errors.storage.look.unreadable', { detail: read.detail }) };
     const value = read.value;
     const id = isRecord(value) ? (name === 'storage.json' ? value.rootId : value.id) : null;
-    if (typeof id !== 'string' || !Number.isInteger(value.schema)) return { ok: false, kind: 'unreadable', definite: false, detail: `${name} of ${what} is not a description` };
-    if (id !== expected) return { ok: false, kind: 'replaced', definite: true, detail: `the folder of ${what} holds another one: ${id}` };
+    if (typeof id !== 'string' || !Number.isInteger(value.schema)) return { ok: false, kind: 'unreadable', definite: false, ...said(`${name} of ${what} is not a description`, 'errors.storage.look.notDescription') };
+    if (id !== expected) return { ok: false, kind: 'replaced', definite: true, ...said(`the folder of ${what} holds another one: ${id}`, 'errors.storage.look.replaced', { id }) };
     const known = name === 'storage.json' ? LAYOUT : DESCRIPTOR;
-    // Exactly the schema this program writes; next to any other nothing is written.
-    if (value.schema !== known) return { ok: false, kind: 'unreadable', definite: false, detail: `${name} of ${what} has schema ${value.schema}; this program knows ${known}` };
+    if (value.schema !== known && !(name === 'storage.json' && value.schema === 1 && this.layout === 1)) return { ok: false, kind: 'unreadable', definite: false,
+      ...said(`${name} of ${what} has schema ${value.schema}; this program knows ${known}`, 'errors.storage.look.schema', { schema: value.schema, known }) };
     return null;
   }
 
-  #lookHome() { return this.#look(this.paths.storageFile, this.rootId, 'the data directory', this.paths.home); }
-  #lookProject(project) { return this.#lookHome() ?? this.#look(projectPaths(project.dir).file, project.id, `project ${project.id}`); }
+  #lookHome() {
+    const problem = this.#look(this.paths.storageFile, this.rootId, described('the data directory', 'errors.storage.subject.home'), this.paths.home);
+    if (problem) return problem;
+    const found = classifyHome(this.home);
+    if (found.state === 'ready' && found.rootId === this.rootId && found.layout >= this.layout) {
+      this.layout = found.layout;
+      if (found.guard === 'ok') return null;
+      try { this.layout = repairJournalLayout(this.paths, this.rootId, this.lock, this.layout); return null; }
+      catch { /* The next storage check will retry the recognized transition. */ }
+    }
+    return { ok: false, kind: 'unreadable', definite: false,
+      ...detailOf(found.reason ? { text: found.reason, i18n: found.reasonI18n } : programText('errors.journal.rootIncomplete')) };
+  }
+  #lookProject(project) {
+    return this.#lookHome() ?? this.#look(projectPaths(project.dir).file, project.id, described(`project ${project.id}`, 'errors.storage.subject.project', { id: project.id }));
+  }
   checkHome() { return this.#lookHome() ?? { ok: true }; }
   checkProject(projectId) { return this.#lookProject(this.#project(projectId)) ?? { ok: true }; }
   /** The data directory, the project and the chat descriptor: is the chat folder ours? The message store is asked apart. */
   #lookChat(chat) {
     const project = this.catalog.projects.find(p => p.id === chat.projectId);
-    if (!project) return { ok: false, kind: 'missing', definite: true, detail: `project ${chat.projectId} of the chat is not in the list` };
-    return this.#lookProject(project) ?? this.#look(this.#at(chat).file, chat.id, `chat ${chat.id}`);
+    if (!project) return { ok: false, kind: 'missing', definite: true,
+      ...detailOf(described(`project ${chat.projectId} of the chat is not in the list`, 'errors.storage.look.projectNotListed', { id: chat.projectId })) };
+    return this.#lookProject(project) ?? this.#look(this.#at(chat).file, chat.id, described(`chat ${chat.id}`, 'errors.storage.subject.chat', { id: chat.id }));
   }
 
   #guardHome() {
     const found = this.#lookHome();
-    if (found) fail('storage-unavailable', `the data directory is unavailable: ${found.detail}`, { kind: found.kind, definite: found.definite, detail: found.detail });
+    if (found) failWith('storage-unavailable', described(`the data directory is unavailable: ${found.detail}`, 'errors.storage.homeUnavailable', { detail: found.detail }, { detail: found.detailI18n }),
+      { kind: found.kind, definite: found.definite, detail: found.detail });
   }
 
   #guardProject(project) {
     const found = this.#lookProject(project);
-    if (found) fail('storage-unavailable', `the folder of project ${project.id} is unavailable: ${found.detail}`, { projectId: project.id, kind: found.kind, definite: found.definite, detail: found.detail });
+    if (found) failWith('storage-unavailable', described(`the folder of project ${project.id} is unavailable: ${found.detail}`, 'errors.storage.projectUnavailable',
+      { id: project.id, detail: found.detail }, { detail: found.detailI18n }), { projectId: project.id, kind: found.kind, definite: found.definite, detail: found.detail });
   }
 
   // ---- projects -------------------------------------------------------------------------------------
@@ -355,11 +369,11 @@ export class Storage {
    * name and appears under its readable name in one step. → the project of the catalog view.
    */
   createProject({ name, paths = [] } = {}, { kind } = {}) {
-    if (!isText(name)) fail('invalid', 'the project name is required');
-    if (!Array.isArray(paths) || paths.some(p => typeof p !== 'string')) fail('invalid', 'the project folders must be a list of paths');
+    if (!isText(name)) failWith('invalid', described('the project name is required', 'errors.field.projectNameRequired'));
+    if (!Array.isArray(paths) || paths.some(p => typeof p !== 'string')) failWith('invalid', described('the project folders must be a list of paths', 'errors.storage.projectPaths'));
     const parent = this.paths.projectsDir;
     this.#guardHome();
-    if (!existsSync(parent)) fail('storage-unavailable', `the projects folder is missing: ${parent}`, { kind: 'missing', definite: true });
+    if (!existsSync(parent)) failWith('storage-unavailable', described(`the projects folder is missing: ${parent}`, 'errors.storage.projectsMissing', { path: parent }), { kind: 'missing', definite: true });
     const room = projectRoom(parent);
     const id = longId('p');
     const at = now();
@@ -386,7 +400,7 @@ export class Storage {
   saveProject(projectId) {
     const project = this.#project(projectId);
     this.#guardProject(project);
-    if (!isText(project.name) || !Array.isArray(project.paths)) fail('invalid', 'a project needs a name and a list of folders');
+    if (!isText(project.name) || !Array.isArray(project.paths)) failWith('invalid', described('a project needs a name and a list of folders', 'errors.storage.projectShape'));
     writeJsonFile(projectPaths(project.dir).file, persistProject(project));
   }
 
@@ -398,7 +412,7 @@ export class Storage {
    */
   removeProject(projectId) {
     const project = this.#project(projectId);
-    if (this.catalog.chats.some(chat => chat.projectId === projectId)) fail('conflict', 'the project still has chats');
+    if (this.catalog.chats.some(chat => chat.projectId === projectId)) failWith('conflict', described('the project still has chats', 'errors.project.hasChats'));
     const kept = this.#retire(project, this.#lookProject(project), { projectId }, () => removedProjectRoom(project.dir));
     this.catalog.projects = this.catalog.projects.filter(p => p.id !== projectId);
     return kept;
@@ -409,11 +423,12 @@ export class Storage {
    * from a look that failed. The new name keeps as much of the old one as the path budget leaves; the old
    * name in full is written into the folder first, and that is what keeps it from being given again.
    */
-  #retire(item, found, details, room) {
-    if (found?.kind === 'unreadable') fail('storage-unavailable', `the folder cannot be checked, so nothing is removed: ${found.detail}`, { ...details, kind: found.kind, definite: false, detail: found.detail });
+  #retire(item, found, details, room, metadata = {}) {
+    if (found?.kind === 'unreadable') failWith('storage-unavailable', described(`the folder cannot be checked, so nothing is removed: ${found.detail}`, 'errors.storage.removeUnchecked',
+      { detail: found.detail }, { detail: found.detailI18n }), { ...details, kind: found.kind, definite: false, detail: found.detail });
     if (found) return { path: null, retained: false };
     const hidden = path.join(path.dirname(item.dir), removedName(item.id, path.basename(item.dir), room()));
-    noteRemoved(item.dir);
+    noteRemoved(item.dir, { id:item.id, ...metadata });
     try { renameBusy(item.dir, hidden); } catch (error) { forgetRemoved(item.dir); throw error; }
     return { path: hidden, retained: true };
   }
@@ -430,9 +445,9 @@ export class Storage {
    */
   async createChat({ projectId, name, agents, creationOperation } = {}, { createStore, control } = {}) {
     const project = this.#project(projectId);
-    if (!isText(name)) fail('invalid', 'the chat name is required');
+    if (!isText(name)) failWith('invalid', described('the chat name is required', 'errors.field.chatNameRequired'));
     const team = teamProblem(agents);
-    if (team) fail('invalid', team);
+    if (team) failWith('invalid', team);
     if (typeof createStore !== 'function') fail('invalid', 'createStore is required to create a chat');
     this.#guardProject(project);
     const parent = projectPaths(project.dir).chatsDir;
@@ -475,9 +490,9 @@ export class Storage {
   saveChat(chatId) {
     const chat = this.#chat(chatId);
     this.guardChat(chatId);
-    if (!isText(chat.name)) fail('invalid', 'the chat name is required');
+    if (!isText(chat.name)) failWith('invalid', described('the chat name is required', 'errors.field.chatNameRequired'));
     const team = teamProblem(chat.agents);
-    if (team) fail('invalid', team);
+    if (team) failWith('invalid', team);
     writeJsonFile(this.#at(chat).file, persistChat(chat));
   }
 
@@ -492,12 +507,13 @@ export class Storage {
     const chat = this.#chat(chatId);
     this.guardChat(chatId);
     if (chat.bindings !== 'ok' && !recover) {
-      fail('conflict', `bindings.json of chat ${chatId} is ${chat.bindings}; sessions are not started anew without an explicit recovery`, { chatId, bindings: chat.bindings });
+      failWith('conflict', described(`bindings.json of chat ${chatId} is ${chat.bindings}; sessions are not started anew without an explicit recovery`,
+        chat.bindings === 'missing' ? 'errors.storage.bindingsMissing' : 'errors.storage.bindingsDamaged', { id: chatId }), { chatId, bindings: chat.bindings });
     }
     const records = new Map(this.records.get(chatId) ?? []);      // a copy: what is remembered changes only after the file is written
     for (const agent of chat.agents) {
       if (agent.session === null || agent.session === undefined) continue;
-      if (!isRecord(agent.session)) fail('invalid', `the session of participant ${agent.id} is not a record`);
+      if (!isRecord(agent.session)) failWith('invalid', described(`the session of participant ${agent.id} is not a record`, 'errors.storage.sessionNotRecord', { id: agent.id }));
       records.set(agent.id, clone(agent.session));
     }
     this.ensureChatDir(chatId, 'sessions');
@@ -522,12 +538,12 @@ export class Storage {
    * → { path, retained }: where the folder is now. A folder that has gone or is not this chat's any more is
    * not ours to rename: only the list entry goes, and the answer is { path: null, retained: false }.
    */
-  removeChat(chatId) {
+  removeChat(chatId, retained) {
     const chat = this.#chat(chatId);
-    if (this.holds.has(chatId)) fail('conflict', 'stop the chat before removing it');
+    if (this.holds.has(chatId)) failWith('conflict', described('stop the chat before removing it', 'errors.storage.stopBeforeRemove'));
     // A chat whose message store has gone is still ours: it is the descriptors that say whose folder this is.
     const project = this.catalog.projects.find(p => p.id === chat.projectId);
-    const kept = this.#retire(chat, this.#lookChat(chat), { chatId }, () => removedChatRoom(project.dir));
+    const kept = this.#retire(chat, this.#lookChat(chat), { chatId }, () => removedChatRoom(project.dir), retained ? { retained } : {});
     for (const key of [...this.journals.keys()]) if (key.startsWith(`${chatId}/`)) this.journals.delete(key);
     this.records.delete(chatId);
     this.catalog.chats = this.catalog.chats.filter(c => c.id !== chatId);
@@ -535,6 +551,41 @@ export class Storage {
   }
 
   // ---- is the chat folder still the one we know? ----------------------------------------------------
+
+  // Read-only inspection. No marker repair, creation, health timer or provider callback.
+  inspectHistory(chatId, agentId) {
+    const chat = this.#chat(chatId);
+    this.inspectChat(this.#project(chat.projectId), chat, agentId);
+  }
+
+  // Also usable on a retained chat without registering it or opening a provider.
+  inspectChat(project, chat, agentId) {
+    const refuse = () => { throw editorError('conflict', 'errors.turn.changed'); };
+    const description = (file, id) => {
+      if (lstatSync(file).isSymbolicLink()) refuse();
+      const data = readJsonFile(file).value;
+      if (data?.schema !== DESCRIPTOR || data.id !== id) refuse();
+      return data;
+    };
+    try {
+      for (const dir of [this.home, this.paths.projectsDir, project.dir, path.dirname(chat.dir), chat.dir]) {
+        const stat = lstatSync(dir);
+        if (stat.isSymbolicLink() || !stat.isDirectory()) refuse();
+      }
+      const home = classifyHome(this.home);
+      if (home.state !== 'ready' || home.rootId !== this.rootId ||
+          home.layout !== this.layout || home.guard !== 'ok') refuse();
+      description(projectPaths(project.dir).file, project.id);
+      if (path.dirname(chat.dir) !== projectPaths(project.dir).chatsDir) refuse();
+      const descriptor = description(chatPaths(chat.dir).file, chat.id);
+      if (descriptor.projectId && descriptor.projectId !== project.id) refuse();
+      if (agentId !== undefined) {
+        const agent = chat.agents.find(a => a.id === agentId);
+        const member = descriptor.agents?.find(a => a.id === agentId);
+        if (!agent || !member || member.generation !== agent.generation) refuse();
+      }
+    } catch { refuse(); }
+  }
 
   /**
    * One look at where a chat stands: the data directory (storage.json and its root id), the project
@@ -553,14 +604,15 @@ export class Storage {
     const found = this.#lookChat(chat);
     if (found) return found;
     // Without Git: an agent that keeps working must not write its journal for minutes next to a store that is gone.
-    if (!existsSync(this.#at(chat).storeHead)) return { ok: false, kind: 'missing', definite: true, detail: 'the message store is missing' };
+    if (!existsSync(this.#at(chat).storeHead)) return { ok: false, kind: 'missing', definite: true, ...detailOf(described('the message store is missing', 'errors.storage.look.storeMissing')) };
     return { ok: true };
   }
 
   /** The same look, as a refusal: EditorError('storage-unavailable') with { chatId, kind, definite, detail }. */
   guardChat(chatId) {
     const found = this.checkChat(chatId);
-    if (!found.ok) fail('storage-unavailable', `the folder of chat ${chatId} is unavailable: ${found.detail}`, { chatId, kind: found.kind, definite: found.definite, detail: found.detail });
+    if (!found.ok) failWith('storage-unavailable', described(`the folder of chat ${chatId} is unavailable: ${found.detail}`, 'errors.storage.chatUnavailable',
+      { id: chatId, detail: found.detail }, { detail: found.detailI18n }), { chatId, kind: found.kind, definite: found.definite, detail: found.detail });
   }
 
   /**
@@ -609,19 +661,48 @@ export class Storage {
     if (!this.journals.has(key)) {
       const at = this.#at(this.#chat(chatId));
       const file = at.journalFile(participant(agentId));
-      this.journals.set(key, new Journal(file, { before: () => {
-        if (existsSync(at.journalDir)) this.guardChat(chatId);
+      const journal = new Journal(file, { ...this.journalOptions, parent: at.sessionsDir, protect: () => {
+        try { this.layout = protectJournalLayout(this.paths, this.rootId, this.lock, this.layout, this.journalOptions?.writeLayout); }
+        finally {
+          const found = classifyHome(this.home);
+          if (found.rootId === this.rootId && found.layout === LAYOUT) this.layout = LAYOUT;
+        }
+      }, before: () => {
+        if (journal.last || journal.pendingWrite || existsSync(at.journalDir)) this.guardChat(chatId);
         else this.ensureChatDir(chatId, 'sessions', 'journal');
-      } }));
+      } });
+      this.journals.set(key, journal);
     }
     return this.journals.get(key);
   }
 
-  hasJournal(chatId, agentId) { return this.journals.has(`${chatId}/${agentId}`) || existsSync(this.journalFile(chatId, agentId)); }
+  // A state snapshot must not open every journal in every project. The existing
+  // event replay opens the selected chat's journals before emitting 'state'.
+  tokenSummary(chatId, agentId) {
+    const tokens = this.journals.get(`${chatId}/${agentId}`)?.tokens;
+    if (tokens) return { ...tokens.summary(), ...(tokens.contextWindow ? { contextWindow: { ...tokens.contextWindow } } : {}) };
+  }
+
+  hasJournal(chatId, agentId) {
+    const known = this.journals.get(`${chatId}/${agentId}`);
+    const { base, chain, parts, index } = journalPaths(this.journalFile(chatId, agentId));
+    let available;
+    try { available = readdirSync(path.dirname(base)); }
+    catch (error) { if (error.code !== 'ENOENT') throw error; }
+    const names = new Set([base, chain, parts, index].map(file => path.basename(file).toLowerCase()));
+    return Boolean(known?.last || known?.pendingWrite || available?.some(name => names.has(name.toLowerCase())));
+  }
+
+  journalProblem(chatId, agentId) { return this.journals.get(`${chatId}/${agentId}`)?.problem ?? null; }
+
+  openedJournals(chatId) {
+    const prefix = chatId + '/';
+    return [...this.journals].filter(([key]) => key.startsWith(prefix)).map(([, journal]) => journal);
+  }
 }
 
 function participant(agentId) {
-  if (!AGENT_ID.test(agentId ?? '')) fail('invalid', `not a participant id: ${agentId}`);
+  if (!AGENT_ID.test(agentId ?? '')) failWith('invalid', described(`not a participant id: ${agentId}`, 'errors.storage.notParticipant', { id: agentId }));
   return agentId;
 }
 

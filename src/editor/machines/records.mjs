@@ -3,9 +3,11 @@ import { watch } from 'node:fs';
 import path from 'node:path';
 import { randomUUID } from 'node:crypto';
 import { encodeRecord, decodeRecord, toText } from './wire.mjs';
+import { programError } from '../layout.mjs';
 
 const INTERVALS = [15000, 60000, 300000, 900000, 3600000];
-const fail = text => { throw Object.assign(new Error(text), { kind: 'bridge-conflict' }); };
+/** A refusal of the record exchange: canonical Russian message, its catalog descriptor and the kind that stops the link. */
+const fail = (key, params) => { throw Object.assign(programError(key, params), { kind: 'bridge-conflict' }); };
 export function createRecordSync({ links, registry, open, save, send, seal, changed = () => {}, now = Date.now }) {
   const workers = new Map(), watchers = new Map(), signals = new Map(), heads = new Map(), retries = new Map();
   const dirty = new Set(), requested = new Set();
@@ -19,7 +21,10 @@ export function createRecordSync({ links, registry, open, save, send, seal, chan
   const rowFor = (pairId, conversationId) => links().find(row => row.pairId === pairId && row.conversationId === conversationId);
   const interval = step => INTERVALS[Math.min(step, INTERVALS.length - 1)] * (step > 1 ? .9 + Math.random() * .2 : 1);
   function problem(row, error) {
-    row.error = String(error.message).slice(0, 240);
+    // An own refusal keeps its catalog descriptor next to the canonical text; a foreign one stays literal.
+    const text = String(error.message);
+    row.error = text.slice(0, 240);
+    if (error.i18n && text.length <= 240) row.errorI18n = error.i18n; else delete row.errorI18n;
     if (['bridge-conflict', 'store-mismatch', 'store-missing'].includes(error.kind)) row.state = 'error';
     save(); changed();
   }
@@ -52,7 +57,7 @@ export function createRecordSync({ links, registry, open, save, send, seal, chan
       row.registered = registration; save();
     }
     const [record] = await link.call('bridgeExport', { after: seq - 1, limit: 1 });
-    if (!record || record.seq !== seq) fail('Не найдена исходящая запись');
+    if (!record || record.seq !== seq) fail('errors.machines.recordMissing');
     const frame = await seal(row.pairId, 'record', encodeRecord(record), row.sending?.seq === seq ? row.sending.packetId : undefined);
     const old = row.sending?.seq === seq ? row.sending : null;
     row.sending = { seq, packetId: frame.packetId, small: Boolean(toText(frame.frame)), attempts: (old?.attempts ?? 0) + 1,
@@ -130,19 +135,19 @@ export function createRecordSync({ links, registry, open, save, send, seal, chan
   }
   async function receive(pairId, kind, data) {
     const peer = registry.getPeer(pairId);
-    if (!peer?.scopes.includes('conversations')) fail('Обмен чатами для этой пары не разрешён');
+    if (!peer?.scopes.includes('conversations')) fail('errors.machines.pairChatsOff');
     try {
     if (kind === 'heads') {
-      if (!Array.isArray(data.heads) || data.heads.length > 100) fail('Неверный список позиций');
+      if (!Array.isArray(data.heads) || data.heads.length > 100) fail('errors.machines.headsInvalid');
       for (const h of data.heads) {
         const row = rowFor(pairId, h.conversationId);
         if (!row || !ready(row)) continue;
         try {
-          if (h.origin !== peer.peer.installationId || !Number.isSafeInteger(h.seq) || h.seq < 0 || !/^[a-f0-9]{64}$/.test(h.chainHash)) fail('Неверная позиция соседа');
+          if (h.origin !== peer.peer.installationId || !Number.isSafeInteger(h.seq) || h.seq < 0 || !/^[a-f0-9]{64}$/.test(h.chainHash)) fail('errors.machines.headInvalid');
           const link = await local(row), pos = await link.call('bridgeReceived', { origin: h.origin });
           // An older heads snapshot can arrive after a newer record. Reply with
           // our stored position; only its source can compare it to current history.
-          if (h.seq === pos.seq && h.chainHash !== pos.chainHash) fail('Цепочка соседа не совпадает');
+          if (h.seq === pos.seq && h.chainHash !== pos.chainHash) fail('errors.machines.chainMismatch');
           await send(pairId, h.seq <= pos.seq ? 'ack' : 'request', { conversationId: row.conversationId, origin: h.origin,
             throughSeq: pos.seq, chainHash: pos.chainHash, ...(typeof data.probeId === 'string' ? { probeId: data.probeId } : {}) });
         } catch (error) { problem(row, error); }
@@ -155,7 +160,7 @@ export function createRecordSync({ links, registry, open, save, send, seal, chan
     const link = await local(row);
     try {
       if (kind === 'register') {
-        if (!Array.isArray(data.registrations) || data.registrations.length > 256) fail('Неверный список участников');
+        if (!Array.isArray(data.registrations) || data.registrations.length > 256) fail('errors.machines.registrationsInvalid');
         await link.call('bridgeRegister', { installationId: peer.peer.installationId, registrations: data.registrations });
       } else if (kind === 'record') {
         const pos = await link.call('bridgeImport', { record, installationId: peer.peer.installationId });
@@ -163,17 +168,17 @@ export function createRecordSync({ links, registry, open, save, send, seal, chan
           throughSeq: pos.seq, chainHash: pos.chainHash });
         if (!pos.duplicate && !pos.missing) changed(row.chatId); // Only ordinary addressed delivery can invoke a model.
       } else if (kind === 'ack' || kind === 'request') {
-        if (data.origin !== registry.identity().installationId) fail('ACK относится к другой установке');
+        if (data.origin !== registry.identity().installationId) fail('errors.machines.ackOtherInstallation');
         await link.call('bridgeAck', data);
         const probe = probes.get(pairId), fresh = data.probeId && data.probeId === probe?.probeId;
-        if (fresh && data.throughSeq < (probe.baselines.get(row.conversationId) ?? 0)) fail('Сосед потерял уже подтверждённые записи');
+        if (fresh && data.throughSeq < (probe.baselines.get(row.conversationId) ?? 0)) fail('errors.machines.recordsLost');
         if (fresh && row.reconciling) { row.reconciling = false; save(); changed(row.chatId); }
         if (data.throughSeq < (row.ack?.seq ?? 0)) {
           if (!fresh && kind === 'request') await announce(pairId);
           return; // delayed ACK/request is not evidence of rollback
         }
         if (data.throughSeq > (row.ack?.seq ?? 0) || !row.ack) {
-          row.ack = { seq: data.throughSeq, chainHash: data.chainHash }; row.sending = null; row.error = null; save();
+          row.ack = { seq: data.throughSeq, chainHash: data.chainHash }; row.sending = null; row.error = null; delete row.errorI18n; save();
         }
         if (kind === 'request') {
           const previous = lastRequest.get(row.chatId);

@@ -2,11 +2,13 @@ import path from "node:path";
 import { stat, realpath } from "node:fs/promises";
 import { fileURLToPath } from "node:url";
 import { classifyLink } from "./ui/links.js";
+import { editorError, programField } from "./layout.mjs";
 
-const invalid = (message) => Object.assign(new Error(message), { code: "invalid" });
+/** A rejected link for a person: canonical Russian message, catalog descriptor, code `invalid`. */
+const invalid = (key) => editorError("invalid", key);
 export function fileTarget(target, { cwd, platform = process.platform } = {}) {
   const link = classifyLink(target, { explicit: true });
-  if (link?.kind !== "file") throw invalid("Нужна ссылка на файл или папку.");
+  if (link?.kind !== "file") throw invalid('errors.links.fileExpected');
   const windows = platform === "win32", paths = windows ? path.win32 : path.posix;
   let value = target, location = null;
   const suffix = value.match(/(?::(\d+)(?::(\d+))?|#L(\d+)(?:C(\d+))?(?:-L?\d+(?:C\d+)?)?)$/);
@@ -19,25 +21,25 @@ export function fileTarget(target, { cwd, platform = process.platform } = {}) {
       const url = new URL(value);
       if (url.search || url.hash) throw new Error("query/fragment");
       value = fileURLToPath(url, { windows });
-    } catch { throw invalid("Некорректная файловая ссылка."); }
+    } catch { throw invalid('errors.links.badFileLink'); }
   }
-  if (/[\u0000-\u001f\u007f\u202a-\u202e\u2066-\u2069]/.test(value)) throw invalid("В пути есть невидимые управляющие символы.");
+  if (/[\u0000-\u001f\u007f\u202a-\u202e\u2066-\u2069]/.test(value)) throw invalid('errors.links.controlCharacters');
   if (windows) {
     if (/^\/[a-z]:[\\/]/i.test(value)) value = value.slice(1);
     value = value.replaceAll("/", "\\");
     if (/^\\\\[?.]\\/.test(value) || /[<>"|*?\u0000-\u001f]/.test(value) || /:/.test(value.replace(/^[a-z]:/i, "")))
-      throw invalid("Неподдерживаемый путь Windows.");
+      throw invalid('errors.links.windowsPath');
     if (/^[a-z]:[^\\]/i.test(value) || (/^\\/.test(value) && !/^\\\\[^\\]+\\[^\\]+/.test(value)))
-      throw invalid("Укажите полный путь с буквой диска или относительный путь.");
-  } else if (/^[a-z]:[\\/]|^\\\\/i.test(value)) throw invalid("Этот путь предназначен для Windows.");
+      throw invalid('errors.links.fullPath');
+  } else if (/^[a-z]:[\\/]|^\\\\/i.test(value)) throw invalid('errors.links.windowsOnly');
   const relative = !paths.isAbsolute(value);
-  if (relative && (!cwd || !paths.isAbsolute(cwd))) throw invalid("Для относительной ссылки нужна рабочая папка агента.");
+  if (relative && (!cwd || !paths.isAbsolute(cwd))) throw invalid('errors.links.relativeNeedsCwd');
   return { path: paths.resolve(relative ? cwd : value, relative ? value : ""), base: relative ? cwd : null, location };
 }
 
 export async function resolveLink(target, context = {}, filesystem = { stat, realpath }) {
   const link = classifyLink(target, { explicit: true });
-  if (!link) throw invalid("Поддерживаются веб-ссылки HTTP/HTTPS и ссылки на файлы.");
+  if (!link) throw invalid('errors.links.unsupported');
   if (link.kind === "web") return link;
   const result = { kind: "file", target, ...fileTarget(target, context), exists: false, physicalPath: null, entryType: null };
   result.networkHost = result.path.startsWith("\\\\") ? result.path.split("\\")[2] : null;
@@ -45,13 +47,13 @@ export async function resolveLink(target, context = {}, filesystem = { stat, rea
     return { ...result, exists: null, requiresNetworkCheck: true };
   try {
     const info = await filesystem.stat(result.path);
-    if (!info.isFile() && !info.isDirectory()) throw invalid("Путь не указывает на обычный файл или папку.");
+    if (!info.isFile() && !info.isDirectory()) throw invalid('errors.links.notFileOrFolder');
     result.physicalPath = await filesystem.realpath(result.path);
     result.exists = true;
     result.entryType = info.isDirectory() ? "directory" : "file";
   } catch (error) {
     if (!["ENOENT", "ENOTDIR", "EACCES", "EPERM"].includes(error.code)) throw error;
-    result.error = ["EACCES", "EPERM"].includes(error.code) ? "Нет доступа к этому пути." : "Файл или папка не найдены.";
+    Object.assign(result, programField("error", ["EACCES", "EPERM"].includes(error.code) ? "errors.links.noAccess" : "errors.links.notFound"));
   }
   return result;
 }

@@ -1,0 +1,8 @@
+{
+  "version": "2.5.1",
+  "platform": "win32-x64",
+  "url": "https://github.com/anomalyco/opencode/releases/download/v2.5.1/opencode-windows-x64.zip",
+  "archiveSha256": "0072544b2a8bc9c8abbd866c7989bf41e70e8ff003b077acec8edbe63e7fe430",
+  "executableSha256": "d0861603553b7c5d247c7ade3b012cfada9214fd3d12b48dc43c64299e33b049",
+  "executableBytes": 276450696
+}

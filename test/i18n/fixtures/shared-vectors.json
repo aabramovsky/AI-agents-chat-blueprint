@@ -1,0 +1,46 @@
+{
+  "about": "Checked by the program's runtime (test/i18n/shared-vectors.test.mjs) and by the Telegram login window (test/telegram-control/py/test_texts.py). expected null: the text cannot be completed and the key is shown.",
+  "interpolation": [
+    { "template": "Подключён: {{name}}.", "params": { "name": "Иван Петров" }, "expected": "Подключён: Иван Петров." },
+    { "template": "{{a}} and {{b}}", "params": { "a": "{{b}}", "b": "x" }, "expected": "{{b}} and x" },
+    { "template": "{{value}}", "params": { "value": "$& $' $` $1 \\1 \\g<0> %s {0} <b>&amp;</b>" }, "expected": "$& $' $` $1 \\1 \\g<0> %s {0} <b>&amp;</b>" },
+    { "template": "{{path}}", "params": { "path": "C:\\Users\\Иван\\{{x}}" }, "expected": "C:\\Users\\Иван\\{{x}}" },
+    { "template": "wait {{seconds}} s", "params": { "seconds": 120 }, "expected": "wait 120 s" },
+    { "template": "{{n}}|{{m}}|{{z}}", "params": { "n": 0, "m": -3, "z": 2.0 }, "expected": "0|-3|2" },
+    { "template": "{{n}}", "params": { "n": 1.5 }, "expected": "1.5" },
+    { "template": "{{n}}", "params": { "n": 0.25 }, "expected": "0.25" },
+    { "template": "{{name}} 😀 «{{name}}»", "params": { "name": "试" }, "expected": "试 😀 «试»" },
+    { "template": "{{ name }} {{1x}} {name} {{name", "params": { "name": "x" }, "expected": "{{ name }} {{1x}} {name} {{name" },
+    { "template": "no placeholders", "params": { "unused": "x" }, "expected": "no placeholders" },
+    { "template": "{{missing}}", "params": {}, "expected": null },
+    { "template": "{{flag}}", "params": { "flag": true }, "expected": null },
+    { "template": "{{nothing}}", "params": { "nothing": null }, "expected": null },
+    { "template": "{{list}}", "params": { "list": ["a"] }, "expected": null },
+    { "template": "{{object}}", "params": { "object": { "a": 1 } }, "expected": null },
+    { "template": "{{a}} {{b}}", "params": { "a": "x" }, "expected": null }
+  ],
+  "fallback": [
+    { "catalogs": { "ru": { "k": "ru {{x}}" }, "en": { "k": "en {{x}}" } }, "language": "ru", "params": { "x": "1" }, "expected": "ru 1" },
+    { "catalogs": { "ru": { "k": "ru {{x}}" }, "en": { "k": "en {{x}}" } }, "language": "en", "params": { "x": "1" }, "expected": "en 1" },
+    { "catalogs": { "ru": {}, "en": { "k": "en {{x}}" } }, "language": "ru", "params": { "x": "1" }, "expected": "en 1" },
+    { "catalogs": { "ru": { "k": "ru {{y}}" }, "en": { "k": "en" } }, "language": "ru", "params": {}, "expected": "en" },
+    { "catalogs": { "ru": { "k": "ru" }, "en": {} }, "language": "en", "params": {}, "expected": "k" },
+    { "catalogs": { "ru": {}, "en": {} }, "language": "ru", "params": {}, "expected": "k" }
+  ],
+  "culture": [
+    { "cultures": ["ru-RU", "en-US"], "expected": "ru" },
+    { "cultures": ["en-US", "ru-RU"], "expected": "ru" },
+    { "cultures": ["en-US", "en-GB"], "expected": "en" },
+    { "cultures": ["de-DE", "fr-FR"], "expected": "en" },
+    { "cultures": ["RU", "en-US"], "expected": "ru" },
+    { "cultures": ["ru", "uk-UA"], "expected": "ru" },
+    { "cultures": ["rue-UA", "en-US"], "expected": "en" },
+    { "cultures": ["en-RU", "en-US"], "expected": "en" },
+    { "cultures": ["", "ru-RU"], "regional": "en-US", "expected": "en" },
+    { "cultures": ["ru-RU"], "regional": "en-US", "expected": "en" },
+    { "cultures": null, "regional": "ru-RU", "expected": "ru" },
+    { "cultures": null, "regional": "ru", "expected": "ru" },
+    { "cultures": null, "regional": "de-DE", "expected": "en" },
+    { "cultures": null, "regional": null, "expected": "en" }
+  ]
+}

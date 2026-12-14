@@ -1,7 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import path from 'node:path';
-import { unlinkSync } from 'node:fs';
+import { appendFileSync, existsSync, mkdirSync, readFileSync, readdirSync, symlinkSync, unlinkSync, writeFileSync } from 'node:fs';
 import { openManager } from '../../src/editor/manager.mjs';
 import { fakeDriver } from '../../src/editor/providers/fake.mjs';
 import { openChat, join, leave, send, who } from '../../src/core/chat.mjs';
@@ -87,6 +87,176 @@ test('failed save is retryable; removing from the launch team preserves history 
   await assert.rejects(m.addAgent(chat.id, member('fresh')), /уже используется/);
   assert.equal(join(x.ctx, { me: 'fresh', session: 'outside' }).participant, 'fresh', 'a former team participant can still return externally');
   assert.ok((await m.guests(chat.id)).guests.some(p => p.id === 'fresh'));
+});
+
+test('ordinary member removal keeps the original history and name across restart without touching exports', async t => {
+  const { manager: m, chat, root } = await setup(t);
+  await m.addAgent(chat.id, { ...member('second'), name: 'Другой агент' });
+  await m.startChat(chat.id);
+  await m.stopChat(chat.id);
+  const home = m.storage.home;
+  const oldArchive = path.join(home, 'deleted-chats-history');
+  mkdirSync(oldArchive);
+  writeFileSync(path.join(oldArchive, 'previous.txt'), 'keep me');
+  const file = await m.attachments(chat.id, 'second').add({ name: 'документ', bytes: Buffer.from('saved') });
+  m.record(chat.id, 'second', 'input', { source: 'owner', text: 'old message', attachments: [{ id: file.id }] });
+  m.record(chat.id, 'second', 'turn-completed', { outcome: 'ok', usage: { input: 27, cached: 10, output: 3 } });
+  const before = readFileSync(m.storage.journalFile(chat.id, 'second'));
+  const binding = m.storage.bindingOf(chat.id, 'second');
+  const result = await m.updateChat(chat.id, { agents: [member('lead')], teamRevision: m.chat(chat.id).teamRevision });
+  assert.equal(result.archives, undefined);
+  assert.deepEqual(readdirSync(oldArchive), ['previous.txt']);
+  assert.equal(readFileSync(path.join(oldArchive, 'previous.txt'), 'utf8'), 'keep me');
+  await m.close();
+  const reopened = await openManager({ home: path.join(root, 'data'), drivers: { fake: fakeDriver() } });
+  try {
+    const saved = reopened.chat(chat.id);
+    assert.deepEqual(saved.agents.map(a => a.id), ['lead']);
+    assert.equal(saved.formerAgents[0].name, 'Другой агент');
+    assert.equal(saved.formerAgents[0].id, 'second');
+    assert.deepEqual(reopened.storage.bindingOf(chat.id, 'second'), binding);
+    const journal = reopened.storage.journal(chat.id, 'second');
+    assert.deepEqual(readFileSync(journal.file), before);
+    assert.equal(journal.tokens.summary().cached, 10);
+    assert.equal(readFileSync(file.path, 'utf8'), 'saved');
+    assert.deepEqual(readdirSync(oldArchive), ['previous.txt']);
+  } finally { await reopened.close(); }
+});
+
+test('only explicitly requested members are exported, leaving the remaining session intact', async t => {
+  const { manager: m, chat, project, ctx } = await setup(t);
+  await m.addAgent(chat.id, member('other', 'keep prompt'));
+  await m.addAgent(chat.id, member('also-removed'));
+  await m.startChat(chat.id);
+  await m.stopChat(chat.id);
+  const current = m.chat(chat.id);
+  const other = current.agents[1];
+  const nativeId = other.session.id;
+  m.record(chat.id, other.id, 'text', { done: true, text: 'private-other-answer' });
+  const journal = m.storage.journal(chat.id, 'lead');
+  let seq = journal.last;
+  const history = [];
+  const add = (type, data) => history.push(JSON.stringify({ seq: ++seq, type, data, at: new Date().toISOString() }));
+  add('input', { source: 'owner', text: 'first message — начало', attachments: [{ name: 'task.pdf' }] });
+  add('input-status', { status: 'accepted', attemptId: 'delivery-metadata' });
+  for (let n = 0; n < 4100; n++) add('text', { done: true, text: 'line-' + n + '-end' });
+  add('tool', { title: 'test', status: 'completed', output: 'tool result' });
+  add('input', { source: 'chat', text: 'from another agent' });
+  for (let n = 0; n < 101; n++) add('turn-completed', { model: 'small', outcome: 'ok',
+    contextWindow: { used: 100 + n, limit: 400 }, usage: { input: 10, cached: 3, output: 5, reasoning: 1 } });
+  add('turn-completed', { outcome: 'interrupted', contextWindow: { used: 90 } });
+  add('text', { done: true, text: 'last reply' });
+  appendFileSync(journal.file, history.join('\n') + '\n');
+  // The fixture just simulated an external append. A running writer must reject
+  // that substitution. Open the completed fixture as it would be read on startup.
+  assert.throws(() => Array.from(journal.iterate()), { code: 'storage-unavailable' });
+  journal.load();
+  assert.equal(journal.last, seq);
+  const before = readFileSync(journal.file);
+  const oldHead = ctx.store.head();
+  const saving = m.updateChat(chat.id, { agents: [other], teamRevision: current.teamRevision }, ['lead']);
+  await assert.rejects(m.setPermissions(chat.id, other.id, { permissions: other.permissions }), { code: 'conflict' });
+  const view = await saving;
+  assert.equal(view.agents.length, 1);
+  assert.equal(view.agents[0].id, other.id);
+  assert.equal(view.agents[0].coordinator, true);
+  assert.equal(view.agents[0].prompt, 'keep prompt');
+  assert.equal(view.agents[0].session.id, nativeId);
+  assert.equal(ctx.store.head(), oldHead);
+  assert.deepEqual(readFileSync(journal.file), before);
+  assert.equal(view.archives.length, 1);
+  const [archive] = view.archives;
+  assert.equal(readdirSync(archive.folder).length, 2);
+  assert.equal(archive.folder, path.join(m.storage.home, 'deleted-chats-history',
+    'Project - ' + project.id, 'Chat - ' + chat.id));
+  const text = readFileSync(archive.file, 'utf8');
+  for (const content of ['first message — начало', 'task.pdf', 'tool result', 'from another agent', 'last reply'])
+    assert.ok(text.includes(content), content);
+  assert.equal(text.match(/line-\d+-end/g).length, 4100);
+  assert.doesNotMatch(text, /private-other-answer|input-status|delivery-metadata/);
+  const usage = JSON.parse(readFileSync(archive.usage, 'utf8'));
+  assert.equal(usage.agentId, 'lead');
+  assert.deepEqual(usage.summary, { turns: 102, measured: 101, input: 1010, cached: 303, output: 505 });
+  assert.equal(usage.turns.length, 102);
+  assert.equal(usage.turns[0].reasoning, 1);
+  assert.equal(usage.turns[100].contextWindow.used, 200);
+  assert.equal(usage.turns[101].input, undefined);
+  assert.deepEqual(usage.turns[101].contextWindow, { used: 90, limit: null });
+  await m.startChat(chat.id);
+  assert.equal(m.chat(chat.id).agents[0].session.id, nativeId);
+});
+
+test('member archive counts known costs even when the provider omitted token counters', async t => {
+  const { manager: m, chat } = await setup(t);
+  await m.addAgent(chat.id, member('second'));
+  const report = (cost, usage) => m.record(chat.id, 'second', 'turn-completed', { outcome: 'ok', model: 'p/m', cost, usage });
+  const cost = { unit: 'USD', amount: 0.025, source: 'opencode-reported' };
+  report(cost);
+  report({ ...cost, amount: 0.010 }, { input: 12, cached: 2, output: 4 });
+  report({ ...cost, amount: 0 }); // No verified zero price.
+  const page = m.tokenHistory(chat.id, 'second');
+  assert.deepEqual(page.rows.map(row => row.number), [2]);
+  const patch = { agents: [member('lead')], teamRevision: m.chat(chat.id).teamRevision };
+  const [archive] = (await m.updateChat(chat.id, patch, ['second'])).archives;
+  const usage = JSON.parse(readFileSync(archive.usage, 'utf8'));
+  assert.deepEqual(usage.turns[0].cost, cost);
+  for (const key of ['input', 'cached', 'output', 'reasoning']) assert.ok(!(key in usage.turns[0]));
+  assert.equal(usage.turns[1].cost.amount, 0.010);
+  assert.equal(usage.turns[2].cost, undefined);
+  assert.deepEqual(usage.summary, { turns: 3, measured: 1, input: 12, cached: 2, output: 4 });
+  assert.deepEqual(usage.costs, [{ unit: 'USD', amount: 0.035, measured: 2 }]);
+  assert.deepEqual(page.costs, usage.costs);
+});
+
+test('archive rejects stale, live, unrelated and damaged requests without losing the member', async t => {
+  const { manager: m, chat } = await setup(t);
+  await m.addAgent(chat.id, member('second'));
+  const teamRevision = m.chat(chat.id).teamRevision;
+  const patch = { agents: [member('lead')], teamRevision };
+  const archiveRoot = path.join(m.storage.home, 'deleted-chats-history');
+  await assert.rejects(m.updateChat(chat.id, { ...patch, teamRevision: 0 }, ['second']), { code: 'conflict' });
+  for (const ids of [['lead'], ['second', 'second'], ['../x']])
+    await assert.rejects(m.updateChat(chat.id, patch, ids), { code: 'invalid' });
+  await assert.rejects(m.updateChat(chat.id, { agents: [], teamRevision }, ['lead']), { code: 'invalid' });
+  await m.startChat(chat.id);
+  assert.throws(() => m.updateChat(chat.id, patch, ['second']), { code: 'conflict' });
+  await m.stopChat(chat.id);
+  assert.equal(existsSync(archiveRoot), false);
+  writeFileSync(archiveRoot, 'occupied');
+  await assert.rejects(m.updateChat(chat.id, patch, ['second']), { code: 'conflict' });
+  assert.equal(readFileSync(archiveRoot, 'utf8'), 'occupied');
+  unlinkSync(archiveRoot);
+  const file = m.storage.journalFile(chat.id, 'second');
+  appendFileSync(file, '{"invalid":');
+  await assert.rejects(m.updateChat(chat.id, patch, ['second']), { code: 'conflict' });
+  assert.equal(m.chat(chat.id).teamRevision, teamRevision);
+  assert.equal(m.chat(chat.id).agents.length, 2);
+  // Strict verification can reject damage before even creating the export directory.
+  const files = existsSync(archiveRoot) ? readdirSync(archiveRoot, { recursive: true }) : [];
+  assert.deepEqual(files.filter(name => /\.(json|txt)$/.test(name)), []);
+  await assert.rejects(m.updateChat(chat.id, patch, []), { code: 'conflict' });
+  await assert.rejects(m.updateChat(chat.id, patch), { code: 'conflict' });
+  assert.equal(m.chat(chat.id).agents.length, 2);
+  assert.ok(existsSync(file));
+});
+
+test('a new tab without a journal can be archived, but export cannot follow a redirected destination', async t => {
+  const { manager: m, chat, root } = await setup(t);
+  await m.addAgent(chat.id, { ...member('second'), name: '../CON:/restricted*' });
+  m.history(chat.id, 'second');
+  const patch = { agents: [member('lead')], teamRevision: m.chat(chat.id).teamRevision };
+  const archiveRoot = path.join(m.storage.home, 'deleted-chats-history');
+  const other = path.join(root, 'elsewhere');
+  mkdirSync(other);
+  symlinkSync(other, archiveRoot, process.platform === 'win32' ? 'junction' : 'dir');
+  await assert.rejects(m.updateChat(chat.id, patch, ['second']), { code: 'conflict' });
+  assert.deepEqual(readdirSync(other), []);
+  unlinkSync(archiveRoot);
+  const [item] = (await m.updateChat(chat.id, patch, ['second'])).archives;
+  assert.equal(path.dirname(item.file), item.folder);
+  assert.ok(item.folder.startsWith(archiveRoot + path.sep));
+  assert.equal(JSON.parse(readFileSync(item.usage, 'utf8')).summary.turns, 0);
+  assert.ok(readFileSync(item.file, 'utf8').includes('../CON:/restricted*'));
 });
 
 test('parallel invitation and live addition do not register anyone before starting', async t => {

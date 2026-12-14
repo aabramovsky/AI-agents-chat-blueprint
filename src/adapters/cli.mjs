@@ -5,6 +5,7 @@ import { spawn, spawnSync } from 'node:child_process';
 import { randomUUID, createHash } from 'node:crypto';
 import { agentId, local, load, save, core, coreBackground, log, cleanEnv } from './common.mjs';
 import { hook, installHooks, uninstallHooks } from './hooks.mjs';
+import { adapterInstallation, adapterIsEditorGuest } from '../editor/installation-context.mjs';
 import { enqueue } from './codex-queue.mjs';
 import { send, checkConnection } from './codex-bridge.mjs';
 import { currentSession, bindings, launchCommand, installProjectInstructions, waitCommand, hookInstallCommand } from './recovery.mjs';
@@ -77,7 +78,10 @@ export async function deliver(root, id, binding, notice, { queue = enqueue, imme
 }
 
 export async function connect(options, { env = process.env, bridgeCheck = checkConnection, queueCheck = null, startWatcher = start } = {}) {
-  const root = options.chat, id = options.as, dir = local(root, id);
+  const root = options.chat, id = options.as;
+  const installation = adapterInstallation(env.ACHAT_APPLICATION, root);
+  const editorGuest = adapterIsEditorGuest(root, installation);
+  const dir = local(root, id);
   if (options.name !== undefined && options['name-base64'] !== undefined) throw new Error('Choose --name or --name-base64, not both');
   const name = options['name-base64'] === undefined ? options.name : Buffer.from(options['name-base64'], 'base64').toString('utf8');
   if (options.role !== undefined && options['role-file']) throw new Error('Choose --role or --role-file, not both');
@@ -88,7 +92,7 @@ export async function connect(options, { env = process.env, bridgeCheck = checkC
   const mode = options.mode ?? previous?.mode ?? 'after-turn';
   if (options.harness === 'claude' && options.start) throw new Error('Claude uses hooks or one native background wait task, not a Codex watcher');
   if (!['after-turn', 'immediate', 'manual'].includes(mode)) throw new Error('--mode after-turn|immediate|manual required');
-  const guest = openChat(root).config.editorManaged === true || Boolean(options.guest ?? previous?.guest);
+  const guest = editorGuest || Boolean(options.guest || previous?.guest);
   if (guest && mode === 'immediate') throw new Error('Editor guests use after-turn or manual delivery');
   if (mode === 'manual' && options.start) throw new Error('Manual mode does not start a notification watcher');
   if (previous?.enabled && !previous.endedAt && previous.session !== session && !options.takeover) throw new Error('A different session is bound; choose a new participant or use explicit --takeover to continue its role');
@@ -149,18 +153,26 @@ export async function resume(options, dependencies = {}) {
     const matches = candidates.filter(item => item.binding.session === session);
     if (matches.length === 1) chosen = matches[0];
   }
-  if (!chosen) return { resumed: false, reason: options.as ? 'no-binding' : 'no-unique-session-binding',
-    available: candidates.slice(0, 20).map(({ id, binding }) => ({ id, harness: binding.harness, enabled: binding.enabled, ended: Boolean(binding.endedAt) })),
-    hint: options.guest ? 'No matching guest binding. Use a new invitation from the editor; do not install hooks or modify project instructions.'
-      : `New participant: ${launchCommand(options.chat)} adapter connect --as <new-id> --harness ${identity.harness ?? '<codex|claude>'} --role "<assigned role>" --project <project>${identity.harness === 'codex' ? ' --start' : ''}. Codex needs --start; Claude needs install-hooks from nextStep and one background wait. To continue an existing role, specify resume --as <id>.` };
+  if (!chosen) {
+    const installation = adapterInstallation(env.ACHAT_APPLICATION, options.chat);
+    return { resumed: false, reason: options.as ? 'no-binding' : 'no-unique-session-binding',
+      available: candidates.slice(0, 20).map(({ id, binding }) => ({ id, harness: binding.harness, enabled: binding.enabled, ended: Boolean(binding.endedAt) })),
+      hint: options.guest || adapterIsEditorGuest(options.chat, installation)
+        ? 'No matching guest binding. Use a new invitation from the editor; do not install hooks or modify project instructions.'
+        : `New participant: ${launchCommand(options.chat)} adapter connect --as <new-id> --harness ${identity.harness ?? '<codex|claude>'} --role "<assigned role>" --project <project>${identity.harness === 'codex' ? ' --start' : ''}. Codex needs --start; Claude needs install-hooks from nextStep and one background wait. To continue an existing role, specify resume --as <id>.` };
+  }
   if (!chosen.binding.enabled) return { resumed: false, participant: chosen.id, reason: 'disabled', hint: 'The subscription was disconnected; use explicit connect to enable it.' };
   if (!session) throw new Error('Current session is unknown; specify --session from your harness');
   const result = await connect({ ...options, as: chosen.id, harness: chosen.binding.harness, session,
     mode: options.mode ?? chosen.binding.mode, start: chosen.binding.harness === 'codex' && (options.mode ?? chosen.binding.mode) !== 'manual' }, dependencies);
   if (chosen.binding.harness === 'claude') {
     delete result.nextStep; // Resume preserves an explicit uninstall; connect is the setup flow.
-    const record = load(join(local(options.chat, chosen.id), 'hooks-installation.json'));
-    if (!chosen.binding.guest && record?.entries?.length) result.hooks = installHooks(options.chat, chosen.id, resolve(record.configFile, '../..'), { isolatedEnv: record.isolatedEnv ?? false });
+    const dir = local(options.chat, chosen.id);
+    const binding = load(join(dir, 'binding.json'));
+    if (binding?.guest === false) {
+      const record = load(join(dir, 'hooks-installation.json'));
+      if (record?.entries?.length) result.hooks = installHooks(options.chat, chosen.id, resolve(record.configFile, '../..'), { isolatedEnv: record.isolatedEnv ?? false });
+    }
     result.wait = waitCommand(options.chat, chosen.id, session);
     result.note = 'Leave one native background wait task if none is running; it is needed to wake an idle Claude session.';
   }
@@ -256,9 +268,20 @@ async function watch(options) {
 export async function main(argv) {
   const options = parse([...argv]);
   if (options.command === 'resume') return resume(options);
-  const root = options.chat, id = options.as, dir = local(root, id);
+  const root = options.chat, id = options.as;
+  if (options.command === 'connect') return connect(options);
+  if (options.command === 'install-hooks') {
+    return installHooks(root, id, options.project ?? process.cwd(), { isolatedEnv: Boolean(options['isolated-env']) });
+  }
+  if (options.command === 'install-instructions') {
+    const installation = adapterInstallation(process.env.ACHAT_APPLICATION, root);
+    if (adapterIsEditorGuest(root, installation) || load(join(local(root, id), 'binding.json'))?.guest) {
+      throw new Error('Editor guests do not install project instructions');
+    }
+    return installProjectInstructions(root, id, options.project ?? process.cwd());
+  }
+  const dir = local(root, id);
   switch (options.command) {
-    case 'connect': return connect(options);
     case 'start': return start(root, id);
     case 'watch': return watch(options);
     case 'receive': return receiveWake(root, id, options.wake);
@@ -277,8 +300,6 @@ export async function main(argv) {
       if (binding) save(file, { ...binding, enabled: false });
       return { disabled: true, note: 'Watcher exits after its current operation. Already queued messages cannot be retracted.' };
     }
-    case 'install-hooks': return installHooks(root, id, options.project ?? process.cwd(), { isolatedEnv: Boolean(options['isolated-env']) });
-    case 'install-instructions': return installProjectInstructions(root, id, options.project ?? process.cwd());
     case 'uninstall-hooks': return uninstallHooks(root, id);
     case 'hook': {
       const event = JSON.parse(readFileSync(0, 'utf8'));

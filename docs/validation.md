@@ -1,8 +1,20 @@
 # Validation and supported environments
 
+## 0.13.0
+
+[Package and SHA-256](releases/0.13.0/artifact.json) · [Upgrade notes](releases/0.13.0/README.md)
+
+Focused checks covered journal rotation and recovery, turn correlation, task
+assignment, usage and price calculations, retained history, attachments and
+Telegram forwarding. The Windows OpenCode checks used a separate profile and
+a local provider simulator. They do not establish availability or pricing
+of any particular hosted model. Desktop support is scoped to Windows.
+Historical source snapshots, local provider binaries and private message
+corpora are optional test inputs and are excluded from the repository.
+
 ## 0.9.2 neutral texts
 
-Current package: [0.9.2 receipt and SHA-256](releases/0.9.2/artifact.json),
+Historical package: [0.9.2 receipt and SHA-256](releases/0.9.2/artifact.json),
 117 payload files, 686602 bytes. It is the 0.9.1 program with neutral examples
 and input hints, a neutral name for a newly created control agent and the
 pairing trust warning in the packaged editor guide. Compared with 0.9.1, the

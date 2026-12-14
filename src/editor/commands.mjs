@@ -1,7 +1,8 @@
 // Application operations shared by the local control client and remote adapters.
 // This module has no network listener and never executes command text as a shell.
-import { EditorError } from './storage.mjs';
+import { editorError } from './layout.mjs';
 
+// i18n-exempt-begin: the command reference of the control agent (help and its instructions); it is not translated at this stage
 export const COMMANDS = [
   ['machine.status', {}, 'Местная машина, соседи, связи чатов и результаты операций'],
   ['machine.configure', { address: 'win', displayName: 'Рабочий Windows' }, 'Задать адрес и название; адрес фиксируется при первом соединении'],
@@ -45,34 +46,37 @@ export const COMMANDS = [
   ['telegram.account.jobs', { jobId: '' }, 'Статус фоновых операций личного аккаунта (только personal)'],
   ['telegram.account.cancel', { jobId: 'job-id' }, 'Отменить фоновую операцию личного аккаунта (только personal)'],
 ];
+// i18n-exempt-end
 
 const object = value => value && typeof value === 'object' && !Array.isArray(value);
-const invalid = message => { throw new EditorError('invalid', message); };
+// The answer of a command reads in the installation language; its code, operation names and fields do not change.
+const invalid = (key, params) => { throw editorError('invalid', key, params); };
 function id(args, name) {
-  if (typeof args[name] !== 'string' || !args[name].trim()) invalid(`Нужно поле ${name}`);
+  if (typeof args[name] !== 'string' || !args[name].trim()) invalid('errors.command.field', { name });
   return args[name];
 }
 
 export function createCommands({ manager, telegram = () => null } = {}) {
   async function execute(request, { origin = { channel: 'control-agent' } } = {}) {
-    if (!object(request)) invalid('Команда должна быть объектом { operation, args }');
+    if (!object(request)) invalid('errors.command.shape');
     const { operation, args = {} } = request;
-    if (!object(args)) invalid('args должен быть объектом');
+    if (!object(args)) invalid('errors.command.args');
     if (operation === 'help') return { commands: COMMANDS.map(([operation, example, description]) => ({ operation, example, description })) };
     if (typeof operation === 'string' && /^(machine|bridge)\./.test(operation)) {
       const machines = telegram()?.machines;
-      if (!machines) throw new EditorError('not-running', 'Межмашинная связь недоступна');
+      if (!machines) throw editorError('not-running', 'errors.command.machinesUnavailable');
       return machines.execute(operation, args, origin);
     }
     switch (operation) {
       case 'status': return manager.snapshot();
-      case 'environment': return { providers: await manager.discover() };
+      // The control agent reads the provider rows as before; a descriptor of the window stays out of its answer.
+      case 'environment': return { providers: (await manager.discover()).map(({ errorI18n, ...row }) => row) };
       case 'project.save': return { project: await manager.saveProject(args) };
       case 'project.remove': return { removed: await manager.deleteProject(id(args, 'projectId')) };
       case 'chat.create': return { chat: await manager.createChat(args) };
       case 'chat.update': {
         const { chatId, ...changes } = args;
-        if (changes.agents !== undefined && !Number.isInteger(changes.teamRevision)) invalid('Для изменения состава нужен teamRevision из status');
+        if (changes.agents !== undefined && !Number.isInteger(changes.teamRevision)) invalid('errors.command.teamRevision');
         return { chat: await manager.updateChat(id(args, 'chatId'), changes) };
       }
       case 'chat.start': return { chat: await manager.startChat(id(args, 'chatId')) };
@@ -89,14 +93,14 @@ export function createCommands({ manager, telegram = () => null } = {}) {
       case 'telegram.status': return telegram()?.status() ?? { configured: false };
       case 'telegram.map': {
         const bridge = telegram();
-        if (!bridge) throw new EditorError('not-running', 'Telegram не подключён');
+        if (!bridge) throw editorError('not-running', 'errors.command.telegramOff');
         const telegramChatId = args.telegramChatId == null || args.telegramChatId === '' ? undefined : Number(args.telegramChatId);
-        if (telegramChatId !== undefined && !Number.isSafeInteger(telegramChatId)) invalid('Нужен числовой ID группы Telegram');
+        if (telegramChatId !== undefined && !Number.isSafeInteger(telegramChatId)) invalid('errors.command.telegramChatId');
         return bridge.mapChat(id(args, 'chatId'), { telegramChatId, ...(args.folderName !== undefined ? { folderName: args.folderName } : {}), ...(args.folderId !== undefined ? { folderId: args.folderId } : {}) });
       }
       case 'telegram.unmap': {
         const bridge = telegram();
-        if (!bridge) throw new EditorError('not-running', 'Telegram не подключён');
+        if (!bridge) throw editorError('not-running', 'errors.command.telegramOff');
         return bridge.unmapChat(id(args, 'chatId'));
       }
       case 'telegram.access.set':
@@ -109,10 +113,10 @@ export function createCommands({ manager, telegram = () => null } = {}) {
       case 'telegram.account.jobs':
       case 'telegram.account.cancel': {
         const service = telegram();
-        if (!service?.executeAccount) throw new EditorError('not-running', 'Личный коннектор Telegram недоступен');
+        if (!service?.executeAccount) throw editorError('not-running', 'errors.command.personalOff');
         return service.executeAccount(operation, args, origin);
       }
-      default: invalid(`Неизвестная операция: ${String(operation)}. Список: help`);
+      default: invalid('errors.command.unknown', { operation: String(operation) });
     }
   }
   return { execute };

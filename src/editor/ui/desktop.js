@@ -1,3 +1,20 @@
+import { t } from "./i18n.js";
+
+/** The window's own errors carry a code: the label follows the current language; other text is shown as given. */
+function nativeError(data, fallbackKey) {
+  switch (data.code) {
+    case "picker-busy": return t("native.error.pickerBusy");
+    case "too-many-files": return t("native.error.tooManyFiles");
+    case "text-too-large": return t("native.error.textTooLarge");
+    case "image-unreadable": return t("native.error.imageUnreadable");
+    case "image-too-large": return t("native.error.imageTooLarge");
+    case "invalid-path": return t("native.error.invalidPath");
+    case "not-found": return t("native.error.notFound");
+    case "foreground-failed": return t("native.error.foreground");
+    default: return data.error || t(fallbackKey);
+  }
+}
+
 // Send the user action to the foreground native window, not the background host.
 export function pickFolderInDesktop(path = "", { bridge = window.chrome.webview, timeoutMs = 0 } = {}) {
   const id = crypto.randomUUID();
@@ -10,10 +27,10 @@ export function pickFolderInDesktop(path = "", { bridge = window.chrome.webview,
     };
     const receive = ({ data }) => {
       if (data?.type === "folder-result" && data.id === id)
-        finish(data.ok ? null : data.error || "Не удалось открыть выбор папки.", data.path);
+        finish(data.ok ? null : nativeError(data, "ui.desktop.pickFailed"), data.path);
     };
     // A person may keep the dialog open as long as needed. Tests can bound the wait.
-    if (timeoutMs > 0) timer = setTimeout(() => finish("Окно не ответило на выбор папки."), timeoutMs);
+    if (timeoutMs > 0) timer = setTimeout(() => finish(t("ui.desktop.pickTimeout")), timeoutMs);
     bridge.addEventListener("message", receive);
     try { bridge.postMessage({ type: "pick-folder", id, path }); }
     catch (error) { finish(error.message); }
@@ -30,9 +47,9 @@ export function revealInDesktop(path, { bridge = window.chrome.webview, timeoutM
     };
     const receive = ({ data }) => {
       if (data?.type === "reveal-result" && data.id === id)
-        finish(data.ok ? null : data.error || "Не удалось открыть Проводник.");
+        finish(data.ok ? null : nativeError(data, "ui.desktop.revealFailed"));
     };
-    const timer = setTimeout(() => finish("Проводник не подтвердил открытие папки."), timeoutMs);
+    const timer = setTimeout(() => finish(t("ui.desktop.revealTimeout")), timeoutMs);
     bridge.addEventListener("message", receive);
     try { bridge.postMessage({ type: "reveal-file", id, path }); }
     catch (error) { finish(error.message); }
@@ -46,9 +63,9 @@ function attachmentRequest(type, objects, { bridge = window.chrome.webview, time
       error ? reject(new Error(error)) : resolve(data);
     };
     const receive = ({ data }) => {
-      if (data?.type === "attachment-result" && data.id === id) finish(data.ok ? null : data.error || "Не удалось получить вложение", data.data);
+      if (data?.type === "attachment-result" && data.id === id) finish(data.ok ? null : nativeError(data, "ui.desktop.attachmentFailed"), data.data);
     };
-    const timer = setTimeout(() => finish("Окно не ответило на запрос вложения"), timeoutMs);
+    const timer = setTimeout(() => finish(t("ui.desktop.attachmentTimeout")), timeoutMs);
     bridge.addEventListener("message", receive);
     try {
       if (objects) bridge.postMessageWithAdditionalObjects({ type, id }, objects);

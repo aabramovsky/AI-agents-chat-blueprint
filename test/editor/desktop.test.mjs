@@ -1,9 +1,9 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import { existsSync, readFileSync } from "node:fs";
+import { existsSync, readFileSync, writeFileSync } from "node:fs";
 import { spawnSync } from "node:child_process";
 import { join } from "node:path";
-import { prepareDesktop } from "../../src/editor/native/desktop.mjs";
+import { prepareDesktop, nativeTexts, NATIVE_KEYS } from "../../src/editor/native/desktop.mjs";
 import { scratch, cleanup } from "../core/helpers.mjs";
 
 test(
@@ -38,6 +38,23 @@ test(
       { windowsHide: true, encoding: 'utf8', timeout: 15000, env: { ...process.env, TEMP: home, TMP: home } });
     assert.equal(clipboardRelease.status, 0, clipboardRelease.stderr);
     assert.deepEqual(JSON.parse(clipboardRelease.stdout), { copiedRemoved: true, referenceKept: true, foreignKept: true, tracked: 0 });
+    // The window's labels come only from the --ui-texts file: native.* strings are taken, anything else is ignored,
+    // and an unreadable file leaves the keys visible instead of a hidden second dictionary.
+    const english = nativeTexts("en");
+    writeFileSync(join(home, "texts-en.json"), JSON.stringify(english), "utf8");
+    writeFileSync(join(home, "texts-mixed.json"), JSON.stringify({ "native.tray.show": 5, "ui.app.title": "x", "native.clipboard.screenshot": "a/b" }), "utf8");
+    writeFileSync(join(home, "texts-broken.json"), "{", "utf8");
+    const labels = spawnSync('powershell.exe', ['-NoProfile', '-Command',
+      `$ErrorActionPreference = 'Stop'; [Console]::OutputEncoding = [Text.UTF8Encoding]::new($false); $u = [Reflection.Assembly]::LoadFrom('${quotedExe}').GetType('UiTexts'); $f = [Reflection.BindingFlags]'Static,NonPublic'; function Get-Label($k) { $u.GetMethod('Get',$f).Invoke($null,@($k)) }; function Get-FileLabel { $u.GetMethod('FileName',$f).Invoke($null,@('native.clipboard.screenshot','Screenshot')) }; function Read-Labels($p) { [void]$u.GetMethod('Load',$f).Invoke($null,@([string](Join-Path '${quotedHome}' $p))) }; $keys = '${NATIVE_KEYS.join(",")}'.Split(','); $before = Get-Label 'native.tray.show'; Read-Labels 'texts-en.json'; $en = [ordered]@{}; foreach ($k in $keys) { $en[$k] = Get-Label $k }; $enFile = Get-FileLabel; Read-Labels 'texts-mixed.json'; $mixed = @((Get-Label 'native.tray.show'), (Get-Label 'ui.app.title'), (Get-FileLabel)); Read-Labels 'texts-broken.json'; @{before=$before; en=$en; enFile=$enFile; mixed=$mixed; broken=(Get-Label 'native.window.title')} | ConvertTo-Json -Compress`],
+      { windowsHide: true, encoding: 'utf8', timeout: 15000, env: { ...process.env, TEMP: home, TMP: home } });
+    assert.equal(labels.status, 0, labels.stderr);
+    const shown = JSON.parse(labels.stdout);
+    assert.equal(shown.before, "native.tray.show", "without a texts file the shell shows keys, not built-in Russian");
+    assert.deepEqual(shown.en, english);
+    assert.ok(Object.values(shown.en).every((text) => text && !/[А-Яа-яЁё]/.test(text)), "English labels contain no Russian text");
+    assert.equal(shown.enFile, english["native.clipboard.screenshot"]);
+    assert.deepEqual(shown.mixed, ["native.tray.show", "ui.app.title", "Screenshot"]);
+    assert.equal(shown.broken, "native.window.title");
     for (const url of [
       "https://example.com/",
       "http://localhost:1234/",

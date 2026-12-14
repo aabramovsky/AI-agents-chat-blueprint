@@ -82,12 +82,13 @@ export function normalizeSnapshot(ctx, head, messages, binding) {
   if (!binding) return messages;
   if (binding.state !== 'active') fail('Соединение чата активируется', 'busy');
   if (!ctx.store.isAncestor(binding.boundaryCommit, head)) fail('История чата откатилась за границу соединения');
-  const key = `${ctx.root}|${binding.revision}`;
-  if (!boundaryCache.has(key)) {
-    if (boundaryCache.size > 100) boundaryCache.clear();
-    boundaryCache.set(key, new Set(ctx.store.listMessages(binding.boundaryCommit).map(m => m.id)));
+  const key = JSON.stringify([ctx.root, binding.revision, binding.boundaryCommit]);
+  const cache = ctx.boundaryCache ?? boundaryCache;
+  if (!cache.has(key)) {
+    if (cache.size > 100) cache.clear();
+    cache.set(key, new Set(ctx.store.listMessages(binding.boundaryCommit).map(m => m.id)));
   }
-  const old = boundaryCache.get(key);
+  const old = cache.get(key);
   const legacy = binding.legacyMap;
   const map = id => Object.hasOwn(legacy, id) ? legacy[id] : id;
   return messages.map(m => {

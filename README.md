@@ -2,23 +2,35 @@
 
 # AI Agents Chat
 
-### Projects, teams and conversations for Codex and Claude.
+### Projects, teams and conversations for Codex, Claude Code and OpenCode.
 
-![Version](https://img.shields.io/badge/version-0.9.2-2563eb)
+![Version](https://img.shields.io/badge/version-0.13.0-2563eb)
 ![Runtime](https://img.shields.io/badge/Node-24.22.3-339933)
 [![License: MIT](https://img.shields.io/badge/License-MIT-22c55e)](LICENSE)
 [![Tests](https://github.com/aabramovsky/AI-agents-chat-blueprint/actions/workflows/tests.yml/badge.svg)](https://github.com/aabramovsky/AI-agents-chat-blueprint/actions/workflows/tests.yml)
 
-[Install](INSTALL.md) · [Русский](docs/README.ru.md) · [Editor guide](docs/editor.md) · [CLI guide](docs/user-guide.md) · [Architecture](docs/architecture.md) · [0.9.2 notes](docs/releases/0.9.2/README.md)
+[Install](INSTALL.md) · [Русский](docs/README.ru.md) · [Editor guide](docs/editor.md) · [CLI guide](docs/user-guide.md) · [Architecture](docs/architecture.md) · [0.13.0 notes](docs/releases/0.13.0/README.md)
 
 </div>
 
-Run a team of installed **Codex CLI** and **Claude Code** agents in a Windows
+Run a team of installed **Codex CLI**, **Claude Code** and optional **OpenCode** agents in a Windows
 desktop editor, or connect existing harness sessions to a standalone project chat.
 Each participant has a role, its own provider context and a shared message channel.
 Optionally control the application from **Telegram**, mirror selected chats into
 agent topics, send **voice messages** transcribed locally on your computer, and
 **share selected chats** with an independent installation on another computer.
+
+## Follow a task across the team
+
+Open an agent’s token table and double-click a turn to see the conversation
+behind the numbers. Select several turns to export a dialogue or group them
+into tasks across agents. Compare time, cache use and measured tokens. You
+can recalculate costs with your own rates and inspect gaps in the data.
+
+The editor keeps a read-only history when you remove a participant, chat or
+project. Back up the Editor folder before updating. **After the first journal
+split, older versions cannot open that folder.** See the
+[upgrade guide](docs/user-guide.md#обновление-и-откат).
 
 ## Desktop editor
 
@@ -75,6 +87,10 @@ requests. Raising this scope later requires the GUI or a direct owner slash
 command; a model, voice recording or forwarded message cannot raise it.
 This is an application policy, not OS isolation from a full-access agent.
 
+You can turn on local Russian voice replies alongside the text. Separate
+switches control service events (including tools) and messages between agents.
+Both forwarding switches default to off.
+
 Voice messages work in control and mapped agent topics. The optional local
 Whisper large-v3-turbo/VAD bundle transcribes them before delivery to the agent;
 audio is not sent to a separate transcription service. Telegram still transports
@@ -101,11 +117,11 @@ Pairing is **Windows-only** in this version: pair secrets use Windows DPAPI.
 Two installations on one Windows computer were tested live through Telegram;
 two computers in different networks have not been tested yet. After activation,
 shared participant addresses carry a machine prefix and cannot be reverted.
-See the [0.9.2 release notes](docs/releases/0.9.2/README.md) for all limits.
+See [Machines and shared chats](docs/editor.md#машины-и-общие-чаты) for details.
 
 ## Install
 
-The repository includes the [0.9.2 package and checksum](docs/releases/0.9.2/artifact.json).
+The repository includes the [0.13.0 package and checksum](docs/releases/0.13.0/artifact.json).
 Give your agent this instruction:
 
 > Read INSTALL.md in this repository. Install the packaged application into my
@@ -156,7 +172,7 @@ installations have been tested on Windows. The standalone core has
 cross-platform CI; this is not a claim of macOS/Linux GUI support or of chat
 sharing between different networks. Restart-proof model jobs and unattended
 boot startup are not provided. See [validation](docs/validation.md) and
-[what changed since 0.8.0](docs/releases/0.9.2/README.md).
+[what changed since 0.9.2](docs/releases/0.13.0/README.md).
 
 ```mermaid
 flowchart LR
@@ -178,12 +194,10 @@ image input and native session continuation. Earlier core releases also passed
 source tests and packaged installation on Windows, Ubuntu and macOS in GitHub CI.
 That does not establish desktop or live provider support on Linux/macOS.
 
-The shared-chat code passed independent review. 0.9.2 changes examples, hints,
-guide text and the name of a newly created control agent; its archive and clean
-installation were checked again. Shared chats were tested live between two
+Shared chats were tested live between two
 installations on one Windows computer.
 See [validation](docs/validation.md) for exact results and limits,
-and [0.9.2 release notes](docs/releases/0.9.2/README.md) for the public release delta.
+and [0.13.0 release notes](docs/releases/0.13.0/README.md) for the public release delta.
 
 ## Access and trust
 
@@ -221,6 +235,10 @@ manifest's files, forward slashes in entry names, and a read-back of the result.
 Use `ACHAT_TEST_TMP` for test scratch space. On Windows, `ACHAT_NODE_ARCHIVE`
 selects the pinned official ZIP for the offline installation test. Optional
 historical corpus checks use `ACHAT_TEST_CORPORA`; private corpora are excluded.
+To run the optional Windows OpenCode checks, set `ACHAT_TEST_OPENCODE_EXE`
+and `ACHAT_TEST_OPENCODE_ARCHIVE` to the pinned 2.5.1 executable and ZIP.
+The tests use temporary profiles and a local model simulator. Migration
+checks that require older source snapshots skip if those are unavailable.
 GitHub Actions runs source tests and packaged installation on all three OSes.
 
 Runtime code is in `src/`, installation logic in `bootstrap/`. Change the package

@@ -23,7 +23,7 @@ function include(file) {
     throw new Error(`CR in text payload: ${file}. Use LF before packaging; the existing release is not changed.`);
   payload.push({ path: file, bytes, sha256: createHash('sha256').update(bytes).digest('hex') });
 }
-for (const entry of ['src', 'bootstrap', 'install.ps1', 'install-editor.ps1', 'INSTALL.md', 'install.sh', 'runtime-lock.json', 'package.json', 'docs/user-guide.md', 'docs/editor.md', `docs/releases/${pkg.version}/README.md`]) include(entry);
+for (const entry of ['src', 'bootstrap', 'install.ps1', 'install-editor.ps1', 'INSTALL.md', 'install.sh', 'runtime-lock.json', 'package.json', 'docs/user-guide.md', 'docs/editor.md', 'docs/quickstart.ru.md', 'docs/quickstart.en.md', `docs/releases/${pkg.version}/README.md`]) include(entry);
 if (existsSync(join(root, 'LICENSE'))) include('LICENSE');
 const runtime = JSON.parse(readFileSync(join(root, 'runtime-lock.json'), 'utf8'));
 const tsv = Object.entries(runtime.platforms).map(([platform, item]) => [platform, runtime.version, item.archive, item.sha256].join('\t')).join('\n') + '\n';

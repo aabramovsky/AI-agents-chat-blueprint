@@ -10,12 +10,17 @@
 //   <home>/state/  run/  cache/  logs/
 //
 // A folder name is a label. What a folder is, its descriptor inside says.
-import { existsSync, mkdirSync, readFileSync, writeFileSync, renameSync, rmSync, rmdirSync, readdirSync } from 'node:fs';
+import { existsSync, linkSync, lstatSync, mkdirSync, readFileSync, writeFileSync, renameSync, rmSync, readdirSync, unlinkSync } from 'node:fs';
 import { randomBytes } from 'node:crypto';
-import os from 'node:os';
+import { writeAtomic } from '../core/atomic-file.mjs';
+import { acquireOwnedLock, readLockOwner } from '../core/owned-lock.mjs';
 import path from 'node:path';
+import { detectLanguage, readLanguage } from '../i18n/language.mjs';
+import { t } from '../i18n/node.mjs';
+import { renderDescriptor } from '../i18n/runtime.mjs';
 
-export const LAYOUT = 1;                  // schema of storage.json
+export const LAYOUT = 2;                  // newest schema of storage.json
+const INITIAL_LAYOUT = 1;
 export const NAME_MAX = 40;               // UTF-16 units of a project or chat folder name
 export const PATH_BUDGET = 240;           // UTF-16 units of the longest path the editor creates
 const GUARD_SCHEMA = 2;                   // any value but 1 makes the earlier editor refuse the directory
@@ -33,7 +38,65 @@ const sleep = ms => Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0,
 
 /** Error of the editor. `code`: not-found, invalid, conflict, not-running, home, storage-unavailable. */
 export class EditorError extends Error {
-  constructor(code, message, details = undefined) { super(message); this.code = code; this.details = details; }
+  constructor(code, message, details = undefined, i18n = undefined) {
+    super(message); this.code = code; this.details = details;
+    if (i18n) this.i18n = i18n;
+  }
+}
+
+/** Values of a program text are shown literally: text and numbers; a missing value is an empty place, not the bare key. */
+function textParams(params) {
+  return Object.fromEntries(Object.entries(params ?? {}).map(([name, value]) => [name,
+    typeof value === 'number' && Number.isFinite(value) ? value : typeof value === 'string' ? value : value == null ? '' : String(value)]));
+}
+/**
+ * A text of the program for a person: the canonical Russian, unchanged for diagnostics, journals and older readers,
+ * and its catalog descriptor, which the window, the HTTP answer and Telegram render in the installation language.
+ */
+export function programText(key, params = {}, labels = undefined) {
+  const values = textParams(params);
+  const named = Object.fromEntries(Object.entries(labels ?? {}).filter(([, label]) => typeof label === 'string' || typeof label?.key === 'string'));
+  return { text: t('ru', key, values), i18n: { key, params: values, ...(Object.keys(named).length ? { labels: named } : {}) } };
+}
+/** An EditorError with the canonical Russian message and its descriptor. */
+export function editorError(code, key, params = {}, details = undefined) {
+  const { text, i18n } = programText(key, params);
+  return new EditorError(code, text, details, i18n);
+}
+/**
+ * A stored program text (a journal notice, a status field) in `language`: its descriptor `{ key, params, labels? }`,
+ * else the stored text. `labels` names parameters that are program texts themselves: a catalog key (a permission
+ * mode) or the descriptor of an own cause; the canonical value of the parameter is their fallback. Same rule as the window.
+ */
+export function renderStored(language, descriptor, text) {
+  return renderDescriptor(t, language, descriptor, text);
+}
+/** An older message kept as the canonical text for diagnostics, with the descriptor a person reads. */
+export function describedText(text, key, params = {}) {
+  return { text, i18n: { key, params: textParams(params) } };
+}
+/** An EditorError whose older canonical message stays unchanged; a person reads its descriptor. */
+export function describedError(code, message, key, params = {}, details = undefined) {
+  return new EditorError(code, message, details, describedText(message, key, params).i18n);
+}
+export function journalRollbackError(language) {
+  const { text, i18n } = programText('errors.journal.rollback');
+  return new Error(renderStored(language, i18n, text));
+}
+/** A plain Error of the program (no API code of its own) that keeps its descriptor for a later human boundary. */
+export function programError(key, params = {}) {
+  const { text, i18n } = programText(key, params);
+  return Object.assign(new Error(text), { i18n });
+}
+/** A long-lived field and its neighbouring descriptor, e.g. `{ detail, detailI18n }`, rendered by `renderFields`. */
+export function programField(field, key, params = {}) {
+  const { text, i18n } = programText(key, params);
+  return { [field]: text, [`${field}I18n`]: i18n };
+}
+/** The same pair for an error that may be the program's own or foreign: a foreign text stays literal, without a descriptor. */
+export function errorField(field, error) {
+  const text = String(error?.message ?? error);
+  return error?.i18n ? { [field]: text, [`${field}I18n`]: error.i18n } : { [field]: text };
 }
 
 const SEGMENT = /^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$/;
@@ -70,6 +133,7 @@ export function chatPaths(chatDir, conversation = 'conversation') {
     dir: chatDir, file: at('chat.json'), operationFile: at('operation.json'),
     conversationDir: at(conversation), storeHead: at(conversation, 'store.git', 'HEAD'),
     sessionsDir: at('sessions'), bindingsFile: at('sessions', 'bindings.json'), holdFile: at('sessions', 'in-use'),
+    tasksDir: at('sessions', 'tasks'), tasksFile: at('sessions', 'tasks', 'data.json'),
     journalDir: at('sessions', 'journal'), journalFile: agentId => at('sessions', 'journal', `${agentId}.ndjson`),
     attachmentsDir: at('attachments'), attachmentFilesDir: at('attachments', 'files'), attachmentRecordsDir: at('attachments', 'records'),
   };
@@ -91,9 +155,7 @@ export function readJsonFile(file) {
 
 /** Replace a JSON file in one step. The folder must exist: a missing folder is an error, not a reason to create it. */
 export function writeJsonFile(file, value) {
-  const temporary = `${file}.${process.pid}.${randomBytes(4).toString('hex')}.tmp`;
-  writeFileSync(temporary, `${JSON.stringify(value, null, 2)}\n`);
-  try { renameBusy(temporary, file); } catch (error) { rmSync(temporary, { force: true }); throw error; }
+  writeAtomic(file, `${JSON.stringify(value, null, 2)}\n`, { rename: renameBusy });
 }
 
 /** rename that outlasts a file held for a moment by a scanner or by Explorer (Windows). */
@@ -113,118 +175,30 @@ export function makeDir(dir) {
 
 // ---- the lock of a data directory ------------------------------------------------------------------
 
-function processAlive(pid) {
-  if (!Number.isInteger(pid) || pid <= 0) return false;
-  try { process.kill(pid, 0); return true; } catch (error) { return error.code === 'EPERM'; }
-}
-
-// The lock is a folder, and who holds it is said by the name of the one file inside:
-//
-//   <lockDir>/owner.<host>.<pid>.<token>
-//
-// A new lock is put together aside and appears by one rename, with its owner already inside: there is no
-// moment when the folder exists without an owner. A lock whose owner process is gone is taken over by
-// renaming that very file to the name of the new owner. The folder stays where it is the whole time, so no
-// third process can make a lock of its own in a gap; and the file of another, live owner has another name,
-// so a contender that read the dead owner a moment too early can neither carry the live lock away nor take
-// it: its rename finds no such file.
-const OWNER = /^owner\.([A-Za-z0-9-]{1,64})\.(\d{1,10})\.([0-9a-f]{16})$/;
-const hostKey = () => os.hostname().replace(/[^A-Za-z0-9-]/g, '-').slice(0, 64) || 'host';
-
-/** Who holds the lock folder. → { state: 'absent' } | { state: 'empty' } | { state: 'held', name, host, pid, token } | { state: 'unclear' } */
-function readOwner(lockDir) {
-  let names;
-  try { names = readdirSync(lockDir); } catch (error) {
-    if (error.code === 'ENOENT') return { state: 'absent' };
-    throw error;
-  }
-  // A lock appears with its owner inside, so an empty folder is never a lock being made: it is what a
-  // release left behind when the folder could not be removed at once.
-  if (!names.length) return { state: 'empty' };
-  const owners = names.map(name => OWNER.exec(name)).filter(Boolean);
-  // A folder whose owner cannot be told is not ours to judge.
-  if (owners.length !== 1) return { state: 'unclear' };
-  const [name, host, pid, token] = owners[0];
-  return { state: 'held', name, host, pid: Number(pid), token };
-}
-
-/** The owner of a lock folder as { host, pid, token }, or null when nobody holds it or it cannot be told. */
+/** The owner reported for diagnostics. A legacy or incomplete marker has no verified owner. */
 export function lockOwner(lockDir) {
-  const found = readOwner(lockDir);
+  const found = readLockOwner(lockDir);
   return found.state === 'held' ? { host: found.host, pid: found.pid, token: found.token } : null;
 }
 
-/**
- * Take a lock folder. Of any number of processes that start at the same moment exactly one gets it, also
- * inside one process. A lock whose owner process is gone is taken over; a live owner is named in the
- * refusal; an owner on another machine cannot be checked and is never taken over; a lock folder whose
- * owner cannot be told is waited for and never removed. → { token, release() }; `release` removes the lock
- * only while it is still this owner's, and once it has moved its lock away it touches the lock path no
- * more. The parent folder must exist.
- * For tests that put another contender at an exact moment: `hooks.beforeTakeover(owner)` runs between
- * reading a dead owner and taking its lock over; `hooks.afterRelease(leftover)` runs when the lock has been
- * moved away and before the leftover is removed.
- */
+/** Keep the Editor-specific diagnostics and timeout around the shared ownership protocol. */
 export function acquireLock(lockDir, { waitMs = LOCK_WAIT_MS, hooks = {} } = {}) {
-  const token = randomBytes(8).toString('hex');
-  const mine = `owner.${hostKey()}.${process.pid}.${token}`;
-  const note = JSON.stringify({ pid: process.pid, host: os.hostname(), token, startedAt: new Date().toISOString() });
-  const started = Date.now();
-  const held = {
-    token,
-    release() {
-      if (!existsSync(path.join(lockDir, mine))) return;           // taken over by someone else, or released already
-      const gone = `${lockDir}.${token}.gone`;
-      let moved = false;
-      try { renameBusy(lockDir, gone); moved = true; } catch { /* something holds a file inside for the moment: see below */ }
-      if (moved) {
-        // From this moment the lock path is no longer ours: another manager may hold a lock of its own there
-        // already. Whatever fails in tidying up, only our own leftover stays; the lock path is not touched.
-        try { hooks.afterRelease?.(gone); rmSync(gone, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 }); } catch { /* the leftover stays */ }
-        return;
-      }
-      // The folder could not be moved in one step. Our owner file goes, and the folder only if that left it
-      // empty: a file of another owner is never removed. An empty folder that stays is removed by the next taker.
-      try { rmSync(path.join(lockDir, mine), { force: true }); rmdirSync(lockDir); } catch { /* see above */ }
+  return acquireOwnedLock(lockDir, {
+    waitMs, hooks,
+    busy: () => describedError('conflict', 'the editor data directory is being opened by another process or its lock requires offline inspection', 'errors.home.opening'),
+    rejectHeld: (owner, sameDomain) => {
+      const remote = !sameDomain && owner.host;
+      const details = { pid: owner.pid, host: owner.host };
+      return describedError('conflict', `the editor data directory is in use by process ${owner.pid}${remote ? ` on ${owner.host}` : ''}`,
+        remote ? 'errors.home.inUseOnHost' : 'errors.home.inUse', details, details);
     },
-  };
-  for (;;) {
-    const found = readOwner(lockDir);
-    if (found.state === 'absent') {
-      const aside = `${lockDir}.${token}.new`;
-      mkdirSync(aside);
-      writeFileSync(path.join(aside, mine), note);
-      try { renameSync(aside, lockDir); return held; } catch (error) {
-        rmSync(aside, { recursive: true, force: true });
-        // Another contender published its lock first: look at it. Anything else is a real failure.
-        if (!['EEXIST', 'ENOTEMPTY', 'EPERM', 'EACCES', 'EBUSY'].includes(error.code)) throw error;
-      }
-    } else if (found.state === 'empty') {
-      // Removed only if still empty: a folder that got an owner meanwhile is left as it is.
-      try { rmdirSync(lockDir); continue; } catch { /* not empty any more, or busy: look again after a moment */ }
-    } else if (found.state === 'held') {
-      if (found.host !== hostKey() || processAlive(found.pid)) {
-        throw new EditorError('conflict', `the editor data directory is in use by process ${found.pid}${found.host === hostKey() ? '' : ` on ${found.host}`}`,
-          { pid: found.pid, host: found.host });
-      }
-      hooks.beforeTakeover?.(found);
-      try {
-        renameSync(path.join(lockDir, found.name), path.join(lockDir, mine));
-        try { writeFileSync(path.join(lockDir, mine), note); } catch { /* the name says who holds it; the note is for a reader */ }
-        return held;
-      } catch (error) {
-        // ENOENT: another contender took the dead owner's lock first. The rest: the file is busy for a moment.
-        if (!['ENOENT', 'EEXIST', 'EPERM', 'EACCES', 'EBUSY'].includes(error.code)) throw error;
-      }
-    }
-    if (Date.now() - started > waitMs) throw new EditorError('conflict', 'the editor data directory is being opened by another process');
-    sleep(20);
-  }
+  });
 }
 
 // ---- recognising and creating a data directory -----------------------------------------------------
 
-const guardText = rootId => `${JSON.stringify({ schema: GUARD_SCHEMA, purpose: GUARD_PURPOSE, targetLayout: LAYOUT, rootId }, null, 2)}\n`;
+const guardValue = (rootId, layout) => ({ schema: GUARD_SCHEMA, purpose: GUARD_PURPOSE, targetLayout: layout, rootId });
+const guardText = rootId => `${JSON.stringify(guardValue(rootId, INITIAL_LAYOUT), null, 2)}\n`;
 
 function readGuard(file) {
   const read = readJsonFile(file);
@@ -234,7 +208,8 @@ function readGuard(file) {
   const ours = value && typeof value === 'object' && value.schema === GUARD_SCHEMA && value.purpose === GUARD_PURPOSE
     && typeof value.rootId === 'string' && value.rootId;
   if (!ours) return { status: 'foreign', rootId: null };
-  if (value.targetLayout === LAYOUT) return { status: 'ok', rootId: value.rootId };
+  if ([INITIAL_LAYOUT, LAYOUT].includes(value.targetLayout))
+    return { status: 'ok', rootId: value.rootId, layout: value.targetLayout, value };
   // Our guard, for a layout this program does not write: a later program was here, or the number is damaged.
   return { status: Number.isInteger(value.targetLayout) && value.targetLayout > LAYOUT ? 'newer' : 'foreign', rootId: value.rootId };
 }
@@ -253,10 +228,12 @@ function readGuard(file) {
 export function classifyHome(home) {
   const paths = homePaths(home);
   const answer = (state, extra = {}) => ({ state, rootId: null, reason: null, guard: null, transient: false, ...extra });
+  // The reason keeps its older English text for diagnostics and brings the descriptor a person reads.
+  const why = (text, key, params = {}) => ({ reason: text, reasonI18n: describedText(text, key, params).i18n });
   let entries;
   try { entries = readdirSync(paths.home); } catch (error) {
     if (error.code === 'ENOENT') return answer('new');
-    if (error.code === 'ENOTDIR') return answer('unknown', { reason: 'the path is a file, not a folder' });
+    if (error.code === 'ENOTDIR') return answer('unknown', why('the path is a file, not a folder', 'errors.home.reason.file'));
     throw error;
   }
   if (!entries.length) return answer('new');
@@ -265,33 +242,36 @@ export function classifyHome(home) {
   if (storage.status === 'ok') {
     const value = storage.value;
     if (!value || typeof value !== 'object' || !Number.isInteger(value.schema) || typeof value.rootId !== 'string' || !value.rootId) {
-      return answer('damaged', { reason: 'storage.json does not describe a data directory' });
+      return answer('damaged', why('storage.json does not describe a data directory', 'errors.home.reason.notData'));
     }
-    if (value.schema > LAYOUT) return answer('newer', { rootId: value.rootId, reason: `storage.json has layout ${value.schema}; this program knows ${LAYOUT}` });
-    // Only the layout this program writes is opened: a number below it is damage, never an earlier format to guess at.
-    if (value.schema !== LAYOUT) return answer('damaged', { rootId: value.rootId, reason: `storage.json has layout ${value.schema}; this program knows ${LAYOUT}` });
-    if (guard.status === 'missing') return answer('ready', { rootId: value.rootId, guard: 'missing' });
-    if (guard.status === 'ok' && guard.rootId === value.rootId) return answer('ready', { rootId: value.rootId, guard: 'ok' });
-    if (guard.status === 'legacy') return answer('damaged', { rootId: value.rootId, reason: 'a catalog of the editor 0.3.x stands next to storage.json' });
-    if (guard.status === 'newer') return answer('damaged', { rootId: value.rootId, reason: 'catalog.json names a later layout than storage.json' });
-    return answer('damaged', { rootId: value.rootId, reason: 'catalog.json does not belong to this data directory', transient: guard.status !== 'foreign' && guard.status !== 'ok' });
+    const layoutWhy = () => why(`storage.json has layout ${value.schema}; this program knows ${LAYOUT}`, 'errors.home.reason.layout', { layout: value.schema, known: LAYOUT });
+    if (value.schema > LAYOUT) return answer('newer', { rootId: value.rootId, ...layoutWhy() });
+    if (![INITIAL_LAYOUT, LAYOUT].includes(value.schema)) return answer('damaged', { rootId: value.rootId, ...layoutWhy() });
+    const identity = { rootId: value.rootId, layout: value.schema };
+    if (guard.status === 'missing') return answer('ready', { ...identity, guard: 'missing' });
+    if (guard.status === 'ok' && guard.rootId === value.rootId && guard.layout <= value.schema)
+      return answer('ready', { ...identity, guard: guard.layout === value.schema ? 'ok' : 'pending' });
+    if (guard.status === 'legacy') return answer('damaged', { rootId: value.rootId, ...why('a catalog of the editor 0.3.x stands next to storage.json', 'errors.home.reason.legacyCatalog') });
+    if (guard.status === 'newer') return answer('damaged', { rootId: value.rootId, ...why('catalog.json names a later layout than storage.json', 'errors.home.reason.laterGuard') });
+    return answer('damaged', { rootId: value.rootId, ...why('catalog.json does not belong to this data directory', 'errors.home.reason.foreignGuard'), transient: guard.status !== 'foreign' && guard.status !== 'ok' });
   }
-  if (storage.status !== 'missing') return answer('damaged', { reason: `storage.json cannot be read: ${storage.detail}`, transient: true });
+  if (storage.status !== 'missing') return answer('damaged', { ...why(`storage.json cannot be read: ${storage.detail}`, 'errors.home.reason.unreadable', { detail: storage.detail }), transient: true });
   if (guard.status === 'ok') {
     let published = [];
     try { published = readdirSync(paths.projectsDir); } catch (error) { if (error.code !== 'ENOENT') throw error; }
-    return published.length
-      ? answer('damaged', { rootId: guard.rootId, reason: 'storage.json is missing while projects exist' })
+    return published.length || guard.layout !== INITIAL_LAYOUT
+      ? answer('damaged', { rootId: guard.rootId, ...why('storage.json is missing while projects exist', 'errors.home.reason.storageMissing') })
       : answer('bootstrap', { rootId: guard.rootId, guard: 'ok' });
   }
   // A creation by a later program that did not finish is not for this one to finish.
-  if (guard.status === 'newer') return answer('newer', { rootId: guard.rootId, reason: 'catalog.json names a later layout' });
-  if (guard.status === 'legacy' || entries.includes('chats')) return answer('legacy', { reason: 'data of the editor 0.3.x' });
+  if (guard.status === 'newer') return answer('newer', { rootId: guard.rootId, ...why('catalog.json names a later layout', 'errors.home.reason.later') });
+  if (guard.status === 'legacy' || entries.includes('chats')) return answer('legacy', why('data of the editor 0.3.x', 'errors.home.reason.legacy'));
   // A guard that is being written right now by another process reads as empty or cut short for a moment.
-  if (guard.status === 'invalid' || guard.status === 'unreadable') return answer('unknown', { reason: 'catalog.json cannot be read', transient: true });
-  return answer('unknown', { reason: 'the folder holds something else' });
+  if (guard.status === 'invalid' || guard.status === 'unreadable') return answer('unknown', { ...why('catalog.json cannot be read', 'errors.home.reason.guardUnreadable'), transient: true });
+  return answer('unknown', why('the folder holds something else', 'errors.home.reason.other'));
 }
 
+// i18n-exempt-begin: the Russian README of a data folder, written once by build() in the chosen language
 const README = `# Agents Chat — данные редактора
 
 Этот каталог принадлежит редактору Agents Chat. Программа лежит отдельно.
@@ -314,20 +294,101 @@ const README = `# Agents Chat — данные редактора
 Для резервной копии нужны \`storage.json\`, \`catalog.json\`, \`config/\` и \`projects/\`.
 Копируйте при остановленном редакторе. Журналы содержат рабочие тексты агентов.
 `;
+// i18n-exempt-end
 
-function build(paths, rootId) {
+const README_EN = `# Agents Chat — editor data
+
+This folder belongs to the Agents Chat editor. The application is stored separately.
+
+- \`projects/\` — projects and their chats. Each project has \`project.json\`;
+  each chat has \`chat.json\`, agent messages (\`conversation/\`), journals and
+  session bindings (\`sessions/\`), and owner attachments (\`attachments/\`).
+- \`config/\` — settings.
+- \`state/\` — persistent window and provider state.
+- \`run/\` — the running application's lock and address; valid only while it runs.
+- \`cache/\` — may be removed when the editor is stopped; it will be recreated.
+- \`logs/\` — startup logs; may be removed.
+- \`storage.json\` — layout version. \`catalog.json\` prevents editor version 0.3.x
+  from opening this folder and creating incompatible data in it.
+
+A project or chat folder name is its label; its descriptor identifies the entity.
+Folders beginning with a dot are internal: \`.removed-…\` contains a project or chat
+removed from the list (files are preserved); \`.new-…\` is an unfinished creation.
+
+Back up \`storage.json\`, \`catalog.json\`, \`config/\` and \`projects/\` with the
+editor stopped. Journals contain the agents' working text.
+`;
+
+function build(paths, rootId, { language, detect = detectLanguage }) {
   for (const dir of [paths.configDir, paths.projectsDir, paths.stateDir, paths.runDir, paths.cacheDir, paths.logsDir]) makeDir(dir);
   // Only what is absent is created: a file that is already there is not ours to replace.
-  try { writeFileSync(paths.readmeFile, README, { flag: 'wx' }); } catch (error) { if (error.code !== 'EEXIST') throw error; }
-  if (!existsSync(paths.settingsFile)) writeJsonFile(paths.settingsFile, { schema: 1 });
-  writeJsonFile(paths.storageFile, { schema: LAYOUT, rootId, createdAt: new Date().toISOString() });
+  if (!existsSync(paths.settingsFile)) writeJsonFile(paths.settingsFile, { schema: 1, language: language ?? detect() });
+  const readme = readLanguage(paths.home) === 'en' ? README_EN : README;
+  try { writeFileSync(paths.readmeFile, readme, { flag: 'wx' }); } catch (error) { if (error.code !== 'EEXIST') throw error; }
+  writeJsonFile(paths.storageFile, { schema: INITIAL_LAYOUT, rootId, createdAt: new Date().toISOString() });
+}
+
+function settleJournalLayout(paths, rootId, lock, minimumLayout, promote, write = writeJsonFile) {
+  function checked() {
+    if (lock?.path !== paths.lockDir || !lock?.token || lockOwner(paths.lockDir)?.token !== lock.token)
+      throw editorError('conflict', 'errors.home.opening');
+    for (const file of [paths.storageFile, paths.guardFile]) {
+      const stat = lstatSync(file, { throwIfNoEntry: false });
+      if (stat && (!stat.isFile() || stat.nlink !== 1))
+        throw editorError('storage-unavailable', 'errors.home.damaged', { path: paths.home });
+    }
+    const found = classifyHome(paths.home);
+    if (found.state !== 'ready' || found.rootId !== rootId || found.layout < minimumLayout)
+      throw editorError('storage-unavailable', 'errors.home.damaged', { path: paths.home });
+    return found;
+  }
+  function publish(save, confirmed) {
+    let failure;
+    try { save(); }
+    catch (error) { failure = error; }
+    if (!confirmed()) throw failure ?? editorError('storage-unavailable', 'errors.home.damaged', { path: paths.home });
+  }
+  const found = checked();
+  const layout = promote ? LAYOUT : found.layout;
+  if (found.layout < layout) {
+    const value = readJsonFile(paths.storageFile).value;
+    publish(() => write(paths.storageFile, { ...value, schema: layout }), () => checked().layout === layout);
+  }
+  if (checked().guard !== 'ok') {
+    const guard = readGuard(paths.guardFile);
+    const confirmed = () => {
+      const published = checked();
+      return published.guard === 'ok' && published.layout === layout;
+    };
+    if (guard.status === 'missing') {
+      // Publish a flushed guard exclusively, including if a foreign file
+      // appears between the last check and publication.
+      const bytes = JSON.stringify(guardValue(rootId, layout), null, 2) + '\n';
+      publish(() => writeAtomic(paths.guardFile, bytes, { rename(from, to) { linkSync(from, to); unlinkSync(from); } }), confirmed);
+    } else {
+      if (checked().guard !== 'pending' || guard.status !== 'ok' || guard.rootId !== rootId)
+        throw editorError('storage-unavailable', 'errors.home.damaged', { path: paths.home });
+      publish(() => write(paths.guardFile, { ...guard.value, targetLayout: layout }), confirmed);
+    }
+  }
+  return layout;
+}
+
+/** Complete the recognized forward transition under the Manager's own lock. */
+export function protectJournalLayout(paths, rootId, lock, minimumLayout, write) {
+  return settleJournalLayout(paths, rootId, lock, minimumLayout, true, write);
+}
+
+/** Repair the guard under the same lock, preserving the layout in storage.json. */
+export function repairJournalLayout(paths, rootId, lock, minimumLayout) {
+  return settleJournalLayout(paths, rootId, lock, minimumLayout, false);
 }
 
 const REFUSAL = {
-  legacy: 'В каталоге данных лежат данные редактора версии 0.3.x. Эта версия их не открывает и не преобразует. Уберите их или укажите другой каталог данных',
-  newer: 'Каталог данных создан более новой версией программы',
-  damaged: 'Каталог данных повреждён; программа ничего в нём не меняет',
-  unknown: 'Каталог не пуст и не является каталогом данных редактора; программа ничего в нём не меняет',
+  legacy: 'errors.home.legacy',
+  newer: 'errors.home.newer',
+  damaged: 'errors.home.damaged',
+  unknown: 'errors.home.unknown',
 };
 
 /**
@@ -337,7 +398,9 @@ const REFUSAL = {
  * else happens under the lock of the directory; storage.json is written last.
  * With `keep` the lock is returned held; otherwise it is released.
  */
-function settle(paths, { keep }) {
+function settle(paths, { keep, language, detect }) {
+  if (language !== undefined && !['ru', 'en'].includes(language))
+    throw editorError('invalid', 'settings.language.invalid');
   let lock = null;
   let created = false;
   try {
@@ -350,7 +413,7 @@ function settle(paths, { keep }) {
         continue;
       }
       if (found.state === 'ready' || found.state === 'bootstrap') {
-        const mustOwn = keep || found.state === 'bootstrap' || found.guard === 'missing';
+        const mustOwn = keep || found.state === 'bootstrap' || found.guard !== 'ok';
         if (mustOwn && !lock) {
           makeDir(paths.runDir);
           try { lock = acquireLock(paths.lockDir); } catch (error) {
@@ -360,20 +423,21 @@ function settle(paths, { keep }) {
           }
           continue;                                                          // look again, now as the owner
         }
-        if (found.state === 'bootstrap') { build(paths, found.rootId); created = true; continue; }
-        if (found.guard === 'missing') {
-          try { writeFileSync(paths.guardFile, guardText(found.rootId), { flag: 'wx' }); }
-          catch (error) { if (error.code !== 'EEXIST') throw error; }        // it appeared meanwhile: the next look checks it
+        if (found.state === 'bootstrap') { build(paths, found.rootId, { language, detect }); created = true; continue; }
+        if (found.guard !== 'ok') {
+          repairJournalLayout(paths, found.rootId, lock, found.layout);
           continue;
         }
         const result = { home: paths.home, rootId: found.rootId, created };
-        if (keep) return { ...result, lock };
+        if (keep) return { ...result, layout: found.layout, lock };
         lock?.release();
         return result;
       }
       if (found.transient && attempt < 40) { sleep(25); continue; }
-      throw new EditorError('home', `${REFUSAL[found.state]}: ${paths.home}${found.reason ? ` (${found.reason})` : ''}`,
-        { state: found.state, reason: found.reason, home: paths.home });
+      // The reason of the refusal is an own nested text: the path and its reason are read in the language of the reader.
+      const where = found.reason ? programText('errors.home.pathReason', { path: paths.home, reason: found.reason }, { reason: found.reasonI18n }) : null;
+      const refusal = programText(REFUSAL[found.state], { path: where?.text ?? paths.home }, where ? { path: where.i18n } : undefined);
+      throw new EditorError('home', refusal.text, { state: found.state, reason: found.reason, home: paths.home }, refusal.i18n);
     }
   } catch (error) {
     lock?.release();
@@ -382,17 +446,17 @@ function settle(paths, { keep }) {
 }
 
 /** Prepare a data directory before anything else is written into it. → { home, rootId, created }. Throws EditorError('home'). */
-export function prepareHome(home) { return settle(homePaths(home), { keep: false }); }
+export function prepareHome(home, { language, detect } = {}) { return settle(homePaths(home), { keep: false, language, detect }); }
 
 /** The same, keeping the lock of the directory: for the one manager that will work in it. → { home, rootId, created, lock }. */
-export function occupyHome(home) { return settle(homePaths(home), { keep: true }); }
+export function occupyHome(home, { language, detect } = {}) { return settle(homePaths(home), { keep: true, language, detect }); }
 
 // ---- names of project and chat folders -------------------------------------------------------------
 
 const KEPT = /^[\p{L}\p{N}\p{M} \-_.(),+=@#№]$/u;
 const UNSEEN = /\p{Default_Ignorable_Code_Point}/u;
 const DEVICE = /^(con|prn|aux|nul|com[0-9¹²³]|lpt[0-9¹²³])(\.|$)/i;
-const REMOVED = /^\.removed-((?:chat|p)-[0-9a-f]{16})(?:-(.+))?$/u;
+export const REMOVED = /^\.removed-((?:chat|p)-[0-9a-f]{16})(?:-(.+))?$/u;
 
 function cut(text, max) {
   let out = '';
@@ -432,8 +496,8 @@ export function removedName(id, folder, room = Infinity) {
 }
 
 /** Write into a folder that is about to be removed what it is called now. Read back by `freeName`. */
-export function noteRemoved(dir) {
-  writeJsonFile(path.join(dir, REMOVED_NOTE), { schema: 1, folder: path.basename(dir), removedAt: new Date().toISOString() });
+export function noteRemoved(dir, metadata = {}) {
+  writeJsonFile(path.join(dir, REMOVED_NOTE), { ...metadata, schema: 1, folder: path.basename(dir), removedAt: new Date().toISOString() });
 }
 
 /** Take the note back when the removal did not happen. */
@@ -460,7 +524,7 @@ export function freeName(parent, title, id, room = NAME_MAX) {
   const base = folderName(title, max);
   const candidates = [base, base && `${folderName(title, max - tail.length - 1)} ${tail}`, cut(id, max)];
   for (const name of candidates) if (name && !taken.has(nameKey(name))) return name;
-  throw new EditorError('conflict', `no free folder name for "${title}" in ${parent}`);
+  throw describedError('conflict', `no free folder name for "${title}" in ${parent}`, 'errors.folder.noFreeName', { title, parent });
 }
 
 // ---- how long a path may get ---------------------------------------------------------------------
@@ -476,8 +540,7 @@ export function freeName(parent, title, id, room = NAME_MAX) {
 // same room allows. Elsewhere there is no such budget: only NAME_MAX limits a name.
 
 const pathBudget = () => (process.platform === 'win32' ? PATH_BUDGET : Infinity);
-const tooDeep = (what, parent, room) => new EditorError('invalid',
-  `Путь к каталогу данных слишком длинный: для папки ${what} не остаётся места. Выберите каталог данных с более коротким путём: ${parent}`, { parent, room });
+const tooDeep = (key, parent, room) => editorError('invalid', key, { path: parent }, { parent, room });
 
 /** The longest path below a chat folder that a writer of the editor may make: CHAT_TAIL on Windows, no limit elsewhere. */
 export const chatTail = () => (process.platform === 'win32' ? CHAT_TAIL : Infinity);
@@ -485,7 +548,7 @@ export const chatTail = () => (process.platform === 'win32' ? CHAT_TAIL : Infini
 /** Room for the name of a project folder in `projectsDir`: below it a chat with the shortest name and its tail must still fit. */
 export function projectRoom(projectsDir, budget = pathBudget()) {
   const room = budget - CHAT_TAIL - CHATS_LEVEL - MIN_CHAT - (projectsDir.length + 1);
-  if (room < MIN_PROJECT) throw tooDeep('проекта', projectsDir, room);
+  if (room < MIN_PROJECT) throw tooDeep('errors.home.tooDeepProject', projectsDir, room);
   return room;
 }
 
@@ -493,7 +556,7 @@ export function projectRoom(projectsDir, budget = pathBudget()) {
 export function chatRoom(projectDir, budget = pathBudget()) {
   const project = Math.max(path.basename(projectDir).length, MIN_PROJECT);
   const room = budget - CHAT_TAIL - (path.dirname(projectDir).length + 1 + project + CHATS_LEVEL);
-  if (room < MIN_CHAT) throw tooDeep('чата', projectDir, room);
+  if (room < MIN_CHAT) throw tooDeep('errors.home.tooDeepChat', projectDir, room);
   return room;
 }
 

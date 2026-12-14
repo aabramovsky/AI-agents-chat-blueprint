@@ -6,6 +6,7 @@ param(
     [ValidateSet('keep','none','bot','personal')][string]$Telegram = 'keep',
     [ValidateSet('keep','program','personal')][string]$TelegramAccess = 'keep',
     [ValidateSet('keep','yes','no')][string]$Voice = 'keep',
+    [ValidateSet('ru','en')][string]$Language,
     [string]$RuntimeArchive,
     [switch]$UpdateLaunchers
 )
@@ -79,14 +80,15 @@ $cache = Join-Path $application '.local/install-temp'
 $priorTemp=$env:TEMP; $priorTmp=$env:TMP
 try {
     $env:TEMP=$cache; $env:TMP=$cache
-    $installArgs = @('-NoProfile','-ExecutionPolicy','Bypass','-File',(Join-Path $PSScriptRoot 'install.ps1'),'-Target',$application)
+    $installArgs = @('-NoProfile','-ExecutionPolicy','Bypass','-File',(Join-Path $PSScriptRoot 'install.ps1'),'-Target',$application,'-DataScope','editor','-EditorHome',$editor)
     if ($RuntimeArchive) { $installArgs += @('-RuntimeArchive',[IO.Path]::GetFullPath($RuntimeArchive)) }
-    & powershell.exe @installArgs
-    if ($LASTEXITCODE -ne 0) { throw 'Program installation failed. Previous data retained.' }
-    # The installed program makes a new data folder or checks the existing one; a folder of another kind or
-    # version is refused before this installer writes anything into it.
-    $prepared = & (Join-Path $application 'chat.ps1') editor --home $editor --prepare
-    if ($LASTEXITCODE -ne 0) { throw "The data folder $editor is not usable by this program; nothing was written into it. The program in Application is updated." }
+    if ($Language) { $installArgs += @('-EditorLanguage',$Language) }
+    $prepared = & powershell.exe @installArgs
+    if ($LASTEXITCODE -ne 0) { throw 'Program installation or Editor binding could not be confirmed. Inspect the installation before restarting.' }
+    $preparedLine = $prepared | Where-Object { -not [String]::IsNullOrWhiteSpace([string]$_) } | Select-Object -Last 1
+    $preparedInfo = $preparedLine | ConvertFrom-Json
+    if ($preparedInfo.editorStatus -ne 'bound') { throw 'The Editor identity was not confirmed.' }
+    if ($preparedInfo.languagePreserved) { Write-Host 'The existing application language was preserved. Change it in the application if needed.' }
     $cache = Join-Path $editor 'cache/install'
     [IO.Directory]::CreateDirectory($cache) | Out-Null
     $env:TEMP=$cache; $env:TMP=$cache
@@ -100,6 +102,10 @@ try {
         try {
             & powershell.exe -NoProfile -ExecutionPolicy Bypass -File (Join-Path $PSScriptRoot 'src/telegram-control/install.ps1') -Root (Join-Path $installRoot 'Telegram')
             if ($LASTEXITCODE -ne 0) { throw 'Personal Telegram component installation failed.' }
+            # Derive the standalone login language from the single Editor preference. No auth data is read.
+            $projectLanguage = 'const {pathToFileURL}=await import(''node:url''); const {join}=await import(''node:path''); const {writeConnectorLanguage}=await import(pathToFileURL(join(process.argv[1],''src/i18n/language.mjs''))); if(!writeConnectorLanguage(process.argv[2],process.argv[3])) process.exitCode=1;'
+            & $node --input-type=module -e $projectLanguage $release (Join-Path $installRoot 'Telegram') $preparedInfo.language
+            if ($LASTEXITCODE -ne 0) { Write-Warning 'The Telegram login language could not be updated. The program retries before opening login.' }
             $optional.telegram = 'installed; local login/configuration may still be needed'
         } catch { $optional.telegram = $_.Exception.Message; Write-Warning $optional.telegram }
     }

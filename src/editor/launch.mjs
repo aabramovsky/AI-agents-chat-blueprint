@@ -6,6 +6,8 @@ import { homedir } from "node:os";
 import { findHost } from "./server.mjs";
 import { openDesktop } from "./native/desktop.mjs";
 import { prepareHome, homePaths } from "./layout.mjs";
+import { editorInstallation } from './installation-context.mjs';
+import { readLanguage } from '../i18n/language.mjs';
 
 const HERE = dirname(fileURLToPath(import.meta.url));
 export function defaultHome() {
@@ -27,7 +29,7 @@ export function parseLaunchArgs(args) {
     else if (key === "--json") options.json = true;
     else if (key === "--prepare") options.prepare = true;
     else if (key === "--help" || key === "-h") options.help = true;
-    else if (["--home", "--port", "--chat"].includes(key) && args[i + 1])
+    else if (["--home", "--port", "--chat", "--language"].includes(key) && args[i + 1])
       options[key.slice(2)] = args[++i];
     else throw new Error(`Unknown or incomplete editor argument: ${key}`);
   }
@@ -36,6 +38,8 @@ export function parseLaunchArgs(args) {
     (!/^\d+$/.test(options.port) || Number(options.port) > 65535)
   )
     throw new Error("Invalid --port");
+  if (options.language !== undefined && (!options.prepare || !['ru', 'en'].includes(options.language)))
+    throw new Error('--language ru|en is supported with --prepare; change an existing language in the application.');
   return options;
 }
 export async function launchEditor({
@@ -44,6 +48,7 @@ export async function launchEditor({
   noOpen = false,
 } = {}) {
   home = resolve(home);
+  editorInstallation(process.env.ACHAT_APPLICATION, home);
   prepareHome(home);
   const paths = homePaths(home);
   // Temporary files of the Manager, its agents and the window stay in the data folder. The folder for them is
@@ -112,8 +117,9 @@ export async function main(args) {
   if (options.prepare) {
     // The installer's first step for the data folder, before it writes its own files there: a new folder is
     // made as the program makes it, a prepared one is only checked, anything else is refused untouched.
-    const prepared = prepareHome(resolve(options.home ?? defaultHome()));
-    process.stdout.write(JSON.stringify({ home: prepared.home, created: prepared.created }) + "\n");
+    const prepared = prepareHome(resolve(options.home ?? defaultHome()), { language: options.language });
+    process.stdout.write(JSON.stringify({ home: prepared.home, created: prepared.created, language: readLanguage(prepared.home),
+      ...(options.language && (!prepared.created || options.language !== readLanguage(prepared.home)) ? { languagePreserved: true } : {}) }) + "\n");
     return 0;
   }
   const result = await launchEditor(options);

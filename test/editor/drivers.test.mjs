@@ -9,6 +9,13 @@ import { claudeDriver } from '../../src/editor/providers/claude.mjs';
 import { codexDriver } from '../../src/editor/providers/codex.mjs';
 import { scratch, cleanup } from '../core/helpers.mjs';
 
+function checked({ measurement:m,...result }, source) {
+  assert.ok(Number.isSafeInteger(m.sent) && m.sent <= m.observed);
+  assert.deepEqual(m, { version:1,source,sent:m.sent,observed:m.observed,calls:[],compactions:[],
+    execution:source === 'claude' ? 'unknown' : 'started', ...(source === 'codex' && { model:null }) });
+  return result;
+}
+
 const CLAUDE = fileURLToPath(new URL('./stand-in-claude.mjs', import.meta.url));
 const CODEX = fileURLToPath(new URL('./stand-in-codex.mjs', import.meta.url));
 
@@ -38,6 +45,45 @@ function start(t, driver, executable, { env = {}, ...options } = {}) {
     answers: () => of('text').filter(d => d.done && d.channel === 'answer').map(d => d.text),
   };
 }
+
+test('usage: one Codex turn includes every call once, excluding old and foreign notifications', async t => {
+  const s = start(t, codexDriver(), CODEX, { model: 'standin-large' });
+  await s.session.ready;
+  s.session.send('measure-usage');
+  assert.deepEqual((await s.turns(1))[0].usage, { input: 200, cached: 120, output: 20, reasoning: 8 });
+  assert.deepEqual(s.of('context-window').map(e => e.contextWindow), [
+    { used: 110, limit: 1000 }, { used: 110, limit: 1000 }, null, { used: 110, limit: 1000 },
+  ]);
+  s.session.send('no measurement');
+  assert.equal((await s.turns(2))[1].usage, undefined);
+});
+
+test('usage: Claude result includes cache reads and writes exactly once in the input', async t => {
+  const s = start(t, claudeDriver(), CLAUDE);
+  await s.session.ready;
+  for (const n of [1, 2]) {
+    s.session.send('measure-usage');
+    assert.deepEqual((await s.turns(n))[n - 1].usage, { input: 72, cached: 15, output: 3, reasoning: 1 });
+    assert.deepEqual(s.of('turn-completed')[n - 1].contextWindow, { used: 41, limit: 2000 });
+    assert.deepEqual(s.of('context-window')[n - 1].contextWindow, { used: 41, limit: n === 1 ? null : 2000 });
+  }
+});
+
+test('usage: Claude can supply counters only on the final assistant with the streaming ID',async t=>{
+  const s=start(t,claudeDriver(),CLAUDE);
+  await s.session.ready;
+  s.session.send('usage-on-final');
+  const first=(await s.turns(1))[0];
+  assert.equal(first.measurement.execution,'started');
+  assert.equal(first.measurement.calls.length,1);
+  assert.equal(first.measurement.calls[0].model,'claude-standin-1');
+  assert.equal(first.measurement.calls[0].write,4);
+  assert.deepEqual(first.measurement.calls[0].usage,{input:39,cached:10,output:2,reasoning:null});
+  s.session.send('prior-message-replay');
+  const repeated=(await s.turns(2))[1];
+  assert.equal(repeated.measurement.execution,'unknown');
+  assert.deepEqual(repeated.measurement.calls,[]);
+});
 
 // ---- Claude Code ---------------------------------------------------------------------------------
 
@@ -78,8 +124,9 @@ test('claude: discovery reads the version and the model list without a turn', as
   const found = await claudeDriver().discover({ executable: CLAUDE, explicit: true });
   assert.deepEqual([found.ok, found.version, found.executable], [true, '9.9.9', CLAUDE]);
   assert.deepEqual(found.models, [
-    { id: 'haiku', label: 'Stand-in Haiku (claude-standin-1)', efforts: ['low', 'high'], defaultEffort: null, isDefault: false },
-    { id: 'default', label: 'Default', efforts: [], defaultEffort: null, isDefault: true }]);
+    { id: 'haiku', resolvedModel: 'claude-standin-1', label: 'Stand-in Haiku (claude-standin-1)', efforts: ['low', 'high'], defaultEffort: null, isDefault: false },
+    { id: 'sonnet', resolvedModel: 'claude-standin-2', label: 'Stand-in Sonnet (claude-standin-2)', efforts: ['low', 'high'], defaultEffort: null, isDefault: false },
+    { id: 'default', resolvedModel: 'default', label: 'Default', efforts: [], defaultEffort: null, isDefault: true }]);
   const missing = await claudeDriver().discover({ executable: path.join(path.dirname(CLAUDE), 'absent.exe'), explicit: true });
   assert.equal(missing.ok, false);
   assert.match(missing.error, /configured executable is missing/);
@@ -93,8 +140,9 @@ test('claude: a new session, its launch arguments, one turn with increments and 
   assert.match(ready.sessionId, /^[0-9a-f]{8}-[0-9a-f]{4}-/);
   assert.equal(ready.model, 'claude-standin-1', 'the exact model behind the alias');
   s.session.send('привет');
-  assert.deepEqual(await s.turns(1), [{ turnId: 't1', outcome: 'ok' }]);
-  assert.deepEqual(s.events.filter(e => e.type !== 'permissions').map(e => e.type).filter((type, i, all) => type !== all[i - 1]), ['turn-started', 'text', 'turn-completed']);
+  assert.deepEqual((await s.turns(1)).map(v => checked(v,'claude')), [{ turnId: 't1', outcome: 'ok' }]);
+  assert.deepEqual(s.events.filter(e => e.type !== 'permissions').map(e => e.type).filter((type, i, all) => type !== all[i - 1]), ['turn-started', 'observed-model', 'text', 'turn-completed']);
+  assert.deepEqual(s.of('observed-model'), [{ model: ready.model }]);
   const parts = s.of('text');
   assert.equal(parts.filter(d => !d.done).map(d => d.delta).join(''), 'echo: привет');
   assert.deepEqual(parts.at(-1), { itemId: parts[0].itemId, channel: 'answer', text: 'echo: привет', done: true });
@@ -166,7 +214,7 @@ test('claude: interrupt, a failed turn, and the end of the process', async t => 
   await s.session.interrupt();
   assert.deepEqual((await s.turns(1))[0].outcome, 'interrupted');
   s.session.send('fail');
-  assert.deepEqual((await s.turns(2))[1], { turnId: 't2', outcome: 'failed', error: 'turn limit reached' });
+  assert.deepEqual(checked((await s.turns(2))[1], 'claude'), { turnId: 't2', outcome: 'failed', error: 'turn limit reached' });
   s.session.send('снова');
   assert.equal((await s.turns(3))[2].outcome, 'ok');
   await s.session.close();
@@ -217,7 +265,7 @@ test('codex: a new thread with explicit policy and folders, one turn with increm
   const s = start(t, codexDriver(), CODEX, { model: 'standin-large', addDirs: [extra] });
   assert.deepEqual(await s.session.ready, { sessionId: 'thread-1', model: 'standin-large' });
   s.session.send('привет');
-  assert.deepEqual(await s.turns(1), [{ turnId: 'turn-1', outcome: 'ok' }]);
+  assert.deepEqual((await s.turns(1)).map(v => checked(v,'codex')), [{ turnId: 'turn-1', outcome: 'ok' }]);
   assert.deepEqual(s.of('turn-started'), [{ turnId: 'turn-1' }], 'the answer to turn/start and the notification name the same turn once');
   const parts = s.of('text');
   assert.equal(parts.filter(d => !d.done).map(d => d.delta).join(''), 'echo: привет');
@@ -238,6 +286,8 @@ test('codex: an approval request is answered with accept or decline', async t =>
   s.session.send('use-tool');
   const [first] = await until(() => s.of('approval').length === 1 && s.of('approval'), 'the request');
   assert.deepEqual([first.status, first.title], ['requested', 'Shell: Set-Content note.txt x']);
+  assert.deepEqual([first.detail, first.detailI18n?.key, 'titleI18n' in first], ['Папка: .', 'notices.driver.approvalFolder', false],
+    'the folder note is a text of the driver; the command title is not');
   s.session.approve(first.approvalId, 'allow');
   await s.turns(1);
   s.session.send('use-tool');
@@ -279,16 +329,23 @@ test('codex: interrupt, a failed turn, a refused turn, and a request the client 
   s.session.send('slow');
   await until(() => s.of('tool').length === 1, 'the running command');
   await s.session.interrupt();
-  assert.deepEqual((await s.turns(1))[0], { turnId: 'turn-1', outcome: 'interrupted' });
+  assert.deepEqual(checked((await s.turns(1))[0], 'codex'), { turnId: 'turn-1', outcome: 'interrupted' });
   assert.deepEqual(s.logged().find(m => m.method === 'turn/interrupt').params, { threadId: 'thread-1', turnId: 'turn-1' });
 
   s.session.send('fail');
-  assert.deepEqual((await s.turns(2))[1], { turnId: 'turn-2', outcome: 'failed', error: 'model refused' });
+  assert.deepEqual(checked((await s.turns(2))[1], 'codex'), { turnId: 'turn-2', outcome: 'failed', error: 'model refused' });
   s.session.send('refuse-turn');
   const refused = (await s.turns(3))[2];
   assert.deepEqual([refused.outcome, refused.error], ['failed', 'the model is not available']);
   assert.equal(s.of('turn-started').length, 3, 'a refused turn is still opened and closed for the manager');
 
+  assert.equal(refused.measurement.execution,'rejected');
+  assert.equal(refused.modelError, true);
+  assert.throws(() => s.session.send('ask-user'), { code: 'conflict' });
+  await s.session.waitForIdle(new AbortController().signal);
+  assert.equal(s.logged().filter(message => message.method === 'turn/start').length, 3, 'the next input is held after a configuration error');
+  await s.session.setModelSettings({ model: 'standin-large', effort: 'high' }, { beforeControl() {} });
+  s.session.resumeModelInput();
   s.session.send('ask-user');
   await s.turns(4);
   assert.deepEqual(s.answers().at(-1), 'echo: ask-user +refused:-32601', 'the request got an explicit refusal, not silence');

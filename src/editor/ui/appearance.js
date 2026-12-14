@@ -1,11 +1,11 @@
 // Shared by the window and Manager. Preferences belong to an Editor installation.
 export const DEFAULT_APPEARANCE = Object.freeze({ fontFamily: 'default', fontSize: 13, backgroundColor: '#ffffff', textColor: 'auto' });
 export const COLOR_PRESETS = Object.freeze([
-  { name: 'Светлая', backgroundColor: '#f8fafc', textColor: '#283442' },
-  { name: 'Бумага', backgroundColor: '#f4eedf', textColor: '#4a4034' },
-  { name: 'Шалфей', backgroundColor: '#e8efe6', textColor: '#304638' },
-  { name: 'Сумерки', backgroundColor: '#242b38', textColor: '#e0e6ef' },
-  { name: 'Графит', backgroundColor: '#202326', textColor: '#e3e5e7' },
+  { nameKey: 'ui.appearance.preset.light', backgroundColor: '#f8fafc', textColor: '#283442' },
+  { nameKey: 'ui.appearance.preset.paper', backgroundColor: '#f4eedf', textColor: '#4a4034' },
+  { nameKey: 'ui.appearance.preset.sage', backgroundColor: '#e8efe6', textColor: '#304638' },
+  { nameKey: 'ui.appearance.preset.dusk', backgroundColor: '#242b38', textColor: '#e0e6ef' },
+  { nameKey: 'ui.appearance.preset.graphite', backgroundColor: '#202326', textColor: '#e3e5e7' },
 ]);
 export const FONT_OPTIONS = ['default', 'Arial', 'Verdana', 'Tahoma', 'Georgia', 'Consolas', 'Courier New'];
 export const FONT_MIN = 11, FONT_MAX = 24;
@@ -16,11 +16,14 @@ const valid = {
   textColor: v => v === 'auto' || typeof v === 'string' && /^#[0-9a-f]{6}$/i.test(v),
 };
 export function appearanceProblem(value) {
-  if (!value || typeof value !== 'object' || Array.isArray(value)) return { message: 'Ожидаются настройки оформления.' };
+  if (!value || typeof value !== 'object' || Array.isArray(value)) return { message: 'Ожидаются настройки оформления.', i18n: { key: 'errors.appearance.expected', params: {} } };
   for (const [field, item] of Object.entries(value)) {
-    if (!Object.hasOwn(valid, field)) return { field, message: 'Неизвестная настройка оформления.' };
-    if (!valid[field](item)) return { field, message: field === 'fontSize' ? `Размер шрифта должен быть целым числом от ${FONT_MIN} до ${FONT_MAX}.`
-      : field === 'backgroundColor' || field === 'textColor' ? 'Укажите цвет в формате #rrggbb.' : 'Укажите название шрифта (до 80 символов).' };
+    if (!Object.hasOwn(valid, field)) return { field, message: 'Неизвестная настройка оформления.', i18n: { key: 'errors.appearance.unknown', params: {} } };
+    if (!valid[field](item)) return field === 'fontSize'
+      ? { field, message: `Размер шрифта должен быть целым числом от ${FONT_MIN} до ${FONT_MAX}.`, i18n: { key: 'errors.appearance.fontSize', params: { min: FONT_MIN, max: FONT_MAX } } }
+      : field === 'backgroundColor' || field === 'textColor'
+        ? { field, message: 'Укажите цвет в формате #rrggbb.', i18n: { key: 'errors.appearance.color', params: {} } }
+        : { field, message: 'Укажите название шрифта (до 80 символов).', i18n: { key: 'errors.appearance.font', params: {} } };
   }
   return null;
 }

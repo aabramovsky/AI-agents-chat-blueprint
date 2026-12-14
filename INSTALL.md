@@ -80,6 +80,12 @@ normally before replacing active components. Closing its window does not stop
 it. If teams are busy and a restart was not authorized, finish preparation and
 arrange the restart time; never stop an unrelated process.
 
+Back up Editor after stopping the writers. Once a journal is split, the entire
+Editor root requires a compatible release. The installer blocks rollback.
+For an existing installation with a working personal connector, update the
+program with `install.ps1 -Target <Application> -DataScope editor -EditorHome <Editor>`
+using the existing folders. This preserves connector and speech components.
+
 This also applies to settings-only updates: the installer refuses a live Manager
 to avoid overwriting its in-memory settings. For offline setup, prefill the files
 listed by the locks in `Application/.local/downloads`, `Telegram/cache/downloads`
@@ -96,6 +102,15 @@ or standalone CLI-chat folder. Example with choices already supplied:
 & powershell.exe -NoProfile -ExecutionPolicy Bypass -File "$Package/install-editor.ps1" -Root $InstallRoot -DesktopShortcut yes -StartShortcut no -Telegram personal -TelegramAccess program -Voice yes
 if ($LASTEXITCODE -ne 0) { throw 'Core installation failed; inspect the reported cause' }
 ```
+
+If the owner has already specified an application language, pass `-Language ru`
+or `-Language en`. Do not add a mandatory setup question. A fresh installation
+otherwise selects Russian when either the Windows UI language or regional format
+is Russian, and English otherwise. The program writes this preference during
+`editor --prepare --language ru|en`; do not edit it directly. Updates preserve the
+existing choice. The sidebar's **Русский / English** selector changes program
+text without changing the language of conversations with agents.
+Short guides: [English](docs/quickstart.en.md), [Русский](docs/quickstart.ru.md).
 
 Shortcuts and voice accept yes/no/keep; Telegram accepts none/bot/personal/keep;
 access accepts program/personal/keep. `keep` preserves prior choices; on a fresh
@@ -165,6 +180,11 @@ and each installation needs its own Telegram bot. The installer does not pair.
 If installation is inside a code repository, ignore that exact directory while
 preserving other ignore rules. Report installed version, paths, shortcuts,
 selected/ready components, actual checks and any concrete remaining login step.
+Optional OpenCode 2.5.1 uses a separate profile on Windows x64. See
+[OpenCode](docs/editor.md#участники-opencode) and
+[local Russian voice replies](docs/editor.md#голосовые-ответы-агентов)
+for optional setup. Install these components only when requested.
+
 The GUI installation ends here. Continue only for an explicit standalone CLI request.
 
 ## 3. Standalone CLI: install and initialize
@@ -186,7 +206,7 @@ $Project = '<target project root>'
 $Target = '<exact CLI chat destination supplied by the owner>'
 $PackageDir = Join-Path $Blueprint 'package'
 
-$Receipt = Get-Content (Join-Path $Blueprint 'docs\releases\0.9.2\artifact.json') -Raw | ConvertFrom-Json
+$Receipt = Get-Content (Join-Path $Blueprint 'docs\releases\0.13.0\artifact.json') -Raw | ConvertFrom-Json
 $Archive = Join-Path $Blueprint $Receipt.archive
 if ((Get-FileHash $Archive -Algorithm SHA256).Hash.ToLowerInvariant() -ne $Receipt.sha256) {
     throw 'Package checksum mismatch'
@@ -204,8 +224,8 @@ Choose another extraction folder if `package` already contains work. For offline
 Linux/macOS, from the repository folder (compare the printed SHA-256 with `artifact.json` before extracting):
 
 ```sh
-sha256sum docs/releases/0.9.2/agents-chat-0.9.2.zip  # macOS: shasum -a 256 <archive>
-unzip docs/releases/0.9.2/agents-chat-0.9.2.zip -d package
+sha256sum docs/releases/0.13.0/agents-chat-0.13.0.zip  # macOS: shasum -a 256 <archive>
+unzip docs/releases/0.13.0/agents-chat-0.13.0.zip -d package
 sh package/install.sh --target '<owner-supplied-CLI-chat-path>'
 '<owner-supplied-CLI-chat-path>/chat.sh' init
 ```

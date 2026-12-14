@@ -94,9 +94,11 @@ test('direct model selection preserves the role and recovers a changed provider 
   assert.equal(chat.agents[0].session.id, session);
   assert.equal(chat.agents[0].name, original.name); assert.equal(chat.agents[0].prompt, original.prompt);
   assert.equal(chat.agents[0].effort, 'high');
+  assert.equal(original.defaultName, true); assert.equal(chat.agents[0].defaultName, true); // A model change is no rename.
   assert.match((await model('other large low')).text, /новая сессия/);
   assert.notEqual(chat.agents[0].session.id, session);
   assert.equal(chat.agents[0].provider, 'other'); assert.equal(chat.agents[0].prompt, original.prompt);
+  assert.equal(chat.agents[0].defaultName, true);
   assert.ok(['idle', 'busy'].includes(m.viewChat(chat).agents[0].state));
   await assert.rejects(callbacks.onCommand({ name: 'model', args: 'fake small' }, { ...origin, place: 'topic' }), /только в управляющем/);
   const commands = createCommands({ manager: m });

@@ -73,10 +73,17 @@ test('the installer builds, reuses, repairs and refuses a busy component',
       assert.ok(launcher.includes('\r\n') && launcher.includes('%~dp0app\\connect.py'));
       const status = () => JSON.parse(spawnSync(python, ['-X', 'utf8', join(root, made.helper), '--root', root, '--status'], { encoding: 'utf8', windowsHide: true }).stdout);
       assert.deepEqual([status().lock, status().version], ['free', made.version]);
+      // The login window's texts are part of the code; the copy of the program's language is not.
+      const texts = language => join(root, 'app', 'locales', language + '.json');
+      for (const language of ['ru', 'en'])
+        assert.equal(readFileSync(texts(language), 'utf8'), readFileSync(join(source, 'app', 'locales', language + '.json'), 'utf8'));
+      const projection = join(root, 'language.json');
+      writeFileSync(projection, '{"language":"en"}\n');
 
       done = install();                                          // nothing changed: nothing is rebuilt
       assert.equal(done.status, 0, done.stdout + done.stderr);
       assert.doesNotMatch(done.stdout, /unpacked|copied|rebuilding/);
+      assert.equal(readFileSync(projection, 'utf8'), '{"language":"en"}\n');
 
       // Damage as after an interrupted unpacking or an antivirus: in the runtime, in a package, in the code.
       const dll = join(dirname(python), 'python3.dll');
@@ -95,11 +102,12 @@ test('the installer builds, reuses, repairs and refuses a busy component',
         unlinkSync(dll);
         appendFileSync(packageFile, '\n# changed\n');
         unlinkSync(code);
+        unlinkSync(texts('en'));
         done = install();
         assert.equal(done.status, 1);
         assert.match(done.stdout + done.stderr, /in use/);
         assert.doesNotMatch(done.stdout, /unpacked|copied|rebuilding/);
-        assert.ok(!existsSync(dll) && !existsSync(code), 'a busy component was repaired');
+        assert.ok(!existsSync(dll) && !existsSync(code) && !existsSync(texts('en')), 'a busy component was repaired');
         assert.equal(readFileSync(packageFile, 'utf8'), packageBefore + '\n# changed\n');
         assert.ok(existsSync(join(root, 'app', 'component.json')));
       } finally { holder.stdin.end(); await new Promise(closed => holder.once('exit', closed)); }
@@ -109,7 +117,8 @@ test('the installer builds, reuses, repairs and refuses a busy component',
       assert.match(done.stdout, /rebuilding/);
       assert.match(done.stdout, /Packages unpacked/);
       assert.match(done.stdout, /Component code copied/);
-      assert.ok(existsSync(dll) && existsSync(code));
+      assert.ok(existsSync(dll) && existsSync(code) && existsSync(texts('en')));
+      assert.equal(readFileSync(projection, 'utf8'), '{"language":"en"}\n', 'a repair keeps the language copy');
       assert.equal(readFileSync(packageFile, 'utf8'), packageBefore);
       assert.equal(status().lock, 'free');
 

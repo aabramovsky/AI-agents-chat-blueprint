@@ -3,13 +3,23 @@
 import path from 'node:path';
 import { mkdirSync } from 'node:fs';
 import { createHash, randomUUID } from 'node:crypto';
-import { readJsonFile, writeJsonFile } from '../layout.mjs';
+import { readJsonFile, writeJsonFile, programText, programField, describedText, renderStored } from '../layout.mjs';
+import { renderFields } from '../../i18n/node.mjs';
 import { createMachineRegistry } from './registry.mjs';
 import { createTelegramTransport } from './telegram-transport.mjs';
 import { createRecordSync } from './records.mjs';
 import { UUID_RE, peekFrame, encodeControl, decodeControl } from './wire.mjs';
 
-const fail = (message, code = 'invalid') => { throw Object.assign(new Error(message), { code }); };
+// A refusal keeps its canonical Russian message: the neighbour receives exactly that text, as before. The descriptor
+// next to it serves only this machine's window and status; it is never put into a frame.
+const machineError = (code, why) => Object.assign(new Error(why.text), { code, i18n: why.i18n });
+const fail = (key, code = 'invalid', params) => { throw machineError(code, programText(key, params)); };
+const failWith = (why, code) => { throw machineError(code, why); };
+/** Keep the descriptor of a stored error next to it, or drop a stale one. */
+const keepError = (row, text, i18n) => { row.error = text; if (i18n && text != null) row.errorI18n = i18n; else delete row.errorI18n; };
+/** At most `max` characters of a reason; its descriptor stays only while the canonical text is whole. */
+const cutReason = (text, i18n, max) => { const whole = String(text ?? ''); return { text: whole.slice(0, max), i18n: whole.length <= max ? i18n ?? null : null }; };
+const REASON = 240, FAULT = 300;
 const canonical = value => Array.isArray(value) ? value.map(canonical) : value && typeof value === 'object'
   ? Object.fromEntries(Object.keys(value).sort().map(key => [key, canonical(value[key])])) : value;
 const digest = value => createHash('sha256').update(JSON.stringify(canonical(value))).digest('hex');
@@ -18,19 +28,19 @@ const scope = { catalog: 'capabilities', capabilities: 'capabilities', 'project.
   'team.mirror.plan': 'mirror', 'team.mirror.apply': 'mirror', 'team.start': 'start' };
 const DELAYS = [5000, 15000, 60000, 300000, 900000, 3600000];
 const READ_ONLY = new Set(['catalog', 'capabilities', 'team.mirror.plan']);
-const viewOperation = ({ operationId, pairId, operation, state, result, error }) => ({ operationId, pairId, operation, state, result, error });
-const uuid = value => { if (!UUID_RE.test(value ?? '')) fail('Нужен UUID операции'); return value; };
+const viewOperation = ({ operationId, pairId, operation, state, result, error, errorI18n }) => ({ operationId, pairId, operation, state, result, error, errorI18n });
+const uuid = value => { if (!UUID_RE.test(value ?? '')) fail('errors.machineOps.uuid'); return value; };
 
 export function createMachineService({ home, manager, bot, refresh = async () => {}, registryOptions = {}, transportOptions = {} }) {
   function checkHome() {
     const status = manager.storage.checkHome();
-    if (!status.ok) fail(`Каталог данных недоступен: ${status.detail}`, 'storage');
+    if (!status.ok) fail('errors.machineOps.homeUnavailable', 'storage', { detail: status.detail });
   }
   checkHome();
   const file = path.join(home, 'state', 'machines', 'links.json'), loaded = readJsonFile(file);
-  if (loaded.status !== 'ok' && loaded.status !== 'missing') fail('Повреждён state/machines/links.json', 'storage');
+  if (loaded.status !== 'ok' && loaded.status !== 'missing') fail('errors.machineOps.linksDamaged', 'storage');
   const data = loaded.value ?? { v: 1, links: [], outgoing: [], incoming: {}, projects: [] };
-  if (data.v !== 1 || !Array.isArray(data.links) || !Array.isArray(data.outgoing) || !data.incoming) fail('Неверный формат machine-links.json', 'storage');
+  if (data.v !== 1 || !Array.isArray(data.links) || !Array.isArray(data.outgoing) || !data.incoming) fail('errors.machineOps.linksFormat', 'storage');
   const registry = createMachineRegistry({ home, ...registryOptions, beforeWrite: checkHome });
   registry.identity(); registry.peers(); // fail before timers start; the optional service can then be isolated
   mkdirSync(path.dirname(file), { recursive: true }); // bootstrap only, never resurrect a missing home from a timer
@@ -47,14 +57,15 @@ export function createMachineService({ home, manager, bot, refresh = async () =>
   const readResults = new Map();
   let closed = false, serviceError = null;
   function fault(error) {
-    serviceError = `Связь машин остановлена: ${String(error.message).slice(0, 300)}. После исправления перезапустите программу.`;
+    const cause = cutReason(error.message, error.i18n, FAULT);
+    serviceError = { ...programText('service.machines.stopped', { detail: cause.text }, { detail: cause.i18n }), cause };
     sync.stop(); transport.onStop(); manager.changed();
   }
   const background = promise => { void promise.catch(fault); };
   const save = () => { try { checkHome(); writeJsonFile(file, data); } catch (error) { fault(error); throw error; } };
   const changed = id => manager.changed(id);
-  const peer = pairId => { const p = registry.getPeer(pairId); if (p?.state !== 'ready') fail('Машина ещё не подключена', 'not-ready'); return p; };
-  const requireScope = (pairId, operation) => { const p = peer(pairId); if (!scope[operation] || !p.scopes.includes(scope[operation])) fail('Операция не разрешена для этой пары', 'scope'); return p; };
+  const peer = pairId => { const p = registry.getPeer(pairId); if (p?.state !== 'ready') fail('errors.machineOps.notReady', 'not-ready'); return p; };
+  const requireScope = (pairId, operation) => { const p = peer(pairId); if (!scope[operation] || !p.scopes.includes(scope[operation])) fail('errors.machineOps.scope', 'scope'); return p; };
   async function open(chatId) {
     const chat = manager.chat(chatId);
     const current = opened.get(chatId);
@@ -63,9 +74,11 @@ export function createMachineService({ home, manager, bot, refresh = async () =>
   }
   const transport = createTelegramTransport({ ...transportOptions, knownBot: registry.knownBot, acceptsHello: registry.acceptsHello,
     isActive: () => registry.peers().some(p => p.state !== 'revoked'), onFrame: receive,
-    onProblem: ({ pairId, code, detail }) => {
+    onProblem: ({ pairId, code, detail, detailI18n }) => {
       if (!pairId) return;
-      for (const row of data.links.filter(row => row.pairId === pairId)) row.error = `${code}: ${detail ?? 'ошибка связи'}`.slice(0, 240);
+      const why = detail == null ? programText('service.machines.linkFailed', { code })
+        : cutReason(`${code}: ${detail}`, detailI18n ? { key: 'service.machines.linkProblem', params: { code, detail: String(detail) }, labels: { detail: detailI18n } } : null, REASON);
+      for (const row of data.links.filter(row => row.pairId === pairId)) keepError(row, why.text.slice(0, REASON), why.i18n);
       save(); changed();
     } });
   async function seal(pairId, kind, body, packetId) { return registry.seal(pairId, { kind, body, packetId }); }
@@ -79,14 +92,14 @@ export function createMachineService({ home, manager, bot, refresh = async () =>
   const linkBy = (pairId, conversationId) => data.links.find(row => row.pairId === pairId && row.conversationId === conversationId);
   function ensureLink(pairId, { chatId, remoteChatId, conversationId }, local = false) {
     uuid(conversationId); const p = peer(pairId);
-    if ((data.cancelled ?? []).some(r => r.pairId === pairId && r.conversationId === conversationId)) fail('Это соединение отменено владельцем', 'conflict');
-    if (!p.scopes.includes('conversations')) fail('Обмен чатами не разрешён');
+    if ((data.cancelled ?? []).some(r => r.pairId === pairId && r.conversationId === conversationId)) fail('errors.machineOps.cancelledByOwner', 'conflict');
+    if (!p.scopes.includes('conversations')) fail('errors.machineOps.noConversations');
     manager.chat(chatId);
-    if (typeof remoteChatId !== 'string' || !remoteChatId) fail('Не задан чат второй машины');
+    if (typeof remoteChatId !== 'string' || !remoteChatId) fail('errors.machineOps.noRemoteChat');
     const current = data.links.find(row => row.chatId === chatId || row.conversationId === conversationId);
     if (current) {
       if (current.pairId !== pairId || current.chatId !== chatId || current.remoteChatId !== remoteChatId || current.conversationId !== conversationId)
-        fail('Чат уже участвует в другом соединении', 'conflict');
+        fail('errors.machineOps.chatInOtherLink', 'conflict');
       return current;
     }
     const identity = local ? registry.identity() : p.peer;
@@ -96,7 +109,7 @@ export function createMachineService({ home, manager, bot, refresh = async () =>
   }
   function activate(row) { return withChat(row.chatId, () => activateNow(row)); }
   async function activateNow(row) {
-    if (!data.links.includes(row)) fail('Подготовка соединения отменена', 'conflict');
+    if (!data.links.includes(row)) fail('errors.machineOps.prepareCancelled', 'conflict');
     const p = peer(row.pairId), me = registry.identity(), link = await open(row.chatId);
     if (!(await link.call('bridgeStatus'))) {
       const members = await link.participants();
@@ -113,18 +126,24 @@ export function createMachineService({ home, manager, bot, refresh = async () =>
     }
     for (const live of manager.chatRuntime(row.chatId).agents.values()) live.rosterContext = true;
   }
+  // A neighbour reads the permission modes in their canonical form: catalog keys of this installation stay local.
+  const neighbourOptions = options => Array.isArray(options) ? options.map(({ labelKey, ...option }) => option) : options;
   async function catalog(pairId) {
     const snapshot = manager.snapshot();
     return { projects: snapshot.projects.map(({ id, name, kind }) => ({ id, name, kind })),
       projectBindings: data.projects.filter(row => row.pairId === pairId).map(({ projectId, remoteProjectId }) => ({ projectId, remoteProjectId })),
       chats: snapshot.chats.map(({ id, projectId, name, agents }) => ({ id, projectId, name,
         agents: agents.map(({ id, name, provider, model, effort, coordinator }) => ({ id, name, provider, model, effort, coordinator })) })),
-      providers: (await manager.discover()).map(({ id, label, ok, models, permissions, permissionOptions }) => ({ id, label, ok, models, permissions, permissionOptions })) };
+      providers: (await manager.discover()).map(({ id, label, ok, models, permissions, permissionOptions }) => ({ id, label, ok, models, permissions,
+        permissionOptions: neighbourOptions(permissionOptions) })) };
   }
   async function mirrorPlan(args) {
-    const project = manager.project(args.projectId), providers = await manager.discover();
-    if (project.kind === 'control') fail('Служебная группа не принимает зеркальные команды');
-    if (!Array.isArray(args.agents) || !args.agents.length || args.agents.length > 50) fail('Нужен состав команды');
+    const project = manager.project(args.projectId);
+    // The neighbour reads the canonical provider rows: descriptors of this installation stay local.
+    const providers = (await manager.discover()).map(({ errorI18n, ...provider }) => Array.isArray(provider.permissionOptions)
+      ? { ...provider, permissionOptions: neighbourOptions(provider.permissionOptions) } : provider);
+    if (project.kind === 'control') fail('errors.machineOps.controlMirror');
+    if (!Array.isArray(args.agents) || !args.agents.length || args.agents.length > 50) fail('errors.machineOps.teamRequired');
     const problems = [];
     for (const a of args.agents) {
       const provider = providers.find(p => p.id === a.provider);
@@ -143,20 +162,20 @@ export function createMachineService({ home, manager, bot, refresh = async () =>
     if (operation === 'catalog' || operation === 'capabilities') return catalog(pairId);
     if (operation === 'project.bind') {
       manager.project(args.projectId);
-      if (typeof args.remoteProjectId !== 'string' || !args.remoteProjectId) fail('Нужен ID исходного проекта');
+      if (typeof args.remoteProjectId !== 'string' || !args.remoteProjectId) fail('errors.machineOps.remoteProjectRequired');
       data.projects = data.projects.filter(r => r.pairId !== pairId || r.remoteProjectId !== args.remoteProjectId);
       data.projects.push({ pairId, projectId: args.projectId, remoteProjectId: args.remoteProjectId }); save(); return { ok: true };
     }
     if (operation === 'conversation.prepare') {
       const row = ensureLink(pairId, args), binding = await (await open(row.chatId)).call('bridgeStatus');
-      if (binding && binding.conversationId !== row.conversationId) fail('Чат уже связан с другим разговором', 'conflict');
+      if (binding && binding.conversationId !== row.conversationId) fail('errors.machineOps.otherConversation', 'conflict');
       return { conversationId: row.conversationId, chatId: row.chatId, state: row.state };
     }
     if (operation === 'conversation.cancel') {
       uuid(args.conversationId);
       const row = linkBy(pairId, args.conversationId);
       return withChat(row?.chatId ?? args.conversationId, async () => {
-      if (row && await (await open(row.chatId)).call('bridgeStatus')) fail('Активация уже началась; доступна пауза, а не отмена', 'conflict');
+      if (row && await (await open(row.chatId)).call('bridgeStatus')) fail('errors.machineOps.activationStartedPause', 'conflict');
       data.cancelled ??= [];
       if (!data.cancelled.some(r => r.pairId === pairId && r.conversationId === args.conversationId)) data.cancelled.push({ pairId, conversationId: args.conversationId });
       data.links = data.links.filter(r => r !== row); save(); changed();
@@ -164,7 +183,7 @@ export function createMachineService({ home, manager, bot, refresh = async () =>
       });
     }
     if (operation.startsWith('conversation.')) {
-      const row = linkBy(pairId, args.conversationId); if (!row) fail('Соединение не подготовлено');
+      const row = linkBy(pairId, args.conversationId); if (!row) fail('errors.machineOps.notPrepared');
       if (operation === 'conversation.activate') {
         await activate(row);
         if (row.state === 'preparing') row.state = 'active'; // a retry must not undo a later owner pause
@@ -173,14 +192,14 @@ export function createMachineService({ home, manager, bot, refresh = async () =>
         row.state = operation === 'conversation.pause' ? 'paused' : 'active';
         if (row.state === 'active') { row.reconciling = true; row.reconcileAttempts = 0; row.reconcileDue = 0; }
       }
-      row.error = null; save(); changed(row.chatId);
+      keepError(row, null); save(); changed(row.chatId);
       void sync.announce(pairId).catch(() => {});
       return { conversationId: row.conversationId, chatId: row.chatId, state: row.state };
     }
     if (operation === 'team.mirror.plan') return mirrorPlan(args);
     if (operation === 'team.mirror.apply') {
       const prior = manager.storage.catalog.chats.find(chat => chat.creationOperation?.pairId === pairId && chat.creationOperation?.operationId === operationId);
-      if (prior) { if (prior.creationOperation.requestHash !== requestHash) fail('Операция уже создала другой чат', 'conflict'); return { chatId: prior.id, state: manager.chatRuntime(prior.id).state }; }
+      if (prior) { if (prior.creationOperation.requestHash !== requestHash) fail('errors.machineOps.otherChatCreated', 'conflict'); return { chatId: prior.id, state: manager.chatRuntime(prior.id).state }; }
       const plan = await mirrorPlan(args);
       if (plan.problems.length) return { applied: false, ...plan };
       const agents = plan.agents.map(a => ({ ...a, permissions: manager.catalog.settings.remotePermissions?.[a.provider] ?? 'ask' }));
@@ -193,21 +212,21 @@ export function createMachineService({ home, manager, bot, refresh = async () =>
       await manager.startChat(args.chatId);
       return { chatId: args.chatId, state: manager.chatRuntime(args.chatId).state };
     }
-    fail('Неизвестная операция');
+    fail('errors.machineOps.unknown');
   }
 
   async function incoming(pairId, request) {
     const { operationId, operation, args = {}, requestHash } = request;
     uuid(operationId); requireScope(pairId, operation);
-    if (!args || typeof args !== 'object' || Array.isArray(args) || requestHash !== digest({ operation, args })) fail('Повреждены параметры операции');
+    if (!args || typeof args !== 'object' || Array.isArray(args) || requestHash !== digest({ operation, args })) fail('errors.machineOps.badArgs');
     const readOnly = READ_ONLY.has(operation), key = `${pairId}/${operationId}`;
     const previous = data.incoming[key] ?? readResults.get(key);
-    if (previous && previous.requestHash !== requestHash) fail('Этот ID операции уже использован', 'conflict');
+    if (previous && previous.requestHash !== requestHash) fail('errors.machineOps.idUsed', 'conflict');
     if (running.has(key)) return running.get(key);
     const job = (async () => {
       let row = previous;
       if (row?.state === 'running' && ['team.start', 'project.bind', 'conversation.pause', 'conversation.resume'].includes(operation)) {
-        row.state = 'uncertain'; row.error = 'Исход прежней операции неизвестен после перезапуска программы. Автоматически не повторяется.'; save();
+        row.state = 'uncertain'; row.error = programText('errors.machineOps.uncertain').text; save();
       }
       if (!row || row.state === 'running') {
         row = { operationId, operation, requestHash, state: 'running', createdAt: new Date().toISOString() };
@@ -226,23 +245,23 @@ export function createMachineService({ home, manager, bot, refresh = async () =>
   }
   function request(pairId, operation, args = {}, { operationId = randomUUID(), continuation = null } = {}) {
     uuid(operationId); requireScope(pairId, operation);
-    if (!args || typeof args !== 'object' || Array.isArray(args)) fail('args операции должен быть объектом');
+    if (!args || typeof args !== 'object' || Array.isArray(args)) fail('errors.machineOps.argsObject');
     const requestHash = digest({ operation, args }), previous = data.outgoing.find(row => row.operationId === operationId);
     if (previous) {
-      if (previous.requestHash !== requestHash || previous.pairId !== pairId) fail('Этот ID операции уже использован', 'conflict');
-      return viewOperation(previous);
+      if (previous.requestHash !== requestHash || previous.pairId !== pairId) fail('errors.machineOps.idUsed', 'conflict');
+      return shownRow(viewOperation(previous));
     }
     const row = { operationId, pairId, operation, args, requestHash, state: 'pending', attempts: 0, due: 0, continuation, createdAt: Date.now() };
     // Validate size before storing an unsendable request forever.
     encodeControl({ operationId, operation, args, requestHash });
-    data.outgoing.push(row); save(); changed(); background(flush(row)); return viewOperation(row);
+    data.outgoing.push(row); save(); changed(); background(flush(row)); return shownRow(viewOperation(row));
   }
   async function flush(row) {
     if (closed || row.state !== 'pending' || row.due > Date.now() || dispatching.has(row.operationId) || !transport.status().online) return;
     dispatching.add(row.operationId);
     try { row.due = Date.now() + DELAYS[Math.min(row.attempts++, DELAYS.length - 1)]; save();
       await send(row.pairId, 'operation', { operationId: row.operationId, operation: row.operation, args: row.args, requestHash: row.requestHash }); }
-    catch (error) { row.error = String(error.message).slice(0, 240); save(); }
+    catch (error) { const why = cutReason(error.message, error.i18n, REASON); keepError(row, why.text, why.i18n); save(); }
     finally { dispatching.delete(row.operationId); }
   }
   async function continueOperation(result) {
@@ -250,18 +269,18 @@ export function createMachineService({ home, manager, bot, refresh = async () =>
       || (result.continueDue ?? 0) > Date.now()) return;
     const task = (async () => {
       const row = linkBy(result.pairId, result.continuation.conversationId); if (!row) return;
-      if (result.state !== 'done') { row.state = 'error'; row.error = result.error; result.continued = true; save(); changed(); return; }
+      if (result.state !== 'done') { row.state = 'error'; keepError(row, result.error, result.errorI18n); result.continued = true; save(); changed(); return; }
       if (result.continuation.phase === 'prepare') {
         await activate(row);
         row.activateOperationId ??= randomUUID(); save();
         request(row.pairId, 'conversation.activate', { conversationId: row.conversationId },
           { operationId: row.activateOperationId, continuation: { conversationId: row.conversationId, phase: 'activate' } });
-      } else { if (row.state === 'preparing') row.state = 'active'; row.error = null; save(); void sync.announce(row.pairId).catch(() => {}); }
+      } else { if (row.state === 'preparing') row.state = 'active'; keepError(row, null); save(); void sync.announce(row.pairId).catch(() => {}); }
       result.continued = true; save(); changed(row.chatId);
     })().catch(error => {
       result.continueDue = Date.now() + DELAYS[Math.min(result.continueAttempts ?? 0, DELAYS.length - 1)];
       result.continueAttempts = (result.continueAttempts ?? 0) + 1;
-      const row = linkBy(result.pairId, result.continuation.conversationId); if (row) { row.error = error.message; save(); changed(); }
+      const row = linkBy(result.pairId, result.continuation.conversationId); if (row) { keepError(row, error.message, error.i18n); save(); changed(); }
     })
       .finally(() => continuations.delete(result.operationId));
     continuations.set(result.operationId, task); return task;
@@ -289,7 +308,10 @@ export function createMachineService({ home, manager, bot, refresh = async () =>
       if (body.result === 'pair-revoked') { await registry.revoke(frame.pairId, { notify: false }); for (const row of data.links.filter(r => r.pairId === frame.pairId)) row.state = 'paused'; save(); changed(); return; }
       const row = data.outgoing.find(r => r.pairId === frame.pairId && r.operationId === body.operationId);
       if (!row || row.state !== 'pending' || row.requestHash !== body.requestHash || !['done', 'error', 'uncertain'].includes(body.state)) return;
-      Object.assign(row, { state: body.state, result: body.result, error: body.error }); delete row.args; save(); changed();
+      // The neighbour's words stay as they came; this machine only says whose words they are.
+      Object.assign(row, { state: body.state, result: body.result });
+      keepError(row, body.error, body.error == null ? null : describedText(body.error, 'service.machines.remoteError', { detail: String(body.error) }).i18n);
+      delete row.args; save(); changed();
       return continueOperation(row);
     }
     return sync.receive(frame.pairId, frame.header.kind, body);
@@ -324,13 +346,26 @@ export function createMachineService({ home, manager, bot, refresh = async () =>
     } catch (error) { fault(error); }
   }, 2000);
   timer.unref();
+  // Errors kept in links and operations are read in the installation language; the stored text does not change.
+  const language = () => manager.language ?? 'ru';
+  // A translated own reason keeps the limit of the stored one; the neighbour's words are shown as they came.
+  function shownRow(row) {
+    const view = renderFields(language(), row, ['error']);
+    if (row.errorI18n && row.errorI18n.key !== 'service.machines.remoteError' && typeof view.error === 'string') view.error = view.error.slice(0, REASON);
+    return view;
+  }
+  function shownFault() {
+    const { cause } = serviceError;
+    return renderStored(language(), { key: serviceError.i18n.key, params: { detail: renderStored(language(), cause.i18n, cause.text).slice(0, FAULT) } }, serviceError.text);
+  }
   function status() {
-    return { identity: registry.identity(), peers: registry.peers(), error: serviceError, links: data.links.map(({ sending, registered, ...row }) => row),
-      operations: data.outgoing.map(viewOperation), transport: transport.status() };
+    return { identity: registry.identity(), peers: registry.peers(), error: serviceError ? shownFault() : null,
+      links: data.links.map(({ sending, registered, ...row }) => shownRow(row)),
+      operations: data.outgoing.map(row => shownRow(viewOperation(row))), transport: transport.status() };
   }
   async function execute(operation, args = {}, origin = {}) {
-    if (serviceError && operation !== 'machine.status') fail(serviceError, 'storage');
-    if (origin.channel === 'conversation' || origin.source === 'agent-message') fail('Переписка агентов не является командой управления', 'scope');
+    if (serviceError && operation !== 'machine.status') failWith(serviceError, 'storage');
+    if (origin.channel === 'conversation' || origin.source === 'agent-message') fail('errors.machineOps.agentMessage', 'scope');
     if (args.operationId !== undefined) uuid(args.operationId);
     switch (operation) {
       case 'machine.status': return status();
@@ -345,32 +380,32 @@ export function createMachineService({ home, manager, bot, refresh = async () =>
       case 'machine.remote': return request(args.pairId, args.operation, args.args ?? {}, { operationId: args.operationId });
       case 'bridge.link': {
         const current = data.links.find(row => row.chatId === args.chatId);
-        if (current) { if (current.pairId !== args.pairId || current.remoteChatId !== args.remoteChatId) fail('Чат уже соединён', 'conflict'); return current; }
+        if (current) { if (current.pairId !== args.pairId || current.remoteChatId !== args.remoteChatId) fail('errors.machineOps.chatLinked', 'conflict'); return shownRow(current); }
         const row = ensureLink(args.pairId, { ...args, conversationId: randomUUID() }, true);
         row.prepareOperationId = args.operationId ?? randomUUID(); save();
         return request(row.pairId, 'conversation.prepare', { conversationId: row.conversationId, chatId: row.remoteChatId, remoteChatId: row.chatId },
           { operationId: row.prepareOperationId, continuation: { conversationId: row.conversationId, phase: 'prepare' } });
       }
       case 'bridge.pause': case 'bridge.resume': {
-        const row = data.links.find(row => row.chatId === args.chatId); if (!row) fail('Чат не соединён');
+        const row = data.links.find(row => row.chatId === args.chatId); if (!row) fail('errors.machineOps.chatNotLinked');
         if (args.operationId && data.outgoing.some(o => o.operationId === args.operationId)) {
           request(row.pairId, operation === 'bridge.pause' ? 'conversation.pause' : 'conversation.resume', { conversationId: row.conversationId }, { operationId: args.operationId });
-          return row; // a replay does not undo a later local pause or resume
+          return shownRow(row); // a replay does not undo a later local pause or resume
         }
-        if (!(await (await open(row.chatId)).call('bridgeStatus'))) fail('Соединение ещё не активировано');
-        row.state = operation === 'bridge.pause' ? 'paused' : 'active'; row.error = null; save(); changed(row.chatId);
+        if (!(await (await open(row.chatId)).call('bridgeStatus'))) fail('errors.machineOps.notActivated');
+        row.state = operation === 'bridge.pause' ? 'paused' : 'active'; keepError(row, null); save(); changed(row.chatId);
         if (row.state === 'active') { row.reconciling = true; row.reconcileAttempts = 0; row.reconcileDue = 0; save(); }
         request(row.pairId, operation === 'bridge.pause' ? 'conversation.pause' : 'conversation.resume', { conversationId: row.conversationId }, { operationId: args.operationId });
-        if (row.state === 'active') void sync.announce(row.pairId).catch(() => {}); return row;
+        if (row.state === 'active') void sync.announce(row.pairId).catch(() => {}); return shownRow(row);
       }
       case 'bridge.cancel': {
         const row = data.links.find(r => r.chatId === args.chatId);
         if (!row) return { chatId: args.chatId, state: 'cancelled' };
         return withChat(row.chatId, async () => {
-        if (await (await open(row.chatId)).call('bridgeStatus')) fail('Активация уже началась; используйте паузу', 'conflict');
+        if (await (await open(row.chatId)).call('bridgeStatus')) fail('errors.machineOps.activationStartedUsePause', 'conflict');
         request(row.pairId, 'conversation.cancel', { conversationId: row.conversationId }, { operationId: args.operationId });
         for (const op of data.outgoing.filter(o => o.continuation?.conversationId === row.conversationId)) {
-          op.continued = true; op.state = 'error'; op.error = 'Соединение отменено владельцем'; delete op.args;
+          op.continued = true; op.state = 'error'; Object.assign(op, programField('error', 'service.machines.cancelledByOwner')); delete op.args;
         }
         data.cancelled ??= []; data.cancelled.push({ pairId: row.pairId, conversationId: row.conversationId });
         data.links = data.links.filter(r => r !== row); save(); changed(); return { chatId: row.chatId, state: 'cancelled' };
@@ -382,7 +417,7 @@ export function createMachineService({ home, manager, bot, refresh = async () =>
         return request(args.pairId, operation === 'bridge.mirror.plan' ? 'team.mirror.plan' : 'team.mirror.apply',
           { projectId: args.remoteProjectId, name: args.name ?? chat.name, agents }, { operationId: args.operationId });
       }
-      default: fail('Неизвестная операция машин');
+      default: fail('errors.machineOps.unknownMachine');
     }
   }
   return { registry, execute, status, peerHandler: { ...transport, onReady: ready, onStop() { sync.stop(); transport.onStop(); } },

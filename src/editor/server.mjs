@@ -1,3 +1,9 @@
+import { RetainedHistory } from './retained-history.mjs';
+import { Comparisons } from './comparisons.mjs';
+import { Tasks } from './tasks.mjs';
+import { TurnViews } from './turn-view.mjs';
+import { HistoryProposals } from './history-proposals.mjs';
+import { TurnSelections } from './turn-selections.mjs';
 import { createServer } from "node:http";
 import { randomBytes, timingSafeEqual } from "node:crypto";
 import {
@@ -14,8 +20,10 @@ import { execFile } from "node:child_process";
 import { resolveLink, linkContext } from "./links.mjs";
 import { openSystemLink } from "./native/desktop.mjs";
 import { COPY_LIMIT } from "./attachments.mjs";
-import { homePaths } from "./layout.mjs";
+import { homePaths, editorError } from "./layout.mjs";
 import { createCommands } from "./commands.mjs";
+import { readLanguage, normalizeLanguage, renderMessage, renderFields } from '../i18n/node.mjs';
+import { localizeHtml } from '../i18n/html.mjs';
 
 const HERE = dirname(fileURLToPath(import.meta.url));
 const COOKIE = "achat_editor_session";
@@ -23,17 +31,36 @@ const MAX_BODY = 1024 * 1024;
 const assets = new Map([
   ["/", ["index.html", "text/html; charset=utf-8"]],
   ["/index.html", ["index.html", "text/html; charset=utf-8"]],
+  ["/retained.js", ["retained.js", "text/javascript; charset=utf-8"]],
   ["/app.js", ["app.js", "text/javascript; charset=utf-8"]],
+  ["/i18n.js", ["i18n.js", "text/javascript; charset=utf-8"]],
+  ["/i18n/runtime.mjs", ["../../i18n/runtime.mjs", "text/javascript; charset=utf-8"]],
+  ["/i18n/locales/ru.json", ["../../i18n/locales/ru.json", "application/json; charset=utf-8"]],
+  ["/i18n/locales/en.json", ["../../i18n/locales/en.json", "application/json; charset=utf-8"]],
   ["/links.js", ["links.js", "text/javascript; charset=utf-8"]],
+  ["/markdown.js", ["markdown.js", "text/javascript; charset=utf-8"]],
   ["/desktop.js", ["desktop.js", "text/javascript; charset=utf-8"]],
   ["/permission-modes.js", ["../permissions.mjs", "text/javascript; charset=utf-8"]],
   ["/attachments.js", ["attachments.js", "text/javascript; charset=utf-8"]],
   ["/appearance.js", ["appearance.js", "text/javascript; charset=utf-8"]],
+  ["/task-control.js", ["task-control.js", "text/javascript; charset=utf-8"]],
+  ["/task-marker.js", ["task-marker.js", "text/javascript; charset=utf-8"]],
+  ["/history-proposals.js", ["history-proposals.js", "text/javascript; charset=utf-8"]],
+  ["/comparisons.js", ["comparisons.js", "text/javascript; charset=utf-8"]],
+  ["/tasks.js", ["tasks.js", "text/javascript; charset=utf-8"]],
+  ["/turn-view.js", ["turn-view.js", "text/javascript; charset=utf-8"]],
+  ["/turn-selection.js", ["turn-selection.js", "text/javascript; charset=utf-8"]],
+  ["/sidebar.js", ["sidebar.js", "text/javascript; charset=utf-8"]],
+  ["/limits.js", ["limits.js", "text/javascript; charset=utf-8"]],
+  ["/composer-resize.js", ["composer-resize.js", "text/javascript; charset=utf-8"]],
   ["/style.css", ["style.css", "text/css; charset=utf-8"]],
   ["/favicon.ico", ["icon.ico", "image/vnd.microsoft.icon"]],
   ["/icon.svg", ["icon.svg", "image/svg+xml"]],
   ["/icon-small.svg", ["icon-small.svg", "image/svg+xml"]],
 ]);
+export function assetFiles(ui = join(HERE, 'ui')) {
+  return [...assets].map(([url, [name, mime]]) => ({ url, file: join(ui, name), mime }));
+}
 function secret() {
   return randomBytes(32).toString("hex");
 }
@@ -43,9 +70,11 @@ function equal(a, b) {
     right = Buffer.from(b);
   return left.length === right.length && timingSafeEqual(left, right);
 }
-function fail(message, code = "invalid") {
-  return Object.assign(new Error(message), { code });
+function fail(message, code = "invalid", i18n = undefined) {
+  return Object.assign(new Error(message), { code, ...(i18n ? { i18n } : {}) });
 }
+/** A failure of the program for a person: canonical Russian message and its catalog descriptor. */
+const failKey = (key, code = "invalid", params = {}) => editorError(code, key, params);
 function json(res, status, value, headers = {}) {
   res.writeHead(status, {
     "Content-Type": "application/json; charset=utf-8",
@@ -95,9 +124,7 @@ function cookie(req) {
 }
 export async function pickFolder() {
   if (process.platform !== "win32")
-    throw fail(
-      "Введите путь к папке вручную: системный выбор доступен в Windows.",
-    );
+    throw failKey("errors.folder.manualOnly");
   const script = [
     "Add-Type -AssemblyName System.Windows.Forms",
     "$dialog = New-Object System.Windows.Forms.FolderBrowserDialog",
@@ -139,7 +166,7 @@ export async function pickFolder() {
       (error, stdout) =>
         error
           ? reject(
-              fail("Не удалось открыть выбор папки. Введите путь вручную."),
+              failKey("errors.folder.pickFailed"),
             )
           : resolvePromise(stdout.trim() || null),
     );
@@ -158,6 +185,7 @@ export async function startServer({
   telegramService = null,
 }) {
   home = resolve(home);
+  const language = () => normalizeLanguage(manager.language ?? manager.snapshot?.().language ?? readLanguage(home));
   const controlKey = secret(),
     instanceId = secret(),
     windows = new Map(),
@@ -180,7 +208,7 @@ export async function startServer({
     try {
       const { identity = null, peers = [], links = [], error = null } = service.status();
       return { identity, peers, links, error };
-    } catch (error) { return { identity: null, peers: [], links: [], error: String(error?.message ?? error).slice(0, 300) }; }
+    } catch (error) { return { identity: null, peers: [], links: [], error: (renderMessage(language(), error) || String(error?.message ?? error)).slice(0, 300) }; }
   }
   async function catalog(refresh = false) {
     if (!refresh && catalogue.length) return catalogue;
@@ -195,6 +223,10 @@ export async function startServer({
         });
     return cataloguePromise;
   }
+  // Discovery is cached; its human view follows the current language without rediscovering providers.
+  function providersView(rows) {
+    return rows.map(row => renderFields(language(), row, ['error']));
+  }
   function windowUrl() {
     const now = Date.now();
     for (const [key, expires] of windows)
@@ -203,6 +235,12 @@ export async function startServer({
     windows.set(key, now + 120000);
     return `${origin}/#key=${key}`;
   }
+  const turnViews = new TurnViews(manager);
+  const selections = new TurnSelections(manager);
+  const tasks = new Tasks(manager, turnViews, selections);
+  const proposals = new HistoryProposals(manager);
+  const retained = new RetainedHistory(manager);
+  const comparisons = new Comparisons(manager);
   const server = createServer(async (req, res) => {
     res.setHeader("X-Content-Type-Options", "nosniff");
     res.setHeader("Referrer-Policy", "no-referrer");
@@ -215,9 +253,9 @@ export async function startServer({
       if (req.headers.host !== host)
         throw fail("Invalid Host header", "forbidden");
       if (req.headers.origin && req.headers.origin !== origin)
-        throw fail("Cross-origin requests are not allowed", "forbidden");
+        throw fail("Cross-origin requests are not allowed", "forbidden", { key: 'server.auth.origin' });
       if (req.headers["sec-fetch-site"] === "cross-site")
-        throw fail("Cross-site requests are not allowed", "forbidden");
+        throw fail("Cross-site requests are not allowed", "forbidden", { key: 'server.auth.origin' });
       const url = new URL(req.url, origin);
       if (url.pathname === '/control/command' && req.method === 'POST') {
         if (!equal(req.headers['x-editor-control'], controlKey)) throw fail('Not authorized', 'unauthorized');
@@ -242,8 +280,10 @@ export async function startServer({
         const expires = typeof key === "string" ? windows.get(key) : null;
         if (!expires || expires < Date.now())
           throw fail(
+            // i18n-exempt: the older canonical text; a person reads server.auth.denied
             "Ссылка запуска устарела. Откройте редактор через launcher.",
             "unauthorized",
+            { key: 'server.auth.denied' },
           );
         windows.delete(key);
         const session = secret();
@@ -264,20 +304,23 @@ export async function startServer({
           "Content-Type": mime,
           "Cache-Control": "no-store",
         });
-        res.end(readFileSync(join(ui, name)));
+        const contents = readFileSync(join(ui, name));
+        res.end(name === 'index.html' ? localizeHtml(contents.toString('utf8'), language()) : contents);
         return;
       }
       if (!sessions.has(cookie(req)))
         throw fail(
+          // i18n-exempt: the older canonical text; a person reads server.auth.denied
           "Откройте редактор через launcher, чтобы подключиться.",
           "unauthorized",
+          { key: 'server.auth.denied' },
         );
       if (url.pathname === '/api/command' && req.method === 'POST')
         return json(res, 200, await commands.execute(await body(req), { origin: { source: 'gui' } }));
       if (url.pathname === '/api/telegram' && req.method === 'GET')
         return json(res, 200, telegramService?.status() ?? { configured: false, available: false });
       if (url.pathname.startsWith('/api/telegram/') && req.method === 'POST') {
-        if (!telegramService) throw fail('Telegram недоступен в этом хосте', 'not-running');
+        if (!telegramService) throw failKey('errors.telegram.notInHost', 'not-running');
         const data = await body(req);
         switch (url.pathname) {
           case '/api/telegram/configure': return json(res, 200, await telegramService.configure(data));
@@ -295,25 +338,25 @@ export async function startServer({
       const attachmentPath = url.pathname.match(/^\/api\/chats\/([^/]+)\/attachments(?:\/([^/]+)(\/preview)?)?$/);
       if (attachmentPath) {
         const agentId = url.searchParams.get('agent');
-        if (req.method === 'POST' && !agentId) throw fail('Выберите участника для вложения');
+        if (req.method === 'POST' && !agentId) throw failKey('errors.attachments.noAgent');
         const store = manager.attachments(decodeURIComponent(attachmentPath[1]), agentId);
         if (req.method === "POST" && !attachmentPath[2]) {
           let attachment;
           if ((req.headers["content-type"] || "").startsWith("application/json")) {
             if (req.headers['x-attachment-key'] !== sessions.get(cookie(req)))
-              throw fail('Для передачи пути откройте новое окно редактора через launcher.', 'forbidden');
+              throw failKey('errors.attachments.pathNeedsLauncher', 'forbidden');
             const data = await body(req);
-            if (typeof data.path !== "string") throw fail("Нужен путь к файлу");
+            if (typeof data.path !== "string") throw failKey("errors.attachments.pathRequired");
             attachment = await store.add({ path: data.path });
           } else if (req.headers["content-type"] === "application/octet-stream") {
             const chunks = []; let size = 0;
             for await (const chunk of req) {
               size += chunk.length;
-              if (size > COPY_LIMIT) throw fail("Файл больше 20 МБ. Передайте его по пути из Проводника.", "too-large");
+              if (size > COPY_LIMIT) throw failKey("errors.attachments.uploadTooLarge", "too-large");
               chunks.push(chunk);
             }
             attachment = await store.add({ name: decodeURIComponent(req.headers["x-attachment-name"] || "file"), bytes: Buffer.concat(chunks) });
-          } else throw fail("Неподдерживаемый формат загрузки", "unsupported-media");
+          } else throw failKey("errors.attachments.uploadFormat", "unsupported-media");
           return json(res, 200, { attachment });
         }
         if (req.method === "GET" && attachmentPath[2] && !attachmentPath[3])
@@ -325,22 +368,121 @@ export async function startServer({
           return res.end(preview.bytes);
         }
       }
+      if (url.pathname === '/api/limits' && req.method === 'GET')
+        return json(res, 200, manager.limits.snapshot(url.searchParams.get('history') === '1'));
+      if (url.pathname === '/api/limits' && req.method === 'POST') {
+        await body(req);
+        manager.refreshLimits();
+        return json(res, 200, manager.limits.snapshot());
+      }
       if (url.pathname === "/api/state" && req.method === "GET")
         return json(res, 200, {
           ...manager.snapshot(),
           dataDir: home,
-          providers: catalogue,
+          providers: providersView(catalogue),
           machines: machinesSummary(),
         });
       if (url.pathname === "/api/catalog" && req.method === "GET")
         return json(res, 200, {
-          providers: await catalog(url.searchParams.get("refresh") === "1"),
+          providers: providersView(await catalog(url.searchParams.get("refresh") === "1")),
         });
+      if (url.pathname === '/api/settings/sidebar' && req.method === 'PATCH')
+        return json(res, 200, { sidebar: manager.configureSidebar(await body(req)) });
       if (url.pathname === '/api/settings/appearance' && req.method === 'PATCH')
         return json(res, 200, { appearance: manager.configureAppearance(await body(req)) });
+      if (url.pathname === '/api/settings/language' && req.method === 'PATCH')
+        return json(res, 200, manager.configureLanguage(await body(req)));
       if (url.pathname === "/api/discover" && req.method === "POST") {
         await body(req);
-        return json(res, 200, { providers: await catalog(true) });
+        return json(res, 200, { providers: providersView(await catalog(true)) });
+      }
+      const past = url.pathname.match(/^\/api\/retained\/([a-z]+)$/);
+      if (past && req.method === 'POST') {
+        const input = await body(req);
+        try {
+          const value = await retained.request(cookie(req),past[1],input);
+          if (past[1] !== 'preview') return json(res,200,value);
+          res.writeHead(200,{'Content-Type':value.mime,'Content-Length':value.bytes.length,
+            'Cache-Control':'no-store','X-Content-Type-Options':'nosniff','Content-Security-Policy':"default-src 'none'"});
+          return res.end(value.bytes);
+        } catch { throw failKey('errors.turn.changed','conflict'); }
+      }
+      const comparison = url.pathname.match(/^\/api\/comparisons\/(.+)$/);
+      if (comparison && ['GET','POST'].includes(req.method)) {
+        const payload = req.method === 'POST' ? await body(req) : null;
+        try {
+          if (req.method === 'POST' && !payload) throw failKey('errors.tasks.invalid');
+          const result = await comparisons.request(cookie(req),comparison[1],url.searchParams,payload);
+          if (comparison[1] !== 'preview') return json(res,result.accepted ? 202 : 200,result);
+          res.writeHead(200, { 'Content-Type':result.mime, 'Content-Length':result.bytes.length,
+            'Cache-Control':'no-store','X-Content-Type-Options':'nosniff','Content-Security-Policy':"default-src 'none'" });
+          return res.end(result.bytes);
+        } catch (error) {
+          if (error.i18n) throw error;
+          throw failKey('errors.tasks.changed','conflict');
+        }
+      }
+      const historyPath = url.pathname.match(/^\/api\/chats\/([^/]+)\/history-proposals\/(.+)$/);
+      if (historyPath && ['GET','POST'].includes(req.method)) {
+        const payload = req.method === 'POST' ? await body(req) : null;
+        try {
+          if (req.method === 'POST' && !payload) throw failKey('errors.tasks.invalid');
+          const value = await proposals.request(cookie(req),decodeURIComponent(historyPath[1]),historyPath[2],url.searchParams,payload);
+          return json(res,value.accepted ? 202 : 200,value);
+        } catch (error) {
+          if (error.i18n) throw error;
+          throw failKey('errors.tasks.changed','conflict');
+        }
+      }
+      const taskPath = url.pathname.match(/^\/api\/chats\/([^/]+)\/tasks(?:\/(preview|commit))?$/);
+      if (taskPath && req.method === (taskPath[2] ? 'POST' : 'GET')) {
+        const payload = taskPath[2] ? await body(req) : null;
+        try {
+          const chatId = decodeURIComponent(taskPath[1]);
+          if (!payload && !url.searchParams.size) await manager.teamLinks.onOpen(manager.chat(chatId));
+          return json(res, 200, await tasks.request(cookie(req), chatId, taskPath[2], url.searchParams, payload));
+        } catch (error) {
+          if (error.i18n) throw error;
+          throw failKey('errors.tasks.changed', 'conflict');
+        }
+      }
+      const selectionPath = url.pathname.match(/^\/api\/chats\/([^/]+)\/agents\/([^/]+)\/turn-selections(?:\/(.+))?$/);
+      if (selectionPath && ['GET', 'POST'].includes(req.method)) {
+        const payload = req.method === 'POST' ? await body(req) : null;
+        try {
+          const result = selections.request(cookie(req), decodeURIComponent(selectionPath[1]),
+            decodeURIComponent(selectionPath[2]), selectionPath[3] ?? '', url.searchParams, payload);
+          if (!result.bytes) return json(res, result.jobId && payload ? 202 : 200, result);
+          res.writeHead(200, { 'Content-Type': result.mime, 'Content-Length': result.bytes.length,
+            'Cache-Control': 'no-store', 'X-Content-Type-Options': 'nosniff', 'Content-Security-Policy': "default-src 'none'" });
+          return res.end(result.bytes);
+        } catch (error) {
+          if (error.i18n) throw error;
+          throw failKey('errors.turn.changed', 'conflict');
+        }
+      }
+      const turnPath = url.pathname.match(/^\/api\/chats\/([^/]+)\/agents\/([^/]+)\/turns\/([^/]+)(?:\/(preview|export))?$/);
+      if (turnPath && req.method === (turnPath[4] === "export" ? "POST" : "GET")) {
+        if (turnPath[4] === "export" && Object.keys(await body(req)).length) throw failKey("errors.turn.invalid");
+        const result = turnViews.request(cookie(req), decodeURIComponent(turnPath[1]), decodeURIComponent(turnPath[2]),
+          turnPath[3], url.searchParams, turnPath[4]);
+        if (turnPath[4] !== "preview") return json(res, 200, result);
+        res.writeHead(200, { "Content-Type": result.mime, "Content-Length": result.bytes.length,
+          "Cache-Control": "no-store", "X-Content-Type-Options": "nosniff", "Content-Security-Policy": "default-src 'none'" });
+        return res.end(result.bytes);
+      }
+      const tokenPath = url.pathname.match(/^\/api\/chats\/([^/]+)\/agents\/([^/]+)\/token-usage$/);
+      if (tokenPath && req.method === "GET") {
+        const before = url.searchParams.has("before") ? Number(url.searchParams.get("before")) : undefined;
+        if (before !== undefined && (!Number.isSafeInteger(before) || before < 1)) throw fail("Invalid token history cursor");
+        const scope = url.searchParams.get('scope');
+        const filter = url.searchParams.get('unassigned'), revision = url.searchParams.get('taskRevision');
+        if (scope !== null && !['all', 'measured'].includes(scope) ||
+            filter !== null && filter !== '1' || revision !== null && (!/^(0|[1-9]\d*)$/.test(revision) ||
+              !Number.isSafeInteger(Number(revision))) || url.searchParams.size !== Object.keys(Object.fromEntries(url.searchParams)).length)
+          throw failKey('errors.turn.invalid');
+        return json(res, 200, manager.tokenHistory(decodeURIComponent(tokenPath[1]), decodeURIComponent(tokenPath[2]),
+          before, scope === 'all', filter === '1', revision));
       }
       const deliveryPath = url.pathname.match(/^\/api\/chats\/([^/]+)\/delivery$/);
       if (deliveryPath && req.method === "GET")
@@ -448,6 +590,17 @@ export async function startServer({
         return json(res, 200, {
           project: await manager.saveProject(await body(req)),
         });
+      const removal = url.pathname.match(/^\/api\/(projects|chats)\/([^/]+)\/delete$/);
+      if (removal && req.method === 'POST') {
+        const result = await manager.removeConfirmed(removal[1], decodeURIComponent(removal[2]), await body(req));
+        return json(res, 202, result);
+      }
+      const removalAction = url.pathname.match(/^\/api\/removals\/([a-f0-9-]+)\/(cancel|dismiss)$/);
+      if (removalAction && req.method === 'POST') {
+        await body(req);
+        await manager.removalAction(removalAction[1], removalAction[2]);
+        return json(res, 200, { ok: true });
+      }
       const projectPath = url.pathname.match(/^\/api\/projects\/([^/]+)$/);
       if (projectPath && req.method === "PUT")
         return json(res, 200, {
@@ -488,18 +641,23 @@ export async function startServer({
         }
       }
       const chatPath = url.pathname.match(
-        /^\/api\/chats\/([^/]+)(?:\/(start|stop|retry-storage))?$/,
+        /^\/api\/chats\/([^/]+)(?:\/(start|stop|retry-storage|verify-team))?$/,
       );
       if (chatPath) {
         const chatId = decodeURIComponent(chatPath[1]),
           operation = chatPath[2];
+        if (operation === 'verify-team' && req.method === 'POST') {
+          await body(req);
+          return json(res,200,{chat:manager.verifyTeam(chatId)});
+        }
         if (!operation && ["PATCH", "PUT"].includes(req.method)) {
           const changes = await body(req);
           if (changes.agents !== undefined && !Number.isInteger(changes.teamRevision))
-            throw fail('Откройте форму команды заново: не передана версия состава', 'conflict');
-          return json(res, 200, {
-            chat: await manager.updateChat(chatId, changes),
-          });
+            throw failKey('errors.team.noRevision', 'conflict');
+          const { exportAgentIds, ...fields } = changes;
+          const chat = exportAgentIds === undefined ? await manager.updateChat(chatId, fields)
+            : await manager.updateChat(chatId, fields, exportAgentIds);
+          return json(res, 200, { chat });
         }
         if (!operation && req.method === "DELETE") {
           const removed = await manager.deleteChat(chatId);
@@ -520,15 +678,19 @@ export async function startServer({
 
       }
       const participant = url.pathname.match(
-        /^\/api\/chats\/([^/]+)\/(?:participants|agents)\/([^/]+)\/(input|interrupt|start|recover|permissions|decision|approvals\/([^/]+))$/,
+        /^\/api\/chats\/([^/]+)\/(?:participants|agents)\/([^/]+)\/(task-context(?:\/cancel)?|input|interrupt|start|recover|permissions|model-settings|decision|approvals\/([^/]+))$/,
       );
       if (participant) {
         const [, rawChat, rawAgent, operation, approvalId] = participant;
         const chatId = decodeURIComponent(rawChat),
           agentId = decodeURIComponent(rawAgent);
+        if (operation === 'task-context' && req.method === 'GET')
+          return json(res, 200, manager.taskInputs.context(chatId, agentId, url.searchParams.get('inputId')));
         if (req.method === "POST") {
           const data = await body(req);
+          if (operation === 'task-context/cancel') return json(res, 200, manager.taskInputs.cancel(chatId, agentId, data));
           if (operation === 'start') return json(res, 200, { chat: await manager.startMember(chatId, agentId) });
+          if (operation === "model-settings") return json(res, 200, await manager.setModelSettings(chatId, agentId, data));
           if (operation === "permissions")
             return json(res, 200, { chat: await manager.setPermissions(chatId, agentId, data) });
           if (operation === "input")
@@ -561,16 +723,16 @@ export async function startServer({
         const link = await resolveLink(data.target, { ...linkContext(manager.snapshot(), data), checkNetwork: data.checkNetwork === true });
         if (url.pathname === "/api/links/open") {
           if ((link.kind === "web" && data.action !== "browser") || (link.kind === "file" && data.action !== "reveal"))
-            throw fail("Действие не соответствует типу ссылки.");
-          if (link.requiresNetworkCheck) throw fail("Сначала подтвердите обращение к указанному сетевому узлу.", "conflict");
-          if (link.kind === "file" && !link.exists) throw fail(link.error, "not-found");
+            throw failKey("errors.links.wrongAction");
+          if (link.requiresNetworkCheck) throw failKey("errors.links.confirmNetwork", "conflict");
+          if (link.kind === "file" && !link.exists) throw fail(link.error, "not-found", link.errorI18n);
           await linkOpener(link);
         }
-        return json(res, 200, link);
+        return json(res, 200, renderFields(language(), link, ["error"]));
       }
       if (url.pathname === "/api/pick-folder" && req.method === "POST") {
         await body(req);
-        if (folderPending) throw fail("Выбор папки уже открыт.", "conflict");
+        if (folderPending) throw failKey("errors.folder.pickerOpen", "conflict");
         folderPending = true;
         try {
           return json(res, 200, { path: await folderPicker() });
@@ -580,8 +742,7 @@ export async function startServer({
       }
       if (url.pathname === "/api/shutdown" && req.method === "POST") {
         const options = await body(req);
-        await telegramService?.close();
-        await manager.close({ stopAgents: options.stopAgents === true });
+        await stopServices(options.stopAgents === true, true);
         json(res, 200, { ok: true });
         setImmediate(() => close({ closeManager: false }));
         return;
@@ -606,8 +767,10 @@ export async function startServer({
         "unsupported-media": 415,
       };
       json(res, codes[error.code] || 500, {
-        error: { code: error.code || "internal", message: error.message,
-          ...(error.details?.agentId ? { details: { agentId: error.details.agentId } } : {}) },
+        error: { code: error.code || "internal", message: renderMessage(language(), error),
+          ...(error.details?.agentId ? { details: { agentId: error.details.agentId } } : {}),
+          ...(error.details?.sidebarStatus === 'unknown' ? { details: { sidebarStatus: 'unknown' } } : {}),
+          ...(error.details?.sidebar ? { details: { sidebar: error.details.sidebar } } : {}) },
       });
     }
   });
@@ -630,10 +793,31 @@ export async function startServer({
       instanceId,
     });
   }
+  // HTTP shutdown must reply before closing its socket. Share the same
+  // reversible stop phase with callers that close the host directly.
+  let stopping;
+  function stopServices(stopAgents, closeManager) {
+    return stopping ??= (async () => {
+      await retained.pause();
+      await comparisons.pause();
+      await proposals.pause();
+      await selections.pause();
+      await telegramService?.close();
+      if (closeManager) await manager.close({ stopAgents });
+      retained.close();
+      comparisons.close();
+      proposals.close();
+      await selections.close();
+    })().catch(error => {
+      stopping = null;
+      if (!manager.closed) { retained.resume(); comparisons.resume(); proposals.resume(); selections.resume(); }
+      throw error;
+    });
+  }
+
   async function close({ stopAgents = false, closeManager = true } = {}) {
+    await stopServices(stopAgents, closeManager);
     if (closing) return;
-    await telegramService?.close();
-    if (closeManager) await manager.close({ stopAgents });
     closing = true;
     for (const stream of streams) stream.end();
     await new Promise((ok) => {

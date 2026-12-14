@@ -58,6 +58,8 @@ class ConnectTest(unittest.IsolatedAsyncioTestCase):
         self.vault = Vault(Path(self.tmp.name) / "data")
         self.vault.write("app", {"api_id": 42, "api_hash": "f" * 32})
         self.shown = io.StringIO()
+        connect.use_language("ru")                  # these checks read the Russian texts
+        self.addCleanup(connect.use_language, "en")
 
     def typing(self, prompts, hidden, client):
         answers, secrets = iter(prompts), iter(hidden)
@@ -162,7 +164,7 @@ class WindowTest(unittest.TestCase):
                 stack.enter_context(mock.patch.object(getattr(connect.sys, stream), "reconfigure", lambda **_: None, create=True))
             for name, value in patches.items():
                 stack.enter_context(mock.patch.object(connect, name, value))
-            code = connect.main(["--root", str(self.root), *arguments])
+            code = connect.main(["--root", str(self.root), "--language", "ru", *arguments])
         return code, output.getvalue(), problems.getvalue()
 
     def test_the_window_does_not_start_while_the_program_holds_the_account(self):

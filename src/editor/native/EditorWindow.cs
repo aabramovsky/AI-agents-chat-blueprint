@@ -28,15 +28,15 @@ internal sealed class EditorWindow : Form
         dataDirectory = data;
         readyFile = ready;
         clipboardDirectory = clipboard;
-        Text = "Agents Chat — редактор чатов";
+        Text = UiTexts.Get("native.window.title");
         ClientSize = new Size(1280, 820);
         MinimumSize = new Size(760, 560);
         StartPosition = FormStartPosition.CenterScreen;
         BackColor = Color.White;
         using (var stream = typeof(EditorWindow).Assembly.GetManifestResourceStream("AgentsChat.Icon"))
             Icon = new Icon(stream);
-        trayMenu.Items.Add("Показать окно", null, (sender, args) => RestoreWindow());
-        trayMenu.Items.Add("Закрыть окно", null, (sender, args) => Close());
+        trayMenu.Items.Add(UiTexts.Get("native.tray.show"), null, (sender, args) => RestoreWindow());
+        trayMenu.Items.Add(UiTexts.Get("native.tray.close"), null, (sender, args) => Close());
         tray.Icon = Icon;
         tray.Text = "Agents Chat";
         tray.ContextMenuStrip = trayMenu;
@@ -93,7 +93,7 @@ internal sealed class EditorWindow : Form
                         !request.TryGetValue("id", out id) || id == null || id.Length > 80) return;
                     if (request["type"] == "pick-folder") {
                         responseType = "folder-result";
-                        if (folderPickerOpen) throw new InvalidOperationException("Выбор папки уже открыт.");
+                        if (folderPickerOpen) throw new NativeError("picker-busy", "native.error.pickerBusy");
                         string initial;
                         request.TryGetValue("path", out initial);
                         folderPickerOpen = true;
@@ -119,7 +119,7 @@ internal sealed class EditorWindow : Form
                             if (args.AdditionalObjects != null) foreach (var item in args.AdditionalObjects) {
                                 var file = item as CoreWebView2File;
                                 paths.Add(file == null ? "" : file.Path);
-                                if (paths.Count > 10) throw new InvalidOperationException("Можно прикрепить не больше 10 файлов за раз.");
+                                if (paths.Count > 10) throw new NativeError("too-many-files", "native.error.tooManyFiles");
                             }
                             data = new { paths };
                         }
@@ -131,7 +131,7 @@ internal sealed class EditorWindow : Form
                     view.CoreWebView2.PostWebMessageAsJson(json.Serialize(new { type = "reveal-result", id, ok = true }));
                 } catch (Exception error) {
                     if (id != null && !IsDisposed)
-                        view.CoreWebView2.PostWebMessageAsJson(json.Serialize(new { type = responseType, id, ok = false, error = error.Message }));
+                        view.CoreWebView2.PostWebMessageAsJson(json.Serialize(new { type = responseType, id, ok = false, error = error.Message, code = NativeError.CodeOf(error) }));
                 }
             };
             view.CoreWebView2.NavigationStarting += (sender, args) => {
@@ -145,13 +145,13 @@ internal sealed class EditorWindow : Form
             view.CoreWebView2.DownloadStarting += (sender, args) => { args.Cancel = true; };
             view.CoreWebView2.NavigationCompleted += (sender, args) => {
                 if (args.IsSuccess) File.WriteAllText(readyFile, "ready");
-                else File.WriteAllText(readyFile, "error: Не удалось открыть интерфейс: " + args.WebErrorStatus);
+                else File.WriteAllText(readyFile, "error: " + UiTexts.Get("native.window.navigationFailed") + " " + args.WebErrorStatus);
             };
             view.CoreWebView2.Navigate(entry.AbsoluteUri);
         }
         catch (Exception error)
         {
-            var message = "Не удалось открыть окно редактора. Требуется Microsoft Edge WebView2 Runtime.\n\n" + error.Message;
+            var message = UiTexts.Get("native.window.webview2Missing") + "\n\n" + error.Message;
             File.WriteAllText(readyFile, "error: " + message);
             MessageBox.Show(this, message, "Agents Chat", MessageBoxButtons.OK, MessageBoxIcon.Error);
             Close();
@@ -163,7 +163,7 @@ internal sealed class EditorWindow : Form
         var json = new JavaScriptSerializer();
         try {
             using (var dialog = new FolderBrowserDialog()) {
-                dialog.Description = "Выберите папку проекта";
+                dialog.Description = UiTexts.Get("native.folder.description");
                 dialog.ShowNewFolderButton = true;
                 var selected = InitialProjectFolder(initial);
                 if (selected != null) dialog.SelectedPath = selected;
@@ -176,7 +176,7 @@ internal sealed class EditorWindow : Form
             }
         } catch (Exception error) {
             if (!IsDisposed)
-                view.CoreWebView2.PostWebMessageAsJson(json.Serialize(new { type = "folder-result", id, ok = false, error = error.Message }));
+                view.CoreWebView2.PostWebMessageAsJson(json.Serialize(new { type = "folder-result", id, ok = false, error = error.Message, code = NativeError.CodeOf(error) }));
         } finally { folderPickerOpen = false; }
     }
 
@@ -199,22 +199,22 @@ internal sealed class EditorWindow : Form
             var paths = new List<string>();
             foreach (string file in Clipboard.GetFileDropList()) {
                 paths.Add(file);
-                if (paths.Count > 10) throw new InvalidOperationException("Можно прикрепить не больше 10 файлов за раз.");
+                if (paths.Count > 10) throw new NativeError("too-many-files", "native.error.tooManyFiles");
             }
             return new { paths };
         }
         if (kind == "text") {
             var text = Clipboard.GetText();
-            if (text.Length > 1000000) throw new InvalidOperationException("Текст слишком большой. Прикрепите его файлом.");
+            if (text.Length > 1000000) throw new NativeError("text-too-large", "native.error.textTooLarge");
             return new { text };
         }
         if (kind == "image") {
             using (var image = Clipboard.GetImage()) {
-                if (image == null) throw new InvalidOperationException("Не удалось прочитать изображение.");
-                if ((long)image.Width * image.Height > 100000000) throw new InvalidOperationException("Изображение слишком большое. Сохраните его в файл и прикрепите по пути.");
+                if (image == null) throw new NativeError("image-unreadable", "native.error.imageUnreadable");
+                if ((long)image.Width * image.Height > 100000000) throw new NativeError("image-too-large", "native.error.imageTooLarge");
                 var folder = clipboardDirectory;
                 Directory.CreateDirectory(folder);
-                var file = Path.Combine(folder, "Скриншот-" + DateTime.Now.ToString("yyyyMMdd-HHmmss") + "-" + Guid.NewGuid().ToString("N") + ".png");
+                var file = Path.Combine(folder, UiTexts.FileName("native.clipboard.screenshot", "Screenshot") + "-" + DateTime.Now.ToString("yyyyMMdd-HHmmss") + "-" + Guid.NewGuid().ToString("N") + ".png");
                 image.Save(file, System.Drawing.Imaging.ImageFormat.Png);
                 clipboardFiles.Add(file);
                 return new { paths = new string[] { file } };
@@ -239,8 +239,10 @@ internal sealed class EditorWindow : Form
         if (args.Length == 2 && (args[0] == "--open-web" || args[0] == "--reveal"))
             return DesktopLinks.Open(args[0], args[1]);
         Uri url;
-        if (args.Length != 4 || !Uri.TryCreate(args[0], UriKind.Absolute, out url) ||
+        // The fifth and sixth arguments are optional: --ui-texts <file> with this window's native.* labels.
+        if (!(args.Length == 4 || (args.Length == 6 && args[4] == "--ui-texts")) || !Uri.TryCreate(args[0], UriKind.Absolute, out url) ||
             url.Scheme != "http" || url.Host != "127.0.0.1" || url.UserInfo.Length != 0) return 2;
+        if (args.Length == 6) UiTexts.Load(args[5]);
         Directory.CreateDirectory(args[1]);
         Application.EnableVisualStyles();
         Application.SetCompatibleTextRenderingDefault(false);
@@ -282,11 +284,11 @@ internal static class DesktopLinks
     internal static async Task Reveal(string target)
     {
         // Run from the foreground editor process, not its detached HTTP manager.
-        if (!ValidTarget(target)) throw new ArgumentException("Недопустимый путь.");
+        if (!ValidTarget(target)) throw new NativeError("invalid-path", "native.error.invalidPath");
         target = target.Replace('/', '\\');
         if (!Path.IsPathRooted(target) || target.StartsWith(@"\\?\") || target.StartsWith(@"\\.\") ||
             (!File.Exists(target) && !Directory.Exists(target)))
-            throw new ArgumentException("Файл или папка не найдены.");
+            throw new NativeError("not-found", "native.error.notFound");
         target = Path.GetFullPath(target);
         var parent = Path.GetDirectoryName(target.TrimEnd('\\'));
         var folderPath = String.IsNullOrEmpty(parent) ? target : parent;
@@ -336,7 +338,7 @@ internal static class DesktopLinks
                 }
                 await Task.Delay(120);
             }
-            throw new InvalidOperationException("Не удалось вывести нужную папку Проводника на передний план. Попробуйте ещё раз.");
+            throw new NativeError("foreground-failed", "native.error.foreground");
         } finally {
             Release(windows); Release(shell);
             if (item != IntPtr.Zero) Marshal.FreeCoTaskMem(item);
@@ -383,4 +385,44 @@ internal static class DesktopLinks
             return 1;
         }
     }
+}
+
+/// The labels of this window, passed by the launcher from the shared catalog for one run (--ui-texts).
+/// There is no second dictionary here: a missing label shows its key.
+internal static class UiTexts
+{
+    private static Dictionary<string, string> values = new Dictionary<string, string>();
+
+    internal static void Load(string path)
+    {
+        try {
+            var parsed = new JavaScriptSerializer().Deserialize<Dictionary<string, object>>(File.ReadAllText(path, System.Text.Encoding.UTF8));
+            var next = new Dictionary<string, string>();
+            if (parsed != null) foreach (var item in parsed)
+                if (item.Key.StartsWith("native.") && item.Value is string) next[item.Key] = (string)item.Value;
+            values = next;
+        } catch (Exception) { values = new Dictionary<string, string>(); }
+    }
+
+    internal static string Get(string key)
+    {
+        string value;
+        return values.TryGetValue(key, out value) && !String.IsNullOrEmpty(value) ? value : key;
+    }
+
+    /// A label that becomes part of a file name: invalid characters and a missing label fall back to plain ASCII.
+    internal static string FileName(string key, string fallback)
+    {
+        string value;
+        if (!values.TryGetValue(key, out value) || String.IsNullOrWhiteSpace(value) || value.IndexOfAny(Path.GetInvalidFileNameChars()) >= 0) return fallback;
+        return value.Trim();
+    }
+}
+
+/// An error of this window itself: the page receives its code next to the localized message.
+internal sealed class NativeError : Exception
+{
+    internal readonly string Code;
+    internal NativeError(string code, string key) : base(UiTexts.Get(key)) { Code = code; }
+    internal static string CodeOf(Exception error) { var own = error as NativeError; return own == null ? null : own.Code; }
 }

@@ -7,12 +7,28 @@ import {
   copyFileSync,
   renameSync,
   rmSync,
+  writeFileSync,
 } from "node:fs";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { homePaths } from "../layout.mjs";
+import { readLanguage, t } from "../../i18n/node.mjs";
 
 const HERE = dirname(fileURLToPath(import.meta.url));
+/** The only catalog entries the native window receives: its own labels and the messages of its own errors. */
+export const NATIVE_KEYS = Object.freeze([
+  "native.window.title", "native.window.navigationFailed", "native.window.webview2Missing",
+  "native.tray.show", "native.tray.close", "native.folder.description", "native.clipboard.screenshot",
+  "native.error.pickerBusy", "native.error.tooManyFiles", "native.error.textTooLarge", "native.error.imageUnreadable",
+  "native.error.imageTooLarge", "native.error.invalidPath", "native.error.notFound", "native.error.foreground",
+]);
+export function nativeTexts(language) {
+  return Object.fromEntries(NATIVE_KEYS.map((key) => [key, t(language, key)]));
+}
+/** A launcher failure in the installation's language; the descriptor lets the server render it again. */
+function failure(home, key, params = {}) {
+  return Object.assign(new Error(t(readLanguage(home), key, params)), { i18n: { key, params } });
+}
 export async function openSystemLink(home, link) {
   if (!["web", "file"].includes(link.kind)) throw new Error("Unknown link type");
   const executable = await prepareDesktop(home);
@@ -21,16 +37,14 @@ export async function openSystemLink(home, link) {
     [link.kind === "web" ? "--open-web" : "--reveal", link.kind === "web" ? link.target : link.physicalPath],
     { windowsHide: true, timeout: 15000, encoding: "utf8" },
     (error, stdout, stderr) => error
-      ? reject(new Error(`Не удалось открыть ссылку: ${stderr.trim() || error.message}`))
+      ? reject(failure(home, "launcher.desktop.linkFailed", { detail: stderr.trim() || error.message }))
       : ok(),
   ));
 }
 
 export async function prepareDesktop(home) {
   if (process.platform !== "win32" || process.arch !== "x64")
-    throw new Error(
-      "Настольное окно пока поддерживается в Windows x64. Используйте --no-open для получения локальной ссылки.",
-    );
+    throw failure(home, "launcher.desktop.platform");
   const source = join(HERE, "EditorWindow.cs");
   const icon = join(HERE, "../ui/icon.ico");
   const libraries = [
@@ -45,7 +59,7 @@ export async function prepareDesktop(home) {
   for (const file of libraries) {
     const bytes = readFileSync(join(HERE, "vendor", file));
     if (createHash("sha256").update(bytes).digest("hex") !== expected[file])
-      throw new Error(`Повреждена библиотека окна: ${file}. Переустановите пакет редактора.`);
+      throw failure(home, "launcher.desktop.libraryDamaged", { file });
     hash.update(bytes);
   }
   const key = hash.digest("hex").slice(0, 20);
@@ -58,9 +72,7 @@ export async function prepareDesktop(home) {
     "Microsoft.NET/Framework64/v4.0.30319/csc.exe",
   );
   if (!existsSync(compiler))
-    throw new Error(
-      "Для окна редактора требуется .NET Framework 4.8. Обычный браузер автоматически не запускается.",
-    );
+    throw failure(home, "launcher.desktop.dotnetMissing");
   const stage = join(
     builds,
     `${key}.${process.pid}.${randomBytes(4).toString("hex")}`,
@@ -97,11 +109,7 @@ export async function prepareDesktop(home) {
       },
       (error, stdout, stderr) =>
         error
-          ? reject(
-              new Error(
-                `Не удалось подготовить окно редактора: ${stdout || stderr || error.message}`,
-              ),
-            )
+          ? reject(failure(home, "launcher.desktop.buildFailed", { detail: stdout || stderr || error.message }))
           : ok(),
     ),
   );
@@ -122,12 +130,15 @@ export async function openDesktop(url, home) {
   );
   const profile = paths.webviewDir;
   mkdirSync(paths.windowsDir, { recursive: true });
+  // This window's labels, read once by the shell at its start; a later language switch applies to the next window.
+  const texts = ready.replace(/.status$/, ".texts.json");
+  writeFileSync(texts, JSON.stringify(nativeTexts(readLanguage(home))), "utf8");
   let failed = null,
     exited = false;
   const env = { ...process.env };
   for (const key of Object.keys(env))
     if (key.toUpperCase().startsWith("WEBVIEW2_")) delete env[key];
-  const child = spawn(executable, [url, profile, ready, paths.clipboardDir], {
+  const child = spawn(executable, [url, profile, ready, paths.clipboardDir, "--ui-texts", texts], {
     cwd: dirname(executable),
     env,
     detached: true,
@@ -141,23 +152,25 @@ export async function openDesktop(url, home) {
     exited = true;
   });
   child.unref();
-  for (let i = 0; i < 150; i++) {
-    if (failed) throw failed;
-    if (existsSync(ready)) {
-      const message = readFileSync(ready, "utf8");
-      if (message === "ready") {
-        rmSync(ready, { force: true });
-        return { pid: child.pid };
+  try {
+    for (let i = 0; i < 150; i++) {
+      if (failed) throw failed;
+      if (existsSync(ready)) {
+        const message = readFileSync(ready, "utf8");
+        if (message === "ready") {
+          rmSync(ready, { force: true });
+          return { pid: child.pid };
+        }
+        if (message.startsWith("error:")) {
+          rmSync(ready, { force: true });
+          throw new Error(message.slice(6).trim());
+        }
       }
-      if (message.startsWith("error:")) {
-        rmSync(ready, { force: true });
-        throw new Error(message.slice(6).trim());
-      }
+      if (exited) throw failure(home, "launcher.desktop.closedEarly");
+      await new Promise((ok) => setTimeout(ok, 200));
     }
-    if (exited) throw new Error("Окно редактора закрыто до подключения.");
-    await new Promise((ok) => setTimeout(ok, 200));
+    throw failure(home, "launcher.desktop.timeout");
+  } finally {
+    rmSync(texts, { force: true });
   }
-  throw new Error(
-    "Окно редактора не подключилось за 30 секунд. Проверьте установку WebView2 Runtime.",
-  );
 }

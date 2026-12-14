@@ -4,8 +4,9 @@ import { randomBytes } from 'node:crypto';
 import os from 'node:os';
 import path from 'node:path';
 import { Store, StoreError, sha256 } from './store.mjs';
+import { bodyBytes, fileProofs, intentOf, receipt, sameReceipt, signature, validReceipt } from './message-intent.mjs';
 import { State } from './state.mjs';
-import { buildMessage, validateNew, parseMessage, localTimestamp, nameProblem } from './format.mjs';
+import { isAssignment, buildMessage, validateNew, parseMessage, localTimestamp, nameProblem } from './format.mjs';
 import { makeId, resolveRef, slugify, isValidNewId, parseId, PARTICIPANT_RE, RefError, normalizeThread } from './ids.mjs';
 import { buildIndex, owedBy, owedTo, isAddressedTo, requiresAction, currentSummaries, roster, withdrawnByAuthor,
   PARTICIPANTS_THREAD, RULES_THREAD } from './views.mjs';
@@ -227,23 +228,91 @@ const sameContent = (a, b) => {
   return pick(a.fields) === pick(b.fields) && normalizeBody(a.body) === normalizeBody(b.body);
 };
 
+const collision = id => { throw new ChatError('Conflicting message or local receipt: ' + id, EXIT.CONFLICT, 'conflict'); };
+
+// Legacy comparison is available only if the receipt file is absent.
+// Falsy JSON (including null) in an existing file is not a legacy send.
+const missingReceipt = Symbol('missing receipt');
+function sentReceipt(ctx, id) {
+  const saved = ctx.state.readJson(ctx.state.sentPath(id), missingReceipt);
+  if (saved === missingReceipt) return null;
+  if (!validReceipt(saved, id)) collision(id);
+  return saved;
+}
+
+function checkDraft(draft) {
+  const { id, intent, bytes, attachments } = draft;
+  if (intent === undefined) return; // Only a missing field is legacy.
+  if (!sameReceipt(intent, receipt(id, intent?.hash, bytes, attachments))) collision(id);
+}
+
+// Called with the per-ID lock held. Check the actual published attachments even
+// when the Git CAS found an existing message and never wrote the caller's files.
+function verifyPublished(ctx, id, bytes, head, proof) {
+  const parsed = parseMessage(bytes);
+  const files = parsed.fields.attachments.map(({ name, sha256: hash }) => {
+    const content = ctx.store.readAttachment(id, name, head);
+    if (!content || sha256(content) !== hash) collision(id);
+    return { name, bytes: content };
+  });
+  if (proof && !sameReceipt(proof, receipt(id, proof.hash, bytes, files))) collision(id);
+  return parsed;
+}
+
 function publishDraft(ctx, draft) {
-  const parsed = parseMessage(draft.bytes);
+  const { id, bytes, attachments, bridgeRevision, intent } = draft;
+  checkDraft(draft);
+  const parsed = parseMessage(bytes);
   try {
-    const result = ctx.store.publish({ id: draft.id, bytes: draft.bytes, attachments: draft.attachments, author: parsed.fields.from,
-      subject: `${parsed.fields.from}: ${parsed.fields.thread}: ${parseId(draft.id)?.slug ?? 'message'}`, bridgeRevision: draft.bridgeRevision });
-    ctx.state.dropOutgoing(draft.id);
+    const result = ctx.store.publish({ id, bytes, attachments, author: parsed.fields.from,
+      subject: parsed.fields.from + ': ' + (parsed.fields.thread || parseId(id)?.slug || 'message'), bridgeRevision });
+    ctx.state.withOutgoing(id, () => {
+      const head = ctx.store.head();
+      const actual = ctx.store.readMessageBytes(id, head);
+      if (!actual?.equals(bytes)) collision(id);
+      verifyPublished(ctx, id, actual, head, intent);
+      const saved = ctx.state.outgoing(id);
+      if (saved) {
+        checkDraft(saved);
+        if (!bytes.equals(saved.bytes) || (intent !== undefined || saved.intent !== undefined) &&
+            !sameReceipt(intent, saved.intent)) collision(id);
+      }
+      const file = ctx.state.sentPath(id);
+      const previous = sentReceipt(ctx, id);
+      if (previous && !sameReceipt(previous, intent)) collision(id);
+      if (intent && !previous) {
+        try {
+          ctx.state.writeJson(file, intent);
+          if (!sameReceipt(intent, sentReceipt(ctx, id))) collision(id);
+        } catch (error) {
+          if (error instanceof ChatError) throw error;
+          result.cleanupPending = true;
+          return;
+        }
+      }
+      if (saved) ctx.state.dropOutgoing(id);
+    });
     return result;
   } catch (error) {
-    if (error instanceof StoreError && error.kind === 'conflict') throw new ChatError(error.message, EXIT.CONFLICT, 'conflict');
+    if (error instanceof StoreError && error.kind === 'conflict') collision(id);
     if (error instanceof StoreError && error.kind === 'too-large') throw new ChatError(error.message, EXIT.USAGE, 'too-large');
     throw error;
   }
 }
 
-/** Publish every draft left by an interrupted send. Returns [{ id, commit, duplicate }]. */
 export function retryOutgoing(ctx) {
-  return ctx.state.outgoingIds().map(id => ({ id, ...publishDraft(ctx, ctx.state.outgoing(id)) }));
+  const results = [];
+  for (const id of ctx.state.outgoingIds()) {
+    if (!isValidNewId(id)) collision(id);
+    const draft = ctx.state.withOutgoing(id, () => {
+      const candidate = ctx.state.outgoing(id);
+      const known = sentReceipt(ctx, id);
+      if (candidate && known && (!sameReceipt(known, candidate.intent) || !ctx.store.readMessageBytes(id))) collision(id);
+      return candidate;
+    });
+    if (draft) results.push({ id, ...publishDraft(ctx, draft) });
+  }
+  return results;
 }
 
 /**
@@ -251,19 +320,18 @@ export function retryOutgoing(ctx) {
  * The exact bytes are stored as a draft before publication, so a repeated call with the same id
  * republishes the same message instead of creating another one.
  */
-export function send(ctx, options) {
+function prepare(ctx, options) {
   const { me, id: givenId = null } = options;
   requireParticipant(ctx, me, options.session ?? null);
   const snap = snapshot(ctx), sender = wireId(snap.binding, me);
   if (givenId) {
     if (!isValidNewId(givenId) || parseId(givenId).from !== sender) throw new ChatError(`--id must be a message id of ${sender}`, EXIT.USAGE, 'bad-id');
-    const draft = ctx.state.outgoing(givenId);
-    if (draft) return { id: givenId, ...publishDraft(ctx, draft), retried: true };
   }
   const ids = snap.messages.map(m => m.id);
   const rosterIds = snap.index.rosterIds;
   let to = [...new Set((options.to ?? []).flatMap(v => String(v).split(',')).map(s => s.trim()).filter(Boolean))];
-  if (to.includes('all')) to = rosterIds.filter(id => id !== sender);
+  const all = to.includes('all');
+  if (all) to = rosterIds.filter(id => id !== sender);
   const attachments = (options.attach ?? []).map(file => {
     if (!existsSync(file)) throw new ChatError(`attachment not found: ${file}`, EXIT.USAGE, 'no-attachment');
     const bytes = readFileSync(file);
@@ -278,6 +346,22 @@ export function send(ctx, options) {
     participant: options.participant ? wireId(snap.binding, options.participant) : null,
     attachments: attachments.map(a => ({ name: a.name, sha256: a.sha256 })),
   };
+  const mode = options.task ?? 'auto';
+  const origin = fields.inReplyTo ?? fields.supersedes;
+  if (options.task != null && !['new','none'].includes(mode) ||
+      (origin || options.taskFrom != null) && mode !== 'auto' ||
+      options.taskFrom != null && origin || mode === 'none' && options.taskStage != null ||
+      fields.type === 'participant' && (mode !== 'auto' || options.taskFrom != null || options.taskStage != null))
+    throw new ChatError('incompatible task options');
+  if (options.taskStage != null) fields.taskStage = options.taskStage;
+  if (options.taskFrom != null) {
+    const source = resolveOrThrow(options.taskFrom, ids, '--task-from');
+    const original = snap.index.byId.get(source);
+    if (!original?.valid || original.fields.type === 'participant' ||
+        original.fields.from !== sender && !isAddressedTo(original, sender, snap.index))
+      throw new ChatError('task source is not available');
+    fields.taskFrom = source;
+  }
   const body = options.body ?? '';
   if (!normalizeBody(body) && fields.type !== 'status') throw new ChatError('the message body is empty', EXIT.USAGE, 'empty-body');
   const errors = validateNew(fields, body, { roster: rosterIds });
@@ -285,34 +369,81 @@ export function send(ctx, options) {
   if (errors.length) throw new ChatError(errors.join('\n'), EXIT.USAGE, 'invalid', errors);
   fields.thread = normalizeThread(fields.thread);
 
-  if (givenId) {
-    const stored = snap.index.byId.get(givenId);
-    if (stored) {
-      const storedParsed = parseMessage(ctx.store.readMessageBytes(givenId));
-      if (sameContent(storedParsed, { fields, body })) return { id: givenId, commit: stored.arrival.commit, duplicate: true, retried: true };
-      throw new ChatError(`message ${givenId} already exists with different content`, EXIT.CONFLICT, 'conflict');
-    }
-  }
   const id = givenId ?? makeId({ from: sender, slug: options.slug ? slugify(options.slug) : slugify(normalizeBody(body).split('\n')[0] || fields.type),
     now: options.now ?? new Date(), existingIds: ids });
-  const bytes = buildMessage(fields, body);
   const bridgeRevision = snap.binding?.revision ?? null;
-  ctx.state.saveOutgoing(id, bytes, attachments, bridgeRevision);
-  return { id, ...publishDraft(ctx, { id, bytes: Buffer.from(bytes, 'utf8'), attachments, bridgeRevision }), retried: false };
+  const request = { id, fields, mode, all, machine: ctx.config.machine, bridgeRevision,
+    body: signature(bodyBytes(body)), files: fileProofs(attachments) };
+  const hash = intentOf(request);
+  const known = givenId && (snap.index.byId.has(id) || existsSync(ctx.state.outgoingDir(id)) || existsSync(ctx.state.sentPath(id)));
+  const ask = !known && (mode === 'new' || mode === 'auto' && isAssignment(fields));
+  return { request, hash, ask, attachments, body, snap };
+}
+
+function finish(ctx, prepared, grant) {
+  const { request, hash, attachments, body, snap } = prepared;
+  const { id, mode, fields, bridgeRevision } = request;
+  const chosen = ctx.state.withOutgoing(id, () => {
+    const head = ctx.store.head(), draft = ctx.state.outgoing(id);
+    if (draft) checkDraft(draft);
+    const stored = sentReceipt(ctx, id);
+    const proof = draft?.intent ?? stored;
+    if (proof && proof.hash !== hash || stored && draft && !sameReceipt(stored, draft.intent)) collision(id);
+    const published = snap.head === head && !snap.index.byId.has(id) && !stored ? null : ctx.store.readMessageBytes(id, head);
+    if (stored && !published) collision(id);
+    if (published || draft) {
+      const parsed = published ? verifyPublished(ctx, id, published, head, proof) : parseMessage(draft.bytes);
+      if (published && draft && !published.equals(draft.bytes)) collision(id);
+      if (!proof && (!sameContent(parsed, { fields, body }) || mode === 'new' ||
+          mode === 'none' && parsed.fields.taskId || parsed.fields.taskFrom !== fields.taskFrom ||
+          parsed.fields.taskStage !== fields.taskStage)) collision(id);
+      if (draft) return { draft, retried: true };
+      return { id, commit: snap.index.byId.get(id)?.arrival.commit ?? head, duplicate: true, retried: true };
+    }
+    if (grant?.conflict) collision(id);
+    if (grant?.tooLarge && mode === 'new') throw new ChatError('message with task metadata is too large', EXIT.USAGE, 'too-large');
+    if (!grant?.fields && mode === 'new') throw new ChatError('Cannot verify this session for --task new');
+    if ((readBinding(ctx.root)?.revision ?? null) !== bridgeRevision) collision(id);
+    let final = fields;
+    if (grant?.fields) {
+      final = grant.fields;
+      if (grant.hash !== hash || intentOf({ ...request, fields: final }) !== hash ||
+          validateNew(final, body).length || !final.taskId) collision(id);
+    }
+    const bytes = Buffer.from(buildMessage(final, body));
+    const intent = receipt(id, hash, bytes, attachments);
+    ctx.state.saveOutgoing(id, bytes, attachments, bridgeRevision, intent);
+    return { draft: { id, bytes, attachments, bridgeRevision, intent }, retried: false };
+  });
+  if (!chosen.draft) return chosen;
+  return { id, ...publishDraft(ctx, chosen.draft), retried: chosen.retried,
+    ...(!chosen.retried && grant?.tooLarge && { taskSkipped: 'too-large' }) };
+}
+
+export function send(ctx, options) {
+  return finish(ctx, prepare(ctx, options), null);
+}
+
+export async function sendWithContext(ctx, options, invoke) {
+  const prepared = prepare(ctx, options);
+  const request = prepared.request;
+  let grant;
+  if (prepared.ask && invoke) grant = await invoke(ctx.root, options.me, request);
+  return finish(ctx, prepared, grant);
 }
 
 /**
  * Answer a message: recipient, thread and the link to the request are taken from the message itself,
  * so the reply is always counted as the answer to it.
  */
-export function reply(ctx, { me, ref, type = null, body, session = null, needsReply = false, urgent = false, closes = [], attach = [] } = {}) {
+export function reply(ctx, { me, ref, type = null, body, session = null, needsReply = false, urgent = false, closes = [], attach = [], taskStage } = {}) {
   requireParticipant(ctx, me, session, { touch: false });
   const snap = snapshot(ctx);
   const id = resolveOrThrow(ref, snap.messages.map(m => m.id), 'reply');
   const original = snap.index.byId.get(id);
   if (original.fields.from === wireId(snap.binding, me)) throw new ChatError('this is your own message: use send to follow up on it', EXIT.USAGE, 'own-message');
   return send(ctx, { me, session, to: [original.fields.from], thread: original.fields.thread,
-    type: type ?? (original.fields.type === 'review-request' ? 'review' : 'answer'), replyTo: id, needsReply, urgent, closes, attach, body });
+    type: type ?? (original.fields.type === 'review-request' ? 'review' : 'answer'), replyTo: id, needsReply, urgent, closes, attach, body, taskStage });
 }
 
 /** Counters and warnings for one participant. */

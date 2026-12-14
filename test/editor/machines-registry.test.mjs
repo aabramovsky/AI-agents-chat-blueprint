@@ -28,7 +28,7 @@ function stand(t) {
   const secrets = fakeSecrets();
   let clock = Date.parse('2026-12-04T12:00:00Z');
   const make = (name, store = secrets) => createMachineRegistry({ home: path.join(root, name), secretStoreFactory: store.factory, now: () => clock });
-  return { root, secrets, make, advance: ms => { clock += ms; } };
+  return { root, secrets, make, now: () => clock, advance: ms => { clock += ms; } };
 }
 
 async function machine(make, name, address) {
@@ -304,10 +304,10 @@ test('revocation signs a notice, then forgets the key', async t => {
 });
 
 test('a refusing beforeWrite stops every change before any side effect, and reads go on', async t => {
-  const { root, secrets, make } = stand(t);
+  const { root, secrets, make, now } = stand(t);
   let refuse = false, asked = 0;
   const beforeWrite = () => { asked += 1; if (refuse) throw Object.assign(new Error('Папка данных подменена'), { code: 'home-moved' }); };
-  const guarded = name => createMachineRegistry({ home: path.join(root, name), secretStoreFactory: secrets.factory, beforeWrite });
+  const guarded = name => createMachineRegistry({ home: path.join(root, name), secretStoreFactory: secrets.factory, beforeWrite, now });
   const a = guarded('a'); await a.configure({ address: 'win', displayName: 'A' });
   const b = await machine(make, 'b', 'mac'), c = await machine(make, 'c', 'vm');
   const { invitation, text } = await a.invite({ bot: BOT_A });

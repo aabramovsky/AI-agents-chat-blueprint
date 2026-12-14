@@ -28,7 +28,7 @@ export function bindings(root) {
 }
 
 export function launchCommand(root) {
-  return launcherOf({ config: { launcher: join(resolve(root), process.platform === 'win32' ? 'chat.ps1' : 'chat.sh'), ...load(join(root, '.local/config.json'), {}) } });
+  return launcherOf({ root: resolve(root), config: { launcher: join(resolve(root), process.platform === 'win32' ? 'chat.ps1' : 'chat.sh'), ...load(join(root, '.local/config.json'), {}) } });
 }
 
 // One entry per installed chat, shared by its participants. It describes how to

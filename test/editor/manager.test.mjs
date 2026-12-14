@@ -25,7 +25,7 @@ async function setup(t, { step = 3, driver = fakeDriver({ step }), home = null }
   const root = home ? path.dirname(home) : scratch('achat-editor');
   if (!home) t.after(() => cleanup(root));
   const dataDir = home ?? path.join(root, 'editor data');
-  const manager = await openManager({ home: dataDir, drivers: { fake: driver }, pollMs: 25 });
+  const manager = await openManager({ home: dataDir, language: 'ru', drivers: { fake: driver }, pollMs: 25 });
   t.after(() => manager.close({ stopAgents: true }).catch(() => {}));
   const seen = [];
   manager.events.on('event', event => seen.push(event));
@@ -170,7 +170,12 @@ test('validation: ids, coordinator, provider, folders, and what a running chat r
   await s.manager.stopChat(chat.id);
   s.manager.deleteChat(chat.id);
   s.manager.deleteProject(project.id);
-  assert.deepEqual(s.manager.snapshot(), { schema: 1, appearance: { fontFamily: 'default', fontSize: 13, backgroundColor: '#ffffff', textColor: 'auto' }, projects: [], chats: [], problems: [] });
+  assert.deepEqual(s.manager.snapshot(), {
+    schema: 1, language: 'ru',
+    appearance: { fontFamily: 'default', fontSize: 13, backgroundColor: '#ffffff', textColor: 'auto' },
+    sidebar: { width: null, collapsed: false },
+    projects: [], chats: [], problems: [],
+  });
 });
 
 test('discovery lists the provider with its models and remembers the executable', async t => {
@@ -207,7 +212,7 @@ test('editing a stopped team: an agent that keeps its id and provider keeps its 
   const other = { ...fakeDriver({ step: 3 }), id: 'other', label: 'Другой провайдер' };
   const root = scratch('achat-editor');
   t.after(() => cleanup(root));
-  const manager = await openManager({ home: path.join(root, 'data'), drivers: { fake: fakeDriver({ step: 3 }), other }, pollMs: 25 });
+  const manager = await openManager({ home: path.join(root, 'data'), language: 'ru', drivers: { fake: fakeDriver({ step: 3 }), other }, pollMs: 25 });
   t.after(() => manager.close({ stopAgents: true }).catch(() => {}));
   const folder = path.join(root, 'repo');
   mkdirSync(folder);
@@ -259,21 +264,25 @@ test('starting a chat opens the sessions, sends the entry prompt and journals th
 
   const events = s.log(chat.id, 'lead');
   assert.deepEqual(events.map(e => e.seq), events.map((_, i) => i + 1));
-  assert.deepEqual(events.map(e => e.type), ['session', 'input', 'turn-started', 'text', 'turn-completed']);
-  assert.deepEqual(events[0].data, { state: 'idle', origin: 'new', model: 'fake-large-1', effort: 'high' });
+  assert.deepEqual(events.map(e => e.type), ['session', 'input', 'input-status', 'turn-started', 'input-status', 'text', 'turn-completed']);
+  assert.match(events[0].data.runId, /^[a-f0-9-]{36}$/);
+  assert.deepEqual(events[0].data, { provider: 'fake', runId: events[0].data.runId, state: 'idle', origin: 'new', model: 'fake-large-1', effort: 'high' });
   assert.deepEqual([events[1].data.source, events[1].data.delivery, events[1].data.text], ['system', 'turn', 'Веди команду.']);
-  assert.ok(events[3].data.text.startsWith('Эхо: Веди команду.'));
+  assert.ok(events[5].data.text.startsWith('Эхо: Веди команду.'));
   assert.match(events[1].data.membershipContext, /worker/);
-  assert.equal(events[4].data.outcome, 'ok');
+  assert.equal(events[2].data.status, 'sent');
+  assert.equal(events[4].data.status, 'accepted');
+  assert.equal(events[4].data.turnKey, events[3].data.turnKey);
+  assert.equal(events[6].data.outcome, 'ok');
   // An agent without an entry prompt is not given a turn of its own.
   assert.deepEqual(s.log(chat.id, 'worker').map(e => e.type), ['session']);
 
   // Increments are shown live and are not stored; the stored result replaces them.
   const partial = s.seen.filter(e => e.agentId === 'lead' && e.type === 'text' && e.seq === null);
   assert.ok(partial.length > 1);
-  assert.equal(partial.map(e => e.data.delta).join(''), events[3].data.text);
+  assert.equal(partial.map(e => e.data.delta).join(''), events[5].data.text);
   assert.equal(new Set(partial.map(e => e.data.itemId)).size, 1);
-  assert.equal(partial[0].data.itemId, events[3].data.itemId);
+  assert.equal(partial[0].data.itemId, events[5].data.itemId);
 
   // The standing instructions name the folders, the team and the chat commands.
   const text = s.manager.chatRuntime(chat.id).link.instructions({ project, chat: s.manager.chat(chat.id), agent: s.manager.chat(chat.id).agents[1] });
@@ -436,8 +445,14 @@ test('a provider process that ends is reported; retrying that participant resume
   await s.manager.sendInput(chat.id, 'solo', { text: '/crash' });
   await until(() => s.stateOf(chat.id, 'solo') === 'failed', 'the failure');
   const agent = s.manager.snapshot().chats[0].agents[0];
-  assert.match(agent.error, /ended with code 1/);
+  assert.equal(agent.error, 'процесс провайдера завершился с кодом 1');
   assert.deepEqual(s.log(chat.id, 'solo').slice(-2).map(e => [e.type, e.data.outcome ?? e.data.state]), [['turn-completed', 'failed'], ['session', 'failed']]);
+  const [turn, session] = s.log(chat.id, 'solo').slice(-2);
+  assert.deepEqual([turn.data.error, turn.data.errorI18n.key], ['the provider process ended', 'errors.agent.providerEnded']);
+  assert.deepEqual([session.data.reason, session.data.reasonI18n.key], ['the provider process ended with code 1', 'errors.agent.providerEndedCode']);
+  s.manager.configureLanguage({ language: 'en' });
+  assert.equal(s.manager.snapshot().chats[0].agents[0].error, 'the provider process ended with code 1');
+  s.manager.configureLanguage({ language: 'ru' });
   assert.equal(s.manager.snapshot().chats[0].state, 'running');
   await s.manager.startMember(chat.id, 'solo');
   await s.idle(chat.id, 'solo');
@@ -456,7 +471,7 @@ test('chat delivery: a request reaches the other agent as input once; an urgent 
   const fromChat = id => s.log(chat.id, id).filter(e => e.type === 'input' && e.data.source === 'chat');
   // The core has been asked about the current state of the store for each of these agents and has answered.
   const link = s.manager.chatRuntime(chat.id).link;
-  const settled = ids => until(() => ids.every(id => link.seen.get(id)?.signal === link.signal() && !s.manager.agentRuntime(chat.id, id).checking), 'the chat checks');
+  const settled = ids => until(() => ids.every(id => link.seen.get(id)?.signal === link.signal() && !s.manager.agentRuntime(chat.id, id).deliveryTask), 'the chat checks');
 
   // The two cards of the team are information: nobody is given a turn for them.
   await settled(['lead', 'worker']);
@@ -567,7 +582,7 @@ test('the conversation panel: every message with its recipients, what reached th
   }
   assert.equal(openChat(chat.store).state.participant('worker').read[
     snapshot(ctx).messages.find(m => m.fields.type === 'participant' && m.fields.from === 'tester').id].by, 'membership-context', 'the card is read after handing its context to the agent');
-  await until(() => s.manager.agentRuntime(chat.id, 'worker').checking === false && s.manager.agentRuntime(chat.id, 'tester').checking === false, 'the marks');
+  await until(() => !s.manager.agentRuntime(chat.id, 'worker').deliveryTask && !s.manager.agentRuntime(chat.id, 'tester').deliveryTask, 'the marks');
   let view = await s.manager.delivery(chat.id);
   assert.equal(view.total, 1);
   const [shown] = view.messages;

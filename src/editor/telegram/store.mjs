@@ -1,6 +1,6 @@
 // Settings and state of the Telegram bridge: two small JSON files in the data directory of the editor.
 //
-//   config/telegram.json   what the owner chose: { v, enabled, ownerId, machineName, staleSeconds }
+//   config/telegram.json   connection settings and optional categories forwarded to the owner
 //   state/telegram.json    what the bridge learned: { v, lastUpdateId, bot, control, chats }
 //
 //     bot      { id, username } of the token the rest of the state belongs to
@@ -12,34 +12,44 @@
 // an empty one: old updates are then held back by their age, and chats have to be mapped again.
 import { mkdirSync, renameSync } from 'node:fs';
 import path from 'node:path';
-import { EditorError, readJsonFile, writeJsonFile } from '../layout.mjs';
+import { editorError, programText, readJsonFile, writeJsonFile } from '../layout.mjs';
 
 const clone = value => JSON.parse(JSON.stringify(value));
-const DEFAULT_CONFIG = Object.freeze({ v: 1, enabled: false, ownerId: null, machineName: '', staleSeconds: 300 });
+export const forwardingKeys = Object.freeze(['forwardService', 'forwardAgentMessages', 'voiceReplies']);
+export function onlyForwarding(settings) {
+  const keys = Object.keys(settings);
+  return keys.length > 0 && keys.every(key => forwardingKeys.includes(key));
+}
+const DEFAULT_CONFIG = Object.freeze({ v: 1, enabled: false, ownerId: null, machineName: '', staleSeconds: 300,
+  forwardService: false, forwardAgentMessages: false, voiceReplies: false });
 const EMPTY_STATE = Object.freeze({ v: 1, lastUpdateId: null, bot: null, control: null, chats: {} });
 
 /** Check one settings change. → the normalized value, or throws EditorError('invalid'). */
 export function checkSetting(key, value) {
+  if (forwardingKeys.includes(key)) {
+    if (typeof value !== 'boolean') throw editorError('invalid', 'errors.telegram.forwardingBoolean');
+    return value;
+  }
   if (key === 'enabled') {
-    if (typeof value !== 'boolean') throw new EditorError('invalid', 'enabled должен быть true или false');
+    if (typeof value !== 'boolean') throw editorError('invalid', 'errors.telegram.enabledBoolean');
     return value;
   }
   if (key === 'ownerId') {
     if (value === null) return null;
     const id = typeof value === 'string' && /^\d{1,16}$/.test(value.trim()) ? Number(value.trim()) : value;
-    if (!Number.isSafeInteger(id) || id <= 0) throw new EditorError('invalid', 'Идентификатор владельца в Telegram — положительное целое число.');
+    if (!Number.isSafeInteger(id) || id <= 0) throw editorError('invalid', 'errors.telegram.ownerId');
     return id;
   }
   if (key === 'machineName') {
     const name = String(value ?? '').trim();
-    if (name.length > 40 || /[\r\n\t]/.test(name)) throw new EditorError('invalid', 'Название машины — одна строка до 40 знаков.');
+    if (name.length > 40 || /[\r\n\t]/.test(name)) throw editorError('invalid', 'errors.telegram.machineName');
     return name;
   }
   if (key === 'staleSeconds') {
-    if (!Number.isInteger(value) || value < 10 || value > 86400) throw new EditorError('invalid', 'Срок давности сообщений — от 10 до 86400 секунд.');
+    if (!Number.isInteger(value) || value < 10 || value > 86400) throw editorError('invalid', 'errors.telegram.staleSeconds');
     return value;
   }
-  throw new EditorError('invalid', `Неизвестная настройка Telegram: ${key}`);
+  throw editorError('invalid', 'errors.telegram.unknownSetting', { key });
 }
 
 export function createTelegramStore({ configFile, stateFile }) {
@@ -49,9 +59,10 @@ export function createTelegramStore({ configFile, stateFile }) {
     const read = readJsonFile(configFile);
     if (read.status === 'missing') return clone(DEFAULT_CONFIG);
     if (read.status !== 'ok' || typeof read.value !== 'object' || read.value === null)
-      throw new EditorError('invalid', `Настройки Telegram не читаются (${path.basename(configFile)}): ${read.detail ?? 'не объект'}`);
+      throw read.detail == null ? editorError('invalid', 'errors.telegram.configNotObject', { file: path.basename(configFile) })
+        : editorError('invalid', 'errors.telegram.configUnreadable', { file: path.basename(configFile), detail: read.detail });
     const loaded = clone(DEFAULT_CONFIG);
-    for (const key of ['enabled', 'ownerId', 'machineName', 'staleSeconds'])
+    for (const key of ['enabled', 'ownerId', 'machineName', 'staleSeconds', ...forwardingKeys])
       if (read.value[key] !== undefined) loaded[key] = checkSetting(key, read.value[key]);
     return loaded;
   }
@@ -63,10 +74,10 @@ export function createTelegramStore({ configFile, stateFile }) {
     const sound = read.status === 'ok' && value && typeof value === 'object' && typeof value.chats === 'object' && value.chats !== null
       && (value.lastUpdateId === null || Number.isSafeInteger(value.lastUpdateId));
     if (sound) return { ...clone(EMPTY_STATE), ...clone(value) };
-    if (read.status === 'unreadable') throw new EditorError('storage-unavailable', `Состояние Telegram недоступно: ${read.detail}`);
+    if (read.status === 'unreadable') throw editorError('storage-unavailable', 'errors.telegram.stateUnavailable', { detail: read.detail });
     const aside = `${stateFile}.broken-${Date.now()}`;
     try { renameSync(stateFile, aside); } catch { /* it stays where it is; the next save replaces it */ }
-    notice = `Состояние Telegram было повреждено и начато заново; прежний файл: ${path.basename(aside)}. Чаты нужно привязать снова.`;
+    notice = programText('service.telegram.stateReset', { file: path.basename(aside) });
     return clone(EMPTY_STATE);
   }
 
@@ -78,6 +89,7 @@ export function createTelegramStore({ configFile, stateFile }) {
     get config() { return config; },
     get state() { return state; },
     /** A message for the owner about what happened to the files, once. */
+    /** The notice of a reset state, once: { text, i18n } of the program, or null. */
     takeNotice() { const text = notice; notice = null; return text; },
     saveConfig(patch) {
       const next = { ...config };

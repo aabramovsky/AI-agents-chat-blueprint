@@ -6,6 +6,7 @@ import { fileURLToPath } from 'node:url';
 import { join } from 'node:path';
 import { scratch, cleanup } from '../core/helpers.mjs';
 import { prepareDesktop } from '../../src/editor/native/desktop.mjs';
+import { i18nSupport } from './fixtures/ui-i18n.mjs';
 
 test('appearance window: actual WebView2 previews, cancels, saves, resets, renames and keeps team/control boundaries', {
   skip: process.platform !== 'win32' || process.arch !== 'x64', timeout: 90000,
@@ -15,7 +16,7 @@ test('appearance window: actual WebView2 previews, cancels, saves, resets, renam
   const executable = await prepareDesktop(temp);
   const read = file => readFileSync(join(root, file), 'utf8');
   const moduleSource = (file, names) => `const {${names}} = (()=>{${read('src/editor/' + file).replace(/^import .*;\r?\n/gm, '').replace(/\bexport /g, '')}\nreturn {${names}};})();`;
-  const support = moduleSource('ui/appearance.js', 'DEFAULT_APPEARANCE,COLOR_PRESETS,FONT_OPTIONS,FONT_MIN,FONT_MAX,normalizeAppearance,appearanceColors,applyAppearance,contrast')
+  const support = i18nSupport() + moduleSource('ui/appearance.js', 'DEFAULT_APPEARANCE,COLOR_PRESETS,FONT_OPTIONS,FONT_MIN,FONT_MAX,normalizeAppearance,appearanceColors,applyAppearance,contrast')
     + moduleSource('ui/attachments.js', 'AttachmentDrafts,attachmentCaption,previewUrl,setAttachmentKey')
     + moduleSource('permissions.mjs', 'canonicalPermission,permissionOptions') + moduleSource('ui/links.js', 'parseLinks');
   const app = read('src/editor/ui/app.js').replace(/^import .*;\r?\n/gm, '').replace(/boot\(\);\s*$/, '');
@@ -42,6 +43,13 @@ test('appearance window: actual WebView2 previews, cancels, saves, resets, renam
  selectedProject='p1';selectedChat='c1';selectedAgent='lead';connected=true;renderSidebar();renderMain();
  check(document.querySelector('.topbar-actions').lastElementChild.getAttribute('aria-label')==='Настройки чата','chat gear is last action');
  check(control('Настройки чата').textContent==='','gear has no text');
+ check(document.querySelector('.topbar-actions .tasks-open')?.textContent==='Задачи','tasks in running chat');
+ const trash=control('Удалить чат «Чат один»');
+ check(trash && !trash.disabled && !control('Удалить чат «Telegram Control»'),'only ordinary chats can request removal');
+ trash.click();
+ check(d().open && d().querySelector('.confirm-delete') && !requests.length,'removal needs confirmation');
+ d().close();await settle();
+ check(!requests.length && state.chats[0].state==='running','cancel leaves running chat alone');
  const shell=document.querySelector('.app-shell');
  for(const width of [1280,1024,800,600]){
  shell.style.width=width+'px';
@@ -72,14 +80,14 @@ test('appearance window: actual WebView2 previews, cancels, saves, resets, renam
  check(control('Автоматический цвет текста').checked,'old preferences default to automatic text');
  input('Размер шрифта — ползунок','17');control('Шрифт сообщений').value='Georgia';
  for(const preset of COLOR_PRESETS){
- control('Цветовая схема: '+preset.name).click();
+ control('Цветовая схема: '+t(preset.nameKey)).click();
  check(control('Код цвета фона').value===preset.backgroundColor&&control('Код цвета текста').value===preset.textColor&&control('Размер шрифта').value==='17'&&control('Шрифт сообщений').value==='Georgia','preset changes only colors: '+preset.name);
- check(control('Цветовая схема: '+preset.name).getAttribute('aria-pressed')==='true'&&!control('Автоматический цвет текста').checked&&d().querySelector('.appearance-contrast').hidden,'preset selection and contrast: '+preset.name);
+ check(control('Цветовая схема: '+t(preset.nameKey)).getAttribute('aria-pressed')==='true'&&!control('Автоматический цвет текста').checked&&d().querySelector('.appearance-contrast').hidden,'preset selection and contrast: '+preset.name);
  }
  input('Код цвета текста',control('Код цвета фона').value);
  check(!d().querySelector('.appearance-contrast').hidden,'low-contrast manual choice shows warning');
  control('Автоматический цвет текста').click();check(d().querySelector('.appearance-contrast').hidden,'automatic color restores readability');
- check([...d().querySelectorAll('button')].find(b=>b.textContent==='Убрать чат из списка').disabled,'running chat cannot be removed');
+ check(!d().querySelector('.sidebar-delete,.confirm-delete'),'appearance does not remove chats');
  input('Размер шрифта — ползунок','22');
  check(control('Размер шрифта').value==='22','slider updates number');
  check(getComputedStyle(d().querySelector('.message-text')).fontSize==='22px','preview follows size');
@@ -105,7 +113,7 @@ test('appearance window: actual WebView2 previews, cancels, saves, resets, renam
  const requestsBeforeTeam=requests.length;editChat(state.chats[0]);click('Готово');await settle();check(requests.length===requestsBeforeTeam,'running team has no empty save request');
  selectedChat='c2';selectedAgent='lead';renderMain();
  check(getComputedStyle(document.querySelector('#message-input')).fontSize==='20px','second chat shares preferences');
- editChat(state.chats[1]);check(!d().textContent.includes('Название чата')&&!d().textContent.includes('Убрать чат из списка'),'existing team form is only team');d().close();
+ editChat(state.chats[1]);check(!d().textContent.includes('Название чата')&&!d().querySelector('.sidebar-delete,.confirm-delete'),'existing team form is only team');d().close();
  editChat(null,'p1');check(d().textContent.includes('Название чата'),'new team form still asks for name');d().close();
  control('Настройки чата').click();click('Default');
  check(control('Размер шрифта').value==='13'&&control('Код цвета фона').value==='#ffffff'&&control('Шрифт сообщений').value==='default','Default restores all draft fields');
@@ -124,7 +132,7 @@ test('appearance window: actual WebView2 previews, cancels, saves, resets, renam
  const appearanceWrites=requests.filter(r=>r.path==='/api/settings/appearance').length;failRename=false;click('Сохранить');await settle();
  check(!d().open&&requests.filter(r=>r.path==='/api/settings/appearance').length===appearanceWrites,'retry does not repeat successful appearance save');
  selectedProject='pc';selectedChat='cc';selectedAgent='lead';renderMain();control('Настройки чата').click();
- check(!control('Название чата')&&!d().textContent.includes('Убрать чат из списка'),'control settings offer no local operations');
+ check(!control('Название чата')&&!d().querySelector('.sidebar-delete,.confirm-delete'),'control settings offer no local operations');
  check(d().textContent.includes('Оформление — для всех чатов'),'control can change shared appearance');d().close();
  selectedProject='p1';selectedChat=null;renderMain();check(document.querySelector('.topbar-actions').lastElementChild.getAttribute('aria-label')==='Настройки проекта','project gear same right-hand position');
  check(!document.querySelector('.topbar .breadcrumb'),'project header does not repeat sidebar name');

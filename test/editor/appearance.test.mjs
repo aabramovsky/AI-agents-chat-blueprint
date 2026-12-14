@@ -81,7 +81,7 @@ test('appearance: presets are readable; manual ink is exact and never compromise
     const c = appearanceColors(preset.backgroundColor, preset.textColor);
     assert.equal(c.ink, preset.textColor); assert.equal(c.input, preset.textColor);
     for (const surface of [c.background, c.surface]) for (const key of ['ink', 'input', 'control', 'muted', 'web', 'file'])
-      assert.ok(contrast(c[key], surface) >= 4.5, `${preset.name} ${key}`);
+      assert.ok(contrast(c[key], surface) >= 4.5, `${preset.nameKey} ${key}`);
   }
   const c = appearanceColors('#111111', '#111111');
   assert.equal(c.ink, '#111111', 'user-selected colour is never silently replaced');

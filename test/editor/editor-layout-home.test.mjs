@@ -8,10 +8,12 @@ import os from 'node:os';
 import path from 'node:path';
 import { Storage } from '../../src/editor/storage.mjs';
 import { classifyHome, prepareHome, homePaths, acquireLock, lockOwner, LAYOUT } from '../../src/editor/layout.mjs';
+import { processDomain } from '../../src/core/process-domain.mjs';
 import { scratch, cleanup } from '../core/helpers.mjs';
 
 const CONTENDER = fileURLToPath(new URL('./lock-contender.mjs', import.meta.url));
-const HOST = os.hostname().replace(/[^A-Za-z0-9-]/g, '-').slice(0, 64) || 'host';      // as the lock writes it into the owner's file name
+const HOST = os.hostname();
+const ownerName = (pid, token, domain = processDomain() ?? 'unknown') => `owner.v2.${domain}.${pid}.${token}`;
 const json = file => JSON.parse(readFileSync(file, 'utf8'));
 /** Every file and folder below `dir`, as relative paths: to show that a refusal has written nothing. */
 function tree(dir, prefix = '') {
@@ -29,17 +31,17 @@ const refusedAs = state => error => error.code === 'home' && error.details.state
 test('home: a new directory gets the guard first and storage.json last, with one root id', t => {
   const dir = home(t);
   assert.equal(classifyHome(dir).state, 'new');
-  const storage = new Storage(dir).open();
+  const storage = new Storage(dir, { language: 'ru' }).open();
   const paths = homePaths(dir);
   assert.deepEqual(readdirSync(dir).sort(), ['README.md', 'cache', 'catalog.json', 'config', 'logs', 'projects', 'run', 'state', 'storage.json']);
   const marker = json(paths.storageFile), guard = json(paths.guardFile);
-  assert.equal(marker.schema, LAYOUT);
+  assert.equal(marker.schema, 1);
   assert.match(marker.rootId, /^[0-9a-f]{32}$/);
-  assert.deepEqual(guard, { schema: 2, purpose: 'agents-chat-editor-layout', targetLayout: LAYOUT, rootId: marker.rootId });
+  assert.deepEqual(guard, { schema: 2, purpose: 'agents-chat-editor-layout', targetLayout: 1, rootId: marker.rootId });
   assert.equal(storage.rootId, marker.rootId);
-  assert.deepEqual(storage.catalog, { schema: 1, settings: {}, projects: [], chats: [] });
+  assert.deepEqual(storage.catalog, { schema: 1, settings: { language: 'ru' }, projects: [], chats: [] });
   assert.deepEqual(storage.problems, []);
-  assert.deepEqual(classifyHome(dir), { state: 'ready', rootId: marker.rootId, reason: null, guard: 'ok', transient: false });
+  assert.deepEqual(classifyHome(dir), { state: 'ready', rootId: marker.rootId, layout: 1, reason: null, guard: 'ok', transient: false });
   storage.close();
   // An empty folder that exists already is new as well; opening the ready directory again changes nothing.
   const before = tree(dir);
@@ -201,13 +203,14 @@ test('lock: a second open in the same process is refused; closing releases only 
   // The lock was taken over by another owner meanwhile: the old holder must not remove it on closing.
   const lockDir = path.join(dir, 'run', 'manager.lock');
   const [mine] = readdirSync(lockDir);
-  const foreign = `owner.${HOST}.${process.ppid}.${'a'.repeat(16)}`;
+  const foreign = ownerName(process.ppid, 'a'.repeat(16));
   renameSync(path.join(lockDir, mine), path.join(lockDir, foreign));
   first.close();
   assert.deepEqual(readdirSync(lockDir), [foreign]);
   // A lock held on another machine cannot be checked for life: it is a conflict, never taken over.
-  const remote = `owner.another-host.1.${'b'.repeat(16)}`;
+  const remote = ownerName(1, 'b'.repeat(16), 'a'.repeat(64));
   renameSync(path.join(lockDir, foreign), path.join(lockDir, remote));
+  writeFileSync(path.join(lockDir, remote), JSON.stringify({ host: 'another-host' }));
   assert.throws(() => new Storage(dir).open(), error => error.code === 'conflict' && error.details.host === 'another-host' && error.details.pid === 1);
   assert.deepEqual(readdirSync(lockDir), [remote]);
 });
@@ -222,10 +225,10 @@ function lockPlace(t) {
   return path.join(run, 'manager.lock');
 }
 
-test('lock: a contender that read a dead owner too early can neither carry the lock away nor take it from the one who came first', t => {
+test('lock: a contender that read a dead owner too early can neither carry the lock away nor take it from the one who came first', { skip: !processDomain() }, t => {
   const lockDir = lockPlace(t);
   mkdirSync(lockDir);
-  const stale = `owner.${HOST}.${deadPid()}.${'d'.repeat(16)}`;
+  const stale = ownerName(deadPid(), 'd'.repeat(16));
   writeFileSync(path.join(lockDir, stale), '');
   assert.equal(lockOwner(lockDir).token, 'd'.repeat(16));
 
@@ -248,10 +251,10 @@ test('lock: a contender that read a dead owner too early can neither carry the l
   second.release();                                                // releasing twice is releasing
 });
 
-test('lock: the lock of a dead owner is taken over in its place, and then it is held like any other', t => {
+test('lock: the lock of a dead owner is taken over in its place, and then it is held like any other', { skip: !processDomain() }, t => {
   const lockDir = lockPlace(t);
   mkdirSync(lockDir);
-  writeFileSync(path.join(lockDir, `owner.${HOST}.${deadPid()}.${'d'.repeat(16)}`), '');
+  writeFileSync(path.join(lockDir, ownerName(deadPid(), 'd'.repeat(16))), '');
   const held = acquireLock(lockDir, { waitMs: 300 });
   assert.deepEqual(lockOwner(lockDir), { host: HOST, pid: process.pid, token: held.token });
   assert.equal(readdirSync(lockDir).length, 1, 'the file of the dead owner became the file of the new one');
@@ -290,8 +293,8 @@ test('lock: an empty lock folder is what a release left behind and is removed; a
   mkdirSync(lockDir);
   writeFileSync(path.join(lockDir, 'owner.json'), JSON.stringify({ pid: 1, host: 'old-format' }));
   assert.throws(() => acquireLock(lockDir, { waitMs: 150 }), error => error.code === 'conflict' && /being opened/.test(error.message));
-  writeFileSync(path.join(lockDir, `owner.${HOST}.${deadPid()}.${'e'.repeat(16)}`), '');
-  writeFileSync(path.join(lockDir, `owner.${HOST}.${deadPid()}.${'f'.repeat(16)}`), '');
+  writeFileSync(path.join(lockDir, ownerName(deadPid(), 'e'.repeat(16))), '');
+  writeFileSync(path.join(lockDir, ownerName(deadPid(), 'f'.repeat(16))), '');
   assert.throws(() => acquireLock(lockDir, { waitMs: 150 }), error => error.code === 'conflict', 'two owner files: not for us to pick one');
   assert.equal(readdirSync(lockDir).length, 3);
   assert.equal(lockOwner(lockDir), null);

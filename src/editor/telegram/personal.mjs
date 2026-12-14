@@ -3,9 +3,10 @@
 import { dirname, join } from 'node:path';
 import { spawn } from 'node:child_process';
 import { createConnectorClient } from './connector-client.mjs';
-import { EditorError } from '../storage.mjs';
+import { editorError } from '../layout.mjs';
 
-const fail = (code, message) => { throw new EditorError(code, message); };
+/** A refusal for a person: canonical Russian message and its catalog descriptor; codes and operations are unchanged. */
+const fail = (code, key, params) => { throw editorError(code, key, params); };
 const object = value => value && typeof value === 'object' && !Array.isArray(value);
 const validScope = value => ['program', 'personal'].includes(value);
 
@@ -17,8 +18,8 @@ export function createPersonalConnector({ home, settings, save, bridge, changed,
   const scope = () => validScope(settings.accessScope) ? settings.accessScope : 'program';
   const active = () => settings.connectorMode === 'bundled';
   function requireActive() {
-    if (now() < loginUntil) fail('busy', 'Открывается локальное окно входа Telegram. Повторите через несколько секунд.');
-    if (!active()) fail('not-running', 'Встроенный личный коннектор ещё не подключён. Завершите локальный вход в настройках Telegram.');
+    if (now() < loginUntil) fail('busy', 'errors.telegram.loginOpening');
+    if (!active()) fail('not-running', 'errors.telegram.personalNotConnected');
   }
   const argsFor = args => ({ ...args, account: settings.account });
   const revision = () => { settings.instructionRevision = (settings.instructionRevision || 0) + 1; save(); changed(); };
@@ -30,10 +31,10 @@ export function createPersonalConnector({ home, settings, save, bridge, changed,
   }
 
   async function setAccess(value, origin) {
-    if (!validScope(value)) fail('invalid', 'Область Telegram должна быть program или personal.');
+    if (!validScope(value)) fail('invalid', 'errors.telegram.scopeValues');
     const trusted = origin?.source === 'gui' || (origin?.source === 'telegram' && origin?.place === 'control' && origin?.directCommand === true);
     if (value === 'personal' && scope() !== 'personal' && !trusted)
-      fail('forbidden', 'Расширить доступ можно только в GUI или прямой командой владельца в Telegram control: /command telegram.access.set {"scope":"personal"}');
+      fail('forbidden', 'errors.telegram.scopeRaise');
     if (value !== scope()) {
       settings.accessScope = value; generation += 1; revision();
       // EOF cancels outstanding requests and jobs in the only helper. No replay.
@@ -44,10 +45,10 @@ export function createPersonalConnector({ home, settings, save, bridge, changed,
 
   async function activate() {
     // New own authorization must work before switching away from the legacy helper.
-    if (now() < loginUntil) fail('busy', 'Открывается окно входа Telegram. Повторите через несколько секунд.');
+    if (now() < loginUntil) fail('busy', 'errors.telegram.loginWindowOpening');
     const health = await call('health', { connect: true, ...(active() ? { account: settings.account } : {}) });
     if (!health?.authorized || !Number.isSafeInteger(health.ownerId) || !health.account)
-      fail('not-authorized', 'Завершите вход через Telegram/Connect.cmd. Старое подключение сохранено.');
+      fail('not-authorized', 'errors.telegram.finishLogin');
     await bridge().configure({ ownerId: health.ownerId });
     settings.account = health.account; settings.connectorMode = 'bundled'; settings.connectorSetup = false; revision();
     return status();
@@ -55,26 +56,26 @@ export function createPersonalConnector({ home, settings, save, bridge, changed,
 
   async function personalCall(method, args = {}) {
     requireActive();
-    if (scope() !== 'personal') fail('forbidden', 'Личные операции отключены: выбран режим «Только чаты программы».');
+    if (scope() !== 'personal') fail('forbidden', 'errors.telegram.personalOff');
     const accepted = generation;
     const result = await call(method, args);
-    if (accepted !== generation || scope() !== 'personal') fail('forbidden', 'Область доступа изменилась; результат личной операции не выдан. Уже отправленная запись могла выполниться.');
+    if (accepted !== generation || scope() !== 'personal') fail('forbidden', 'errors.telegram.scopeChanged');
     return result;
   }
 
   function mapping(chatId) {
-    if (typeof chatId !== 'string' || !chatId.trim()) fail('invalid', 'Нужен chatId программы.');
+    if (typeof chatId !== 'string' || !chatId.trim()) fail('invalid', 'errors.telegram.chatIdRequired');
     const found = bridge().status().mappings?.find(item => item.chatId === chatId);
-    if (!found?.telegramChatId) fail('not-found', 'Чат программы ещё не связан с группой Telegram.');
+    if (!found?.telegramChatId) fail('not-found', 'errors.telegram.chatNotLinked');
     return found;
   }
 
   async function folder(chatId, { folderName, folderId, action = 'add', remember = false } = {}) {
     requireActive();
     const found = mapping(chatId);
-    if (!['add', 'remove'].includes(action)) fail('invalid', 'Действие с папкой: add или remove.');
-    if (folderId !== undefined && (!Number.isInteger(folderId) || folderId < 2)) fail('invalid', 'Некорректный ID папки.');
-    if (folderId === undefined && (typeof folderName !== 'string' || !folderName.trim())) fail('invalid', 'Укажите имя или ID папки.');
+    if (!['add', 'remove'].includes(action)) fail('invalid', 'errors.telegram.folderAction');
+    if (folderId !== undefined && (!Number.isInteger(folderId) || folderId < 2)) fail('invalid', 'errors.telegram.folderId');
+    if (folderId === undefined && (typeof folderName !== 'string' || !folderName.trim())) fail('invalid', 'errors.telegram.folderName');
     const request = argsFor({ peerId: found.telegramChatId, folderName: folderName?.trim(), folderId, action, create: action === 'add' });
     let result;
     try { result = await call('program.folder', request); }
@@ -96,14 +97,14 @@ export function createPersonalConnector({ home, settings, save, bridge, changed,
       case 'telegram.folders': requireActive(); return call('program.folders', argsFor({}));
       case 'telegram.folder.default': {
         const name = String(args.folderName ?? '').trim();
-        if (args.folderId !== undefined && (!Number.isInteger(args.folderId) || args.folderId < 2)) fail('invalid', 'Некорректный ID папки.');
+        if (args.folderId !== undefined && (!Number.isInteger(args.folderId) || args.folderId < 2)) fail('invalid', 'errors.telegram.folderId');
         let selected = name || args.folderId ? { folderName: name, ...(args.folderId ? { folderId: args.folderId } : {}) } : null;
         if (selected && active()) {
           requireActive();
           const { folders = [] } = await call('program.folders', argsFor({}));
           const found = folders.filter(item => args.folderId ? item.id === args.folderId : item.title === name);
-          if (found.length > 1) fail('ambiguous', `Несколько папок «${name}»: укажите folderId (${found.map(item => item.id).join(', ')}).`);
-          if (args.folderId && !found.length) fail('not-found', 'Папка с таким ID не найдена.');
+          if (found.length > 1) fail('ambiguous', 'errors.telegram.folderAmbiguous', { name, ids: found.map(item => item.id).join(', ') });
+          if (args.folderId && !found.length) fail('not-found', 'errors.telegram.folderNotFound');
           if (found.length) selected = { folderId: found[0].id, folderName: found[0].title };
         }
         settings.defaultFolder = selected;
@@ -111,24 +112,24 @@ export function createPersonalConnector({ home, settings, save, bridge, changed,
       }
       case 'telegram.group.delete': {
         requireActive();
-        if (args.confirm !== true) fail('invalid', 'Удаление группы требует confirm:true по явному поручению владельца.');
+        if (args.confirm !== true) fail('invalid', 'errors.telegram.deleteConfirm');
         const found = mapping(args.chatId);
         const result = await call('program.delete', argsFor({ peerId: found.telegramChatId, marker: 'Agents Chat binding: ' + args.chatId }));
         await bridge().unmapChat(args.chatId); return result;
       }
       case 'telegram.account.tools': return personalCall('tools');
       case 'telegram.account.call': {
-        if (typeof args.tool !== 'string' || !object(args.arguments ?? {})) fail('invalid', 'Нужны имя tool и объект arguments по схеме инструмента.');
+        if (typeof args.tool !== 'string' || !object(args.arguments ?? {})) fail('invalid', 'errors.telegram.toolArgs');
         const catalog = await personalCall('tools');
         const tool = catalog.tools?.find(item => item.name === args.tool);
-        if (!tool) fail('invalid', 'Инструмент не найден. Получите telegram.account.tools.');
+        if (!tool) fail('invalid', 'errors.telegram.toolNotFound');
         const arguments_ = { ...(args.arguments ?? {}) };
         if ((tool.parameters?.properties ?? tool.parameters)?.account) arguments_.account = settings.account;
         return personalCall('call', { tool: args.tool, args: arguments_ });
       }
       case 'telegram.account.jobs': return personalCall('call', { tool: 'get_job', args: { job_id: args.jobId || '' } });
       case 'telegram.account.cancel': return personalCall('call', { tool: 'cancel_job', args: { job_id: args.jobId } });
-      default: fail('invalid', 'Неизвестная операция личного коннектора.');
+      default: fail('invalid', 'errors.telegram.personalUnknown');
     }
   }
 
@@ -148,7 +149,7 @@ export function createPersonalConnector({ home, settings, save, bridge, changed,
     },
     async startBot(username, botId) {
       requireActive();
-      if (!/^[A-Za-z0-9_]+bot$/i.test(username || '')) fail('invalid', 'Не определено имя бота этой установки.');
+      if (!/^[A-Za-z0-9_]+bot$/i.test(username || '')) fail('invalid', 'errors.telegram.botNameUnknown');
       return call('program.start', argsFor({ botUsername: username, botId }));
     },
     close: () => client.stop(),

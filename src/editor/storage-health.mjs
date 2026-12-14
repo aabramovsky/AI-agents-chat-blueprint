@@ -1,5 +1,12 @@
 // A failure belongs to one chat. Provider output can wait; input must never be replayed.
-import { EditorError } from './storage.mjs';
+import { editorError, programText } from './layout.mjs';
+import { describeError } from '../i18n/node.mjs';
+
+function failedProbe(error) {
+  const { text, i18n } = describeError(error);
+  return { ok: false, kind: 'unreadable', definite: false, detail: text,
+    ...(i18n ? { detailI18n: i18n } : {}) };
+}
 
 export class StorageHealth {
   constructor({ check, confirm = null, append, changed, suspend, resumed, delays = [100, 500] }) {
@@ -8,10 +15,10 @@ export class StorageHealth {
     this.settling = null;
   }
   view() { return this.fault ? { ...this.fault, buffered: this.buffer.length, dropped: [...this.gaps.values()].reduce((a, b) => a + b, 0) } : null; }
-  error() { return new EditorError('storage-unavailable', 'Хранилище чата недоступно. Ввод и доставка приостановлены.', this.view()); }
+  error() { return editorError('storage-unavailable', 'errors.storage.unavailable', {}, this.view()); }
   probe() {
     try { return this.check(); }
-    catch (error) { return { ok: false, kind: 'unreadable', definite: false, detail: error.message }; }
+    catch (error) { return failedProbe(error); }
   }
   require() {
     if (this.fault) throw this.error();
@@ -21,6 +28,8 @@ export class StorageHealth {
   fail(reason) {
     if (this.fault) return;
     this.fault = { phase: 'checking', kind: reason.kind ?? 'unreadable', definite: Boolean(reason.definite), detail: reason.detail ?? reason.message, since: new Date().toISOString() };
+    const descriptor = reason.detailI18n ?? reason.i18n;
+    if (descriptor) this.fault.detailI18n = descriptor;
     this.changed(); this.schedule(0);
   }
   schedule(index) {
@@ -38,7 +47,7 @@ export class StorageHealth {
     const at = new Date().toISOString();
     try { this.require(); return this.append(agentId, type, data, at); }
     catch (error) {
-      this.fail(this.probe().ok ? { kind: 'unreadable', detail: error.message } : this.probe());
+      this.fail(this.probe().ok ? failedProbe(error) : this.probe());
       if (required) throw this.error();
       this.enqueue(agentId, type, data, at); return null;
     }
@@ -50,7 +59,7 @@ export class StorageHealth {
       this.buffer.shift(); this.bytes -= event.size;
     }
     for (const [agentId, count] of this.gaps) {
-      this.append(agentId, 'notice', { level: 'warning', code: 'storage-gap', text: `Во время сбоя хранилища не сохранено событий: ${count}. Журнал содержит пропуск.` });
+      this.append(agentId, 'notice', { level: 'warning', code: 'storage-gap', ...programText('notices.storage.gap', { count }) });
       this.gaps.delete(agentId);
     }
   }
@@ -72,14 +81,16 @@ export class StorageHealth {
     else if (this.fault.phase !== 'checking') return;
     let result;
     try { result = this.confirm ? await this.confirm() : this.probe(); }
-    catch (error) { result = { ok: false, kind: 'unreadable', definite: false, detail: error.message }; }
+    catch (error) { result = failedProbe(error); }
     if (result.ok) {
       try { this.flush(); }
-      catch (error) { result = { ok: false, kind: 'unreadable', definite: false, detail: error.message }; }
+      catch (error) { result = failedProbe(error); }
     }
     if (result.ok) {
       this.fault = null; this.changed(); this.resumed(); return;
     }
+    // A retry can fail for a different, opaque cause. Do not retain the previous cause's translation.
+    delete this.fault.detailI18n;
     Object.assign(this.fault, result); delete this.fault.ok;
     if (!manual && index + 1 < this.delays.length) { this.schedule(index + 1); return; }
     this.fault.phase = result.definite ? 'stopped' : 'paused'; this.changed();

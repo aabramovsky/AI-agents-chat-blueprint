@@ -30,6 +30,10 @@ test('composer: actual WebView2 keeps selected permissions, input undo and pendi
   assert.equal(out.focusedSelect.blurHandler, 'function');
   assert.equal(out.refreshedOnBlur, 1);
   assert.equal(out.sameInputNode, true);
+  assert.equal(out.sameDividerNode, true);
+  assert.equal(out.transcriptReplaced, true);
+  assert.equal(out.sameMaximum, true);
+  assert.equal(out.maximumFits, true);
   assert.equal(out.insertText, true);
   assert.equal(out.undo, true);
   assert.equal(out.valueAfterUndo, '');

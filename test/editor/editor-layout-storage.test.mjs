@@ -2,6 +2,9 @@
 // and nothing made anew in the place of something that has gone.
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import fs from 'node:fs';
+import { syncBuiltinESMExports } from 'node:module';
+import { StorageHealth } from '../../src/editor/storage-health.mjs';
 import { existsSync, readFileSync, writeFileSync, appendFileSync, mkdirSync, readdirSync, renameSync, rmSync, cpSync } from 'node:fs';
 import path from 'node:path';
 import { Storage, Journal } from '../../src/editor/storage.mjs';
@@ -20,7 +23,7 @@ function opened(t, label = 'als') {
   const home = path.join(scratch(label), 'data');
   const storages = [];
   t.after(() => { for (const s of storages) s.close(); cleanup(path.dirname(home)); });
-  const open = () => { const s = new Storage(home).open(); storages.push(s); return s; };
+  const open = () => { const s = new Storage(home, { language: 'ru' }).open(); storages.push(s); return s; };
   return { home, open, storage: open() };
 }
 async function seeded(t, label) {
@@ -71,7 +74,7 @@ test('storage: a project and a chat give the agreed tree, and a restart reads th
   assert.deepEqual(list(path.join(projectDir, 'chats')), ['Архитектура и реализация']);
   assert.equal(json(path.join(chatDir, 'chat.json')).agents[0].model, 'careful');
   assert.equal('session' in json(path.join(chatDir, 'chat.json')).agents[0], false);
-  assert.deepEqual(json(path.join(home, 'config', 'settings.json')), { schema: 1, executables: { fake: { path: '/bin/fake', source: 'explicit' } } });
+  assert.deepEqual(json(path.join(home, 'config', 'settings.json')), { schema: 1, language: 'ru', executables: { fake: { path: '/bin/fake', source: 'explicit' } } });
 
   const view = JSON.parse(JSON.stringify(storage.catalog));
   storage.close();
@@ -258,17 +261,15 @@ test('storage: the chat folder is looked at before every write, and a folder tha
   journal.append('input', { text: 'first' });
   assert.deepEqual(storage.checkChat(chat.id), { ok: true });
 
-  // The journal folder alone was removed: it is made again, inside the chat folder that is still there.
-  rmSync(path.join(chat.dir, 'sessions', 'journal'), { recursive: true });
   journal.append('input', { text: 'second' });
-  assert.equal(existsSync(path.join(chat.dir, 'sessions', 'journal', 'lead.ndjson')), true);
   assert.equal(storage.ensureChatDir(chat.id, 'attachments', 'records'), path.join(chat.dir, 'attachments', 'records'));
   for (const bad of ['..', '.', '', 'a/b', 'a\\b']) assert.throws(() => storage.ensureChatDir(chat.id, bad), error => error.code === 'invalid', JSON.stringify(bad));
 
   // The message store has gone: seen without starting Git.
   const head = path.join(chat.store, 'store.git', 'HEAD');
   renameSync(head, `${head}.away`);
-  assert.deepEqual(storage.checkChat(chat.id), { ok: false, kind: 'missing', definite: true, detail: 'the message store is missing' });
+  assert.deepEqual(storage.checkChat(chat.id), { ok: false, kind: 'missing', definite: true, detail: 'the message store is missing',
+    detailI18n: { key: 'errors.storage.look.storeMissing', params: {} } });
   assert.throws(() => journal.append('input', { text: 'no store' }), unavailable('missing', true));
   renameSync(`${head}.away`, head);
 
@@ -288,7 +289,9 @@ test('storage: the chat folder is looked at before every write, and a folder tha
   // The folder was renamed by hand.
   const moved = path.join(path.dirname(chat.dir), 'Переименовано вручную');
   renameSync(chat.dir, moved);
-  assert.deepEqual(storage.checkChat(chat.id), { ok: false, kind: 'missing', definite: true, detail: `the folder of chat ${chat.id} is missing` });
+  const gone = storage.checkChat(chat.id);
+  assert.deepEqual({ ...gone, detailI18n: undefined }, { ok: false, kind: 'missing', definite: true, detail: `the folder of chat ${chat.id} is missing`, detailI18n: undefined });
+  assert.deepEqual([gone.detailI18n.key, gone.detailI18n.labels.what.key], ['errors.storage.look.folderMissing', 'errors.storage.subject.chat']);
   assert.throws(() => journal.append('input', { text: 'third' }), unavailable('missing', true));
   assert.throws(() => storage.saveChat(chat.id), unavailable('missing', true));
   assert.throws(() => storage.saveBindings(chat.id), unavailable('missing', true));
@@ -442,7 +445,7 @@ test('storage: a chat id that survived is not enough when the project or the dat
     // The same path now holds another data directory.
     ['marker', JSON.stringify({ ...JSON.parse(text.marker), rootId: 'f'.repeat(32) }), 'replaced', true],
     ['marker', text.marker.slice(0, 12), 'unreadable', false],
-    ['marker', JSON.stringify({ ...JSON.parse(text.marker), schema: 2 }), 'unreadable', false],
+    ['marker', JSON.stringify({ ...JSON.parse(text.marker), schema: 3 }), 'unreadable', false],
     ['marker', JSON.stringify({ ...JSON.parse(text.marker), schema: 0 }), 'unreadable', false],
     ['marker', null, 'missing', true],
     // The project folder now holds another project.
@@ -530,7 +533,77 @@ test('storage: two hundred chats are found from their descriptors alone, without
   assert.ok(took < 5000, `took ${Math.round(took)} ms`);
 });
 
-test('journal: numbering continues after reopening; a torn last line is skipped and not glued to', t => {
+test('journal: fsync precedes publication for every event, a failed flush retries the same bytes once', async t => {
+  const dir = scratch('journal-flush');
+  const file = path.join(dir, 'agent.ndjson'), journal = new Journal(file);
+  const stored = [];
+  const health = new StorageHealth({
+    check: () => ({ ok: true }), changed() {}, resumed() {}, suspend() {}, delays: [60000],
+    append: (_, type, data, at) => stored.push(journal.append(type, data, at)),
+  });
+  const sync = fs.fsyncSync;
+  let calls = 0, fail = false;
+  fs.fsyncSync = fd => {
+    calls++;
+    assert.equal(journal.last, stored.length);
+    assert.equal(fs.fstatSync(fd).size, fs.statSync(file).size);
+    if (fail) throw Object.assign(new Error('injected flush fault'), { code: 'EIO' });
+    sync(fd);
+  };
+  syncBuiltinESMExports();
+  try {
+    health.record('one', 'input', { text: 'question' }, { required: true });
+    health.record('one', 'text', { done: true, text: 'ответ' });
+    assert.equal(calls, 2);
+    fail = true;
+    health.record('one', 'turn-completed', { outcome: 'ok', usage: { input: 10, cached: 3, output: 2 } });
+    assert.equal(journal.last, 2);
+    assert.equal(journal.tokens.turns, 0);
+    assert.equal(health.view().buffered, 1);
+    const onDisk = readFileSync(file);
+    assert.equal(onDisk.toString().trimEnd().split('\n').length, 3);
+    fail = false;
+    await health.retry();
+    assert.equal(health.view(), null);
+    assert.equal(calls, 4);
+    assert.deepEqual(readFileSync(file), onDisk);
+    assert.deepEqual(stored.map(e => e.seq), [1, 2, 3]);
+    assert.deepEqual(new Journal(file).tokens.summary(), { turns: 1, measured: 1, input: 10, cached: 3, output: 2 });
+    assert.equal(journal.tokens.turns, 1);
+  } finally {
+    fs.fsyncSync = sync;
+    syncBuiltinESMExports();
+    health.close();
+    cleanup(dir);
+  }
+});
+
+test('journal: a partial append resumes only the missing suffix and refuses a different tail', t => {
+  const dir = scratch('journal-short');
+  const file = path.join(dir, 'agent.ndjson'), journal = new Journal(file);
+  const append = fs.appendFileSync, data = { text: 'файлы чата' }, at = new Date().toISOString();
+  const failOnce = () => {
+    fs.appendFileSync = (fd, bytes) => {
+      append(fd, bytes.subarray(0, bytes.length - 8));
+      throw new Error('short write');
+    };
+    syncBuiltinESMExports();
+    try { assert.throws(() => journal.append('text', data, at), /short write/); }
+    finally { fs.appendFileSync = append; syncBuiltinESMExports(); }
+  };
+  try {
+    failOnce();
+    assert.equal(journal.append('text', data, at).seq, 1);
+    assert.deepEqual(JSON.parse(readFileSync(file, 'utf8')).data, data);
+    failOnce();
+    append(file, '?');
+    const changed = readFileSync(file);
+    assert.throws(() => journal.append('text', data, at), /journal tail/i);
+    assert.deepEqual(readFileSync(file), changed);
+  } finally { cleanup(dir); }
+});
+
+test('journal: numbering continues after reopening; a torn last line leaves the intact prefix readable', t => {
   const dir = scratch('alj');
   t.after(() => cleanup(dir));
   const file = path.join(dir, 'agent.ndjson');
@@ -542,11 +615,17 @@ test('journal: numbering continues after reopening; a torn last line is skipped 
   assert.deepEqual(journal.read({ tail: 2 }).events.map(e => e.seq), [4, 5]);
   assert.equal(journal.read({ after: 5 }).last, 5);
 
-  appendFileSync(file, '{"seq":6,"at":"2026-11-30T00:00:00.000Z","type":"text","da');     // the process died while writing
+  const intact = readFileSync(file);
+  appendFileSync(file, '{"seq":6,"at":"2026-11-30T00:00:00.000Z","type":"text","da');
   const reopened = new Journal(file);
   assert.equal(reopened.last, 5);
-  assert.equal(reopened.append('text', { n: 6 }).seq, 6);
+  assert.deepEqual(reopened.read({ tail: 2 }).events.map(e => e.seq), [4, 5]);
+  const damaged = readFileSync(file);
+  assert.throws(() => reopened.append('text', { n: 6 }), { code: 'storage-unavailable' });
+  assert.deepEqual(readFileSync(file), damaged);
+  writeFileSync(file, intact);
   const again = new Journal(file);
+  assert.equal(again.append('text', { n: 6 }).seq, 6);
   assert.deepEqual(again.read({ limit: 100 }).events.map(e => [e.seq, e.data.n]), [[1, 1], [2, 2], [3, 3], [4, 4], [5, 5], [6, 6]]);
   assert.deepEqual(again.read({ tail: 0 }).events, []);
   // A journal on its own makes no folder: where its file lives is for its owner to see to.

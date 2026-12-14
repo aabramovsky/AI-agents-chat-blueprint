@@ -81,6 +81,37 @@ async function setup(t, options = {}) {
   return { home, manager, host, log, request, api, key, cookie, attachmentKey };
 }
 
+test("HTTP: global limits require window auth and refresh does not accept provider arguments", async t => {
+  const x = await setup(t);
+  x.manager.limits = { snapshot: history => { x.manager.calls.push(history); return { providers: [] }; } };
+  x.manager.refreshLimits = (...args) => x.manager.calls.push(args);
+  assert.equal((await x.request("/api/limits")).status, 401);
+  assert.equal((await x.api("/api/limits")).status, 200);
+  assert.equal((await x.api("/api/limits?history=1")).status, 200);
+  assert.equal((await x.api("/api/limits", "POST", { executable: "ignored", url: "ignored" })).status, 200);
+  assert.deepEqual(x.manager.calls, [false, true, [], undefined]);
+  assert.equal((await x.api("/limits.js")).status, 200);
+});
+
+test("HTTP: token usage validates authentication, cursor, task filter and revision", async t => {
+  const x = await setup(t);
+  const endpoint = "/api/chats/chat-one/agents/a/token-usage";
+  x.manager.tokenHistory = (...args) => { x.manager.calls.push(args); return { turns: 12, rows: [] }; };
+  assert.equal((await x.request(endpoint)).status, 401);
+  assert.equal((await x.api(endpoint + "?before=-1")).status, 400);
+  assert.equal((await x.api(endpoint + "?before=12")).status, 200);
+  assert.equal((await x.api(endpoint + "?scope=all")).status, 200);
+  assert.equal((await x.api(endpoint + "?scope=bad")).status, 400);
+  assert.equal((await x.api(endpoint + "?unassigned=2")).status, 400);
+  assert.equal((await x.api(endpoint + "?taskRevision=-1")).status, 400);
+  assert.equal((await x.api(endpoint + "?taskRevision=1&taskRevision=3")).status, 400);
+  assert.equal((await x.api(endpoint + "?scope=all&before=8&unassigned=1&taskRevision=3")).status, 200);
+  assert.deepEqual(x.manager.calls, [["chat-one", "a", 12, false, false, null],
+    ["chat-one", "a", undefined, true, false, null], ["chat-one", "a", 8, true, true, "3"]]);
+  assert.equal((await x.request("/api/chats/chat-one/tasks")).status, 401);
+  assert.equal((await x.api("/tasks.js")).status, 200);
+});
+
 test("HTTP: authenticated attachment upload, raster preview, isolation and HTML kept as a file", async t => {
   const x = await setup(t), endpoint = '/api/chats/chat-one/attachments';
   const upload = (name, bytes, cookie = x.cookie, extra = {}) => fetch(x.host.origin + endpoint + '?agent=a', {
@@ -150,6 +181,9 @@ test("HTTP: one-use window key, HttpOnly cookie, cross-origin and host boundary"
   assert.match(auth.headers.get("set-cookie"), /HttpOnly; SameSite=Strict/);
   assert.equal((await x.request("/control/open", "POST", {})).status, 401);
   assert.equal((await x.request("/app.js")).status, 200);
+  const composerResize = await x.request("/composer-resize.js");
+  assert.equal(composerResize.status, 200);
+  assert.match(composerResize.headers.get("content-type"), /javascript/);
   const bridge = await x.request("/desktop.js");
   assert.equal(bridge.status, 200);
   assert.match(bridge.headers.get("content-type"), /text\/javascript/);
@@ -205,6 +239,7 @@ test("HTTP: links require local authentication, resolve against the chat, and re
   }
   assert.equal(opened.length, 2);
   assert.equal((await x.request("/links.js")).status, 200);
+  assert.equal((await x.request("/markdown.js")).status, 200);
 });
 
 test("HTTP: permission switches are authenticated and target only the named participant", async t => {
@@ -216,6 +251,23 @@ test("HTTP: permission switches are authenticated and target only the named part
   const module = await s.request('/permission-modes.js');
   assert.equal(module.status, 200);
   assert.match(await module.text(), /canonicalPermission/);
+});
+
+test('HTTP: permanent chat and project deletion use authenticated confirmations, including cancellation', async t => {
+  const x = await setup(t);
+  x.manager.removeConfirmed = (...args) => { x.manager.calls.push(args); return { id: 'a-1' }; };
+  x.manager.removalAction = (...args) => { x.manager.calls.push(args); };
+  for (const kind of ['projects', 'chats']) {
+    const route = '/api/' + kind + '/one/delete';
+    const expected = { name: 'A', chats: [{ id: 'chat', name: 'A', teamRevision: 1 }] };
+    assert.equal((await x.request(route, 'POST', expected)).status, 401);
+    assert.equal((await x.api(route, 'POST', expected)).status, 202);
+    assert.deepEqual(x.manager.calls.pop(), [kind, 'one', expected]);
+  }
+  const cancel = '/api/removals/a-1/cancel';
+  assert.equal((await x.request(cancel, 'POST', {})).status, 401);
+  assert.equal((await x.api(cancel, 'POST', {})).status, 200);
+  assert.deepEqual(x.manager.calls, [['a-1', 'cancel']]);
 });
 
 test('HTTP: full team edits require a revision and invitations pass the owner name', async t => {
@@ -230,6 +282,10 @@ test('HTTP: full team edits require a revision and invitations pass the owner na
   assert.equal((await x.request(route, 'POST', {})).status, 401);
   assert.equal((await x.api(route, 'POST', { name: 'Ревьюер' })).status, 200);
   assert.deepEqual(x.manager.calls[1], ['chat-one', { name: 'Ревьюер' }]);
+  const change = { agents: [{ id: 'kept' }], teamRevision: 3, exportAgentIds: ['former'] };
+  assert.equal((await x.request('/api/chats/chat-one', 'PATCH', change)).status, 401);
+  assert.equal((await x.api('/api/chats/chat-one', 'PATCH', change)).status, 200);
+  assert.deepEqual(x.manager.calls[2], ['chat-one', { agents: change.agents, teamRevision: 3 }, ['former']]);
 });
 
 test("HTTP: validated JSON routes preserve text and dispatch approval to its participant", async (t) => {

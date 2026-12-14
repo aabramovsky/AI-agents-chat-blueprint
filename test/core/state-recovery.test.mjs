@@ -1,0 +1,138 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import { readFileSync, writeFileSync, readdirSync, unlinkSync, existsSync } from 'node:fs';
+import { spawnSync } from 'node:child_process';
+import { fileURLToPath } from 'node:url';
+import path from 'node:path';
+import { State } from '../../src/core/state.mjs';
+import { writeAtomic } from '../../src/core/atomic-file.mjs';
+import { initChat, openChat, join, send, snapshot, unreadOf } from '../../src/core/chat.mjs';
+import { read } from '../../src/core/delivery.mjs';
+import { scratch, cleanup } from './helpers.mjs';
+
+const worker = fileURLToPath(new URL('./checkpoint-writer.mjs', import.meta.url));
+function setup(t) {
+  const dir = scratch('state-recovery'); t.after(() => cleanup(dir));
+  const state = new State(dir); state.ensure();
+  state.updateParticipant('alice', () => ({ v: 1, participant: 'alice', baseline: 'b'.repeat(40), read: {}, chains: {}, session: null }));
+  return { dir, state, file: state.participantPath('alice') };
+}
+function crash(dir, point) {
+  return spawnSync(process.execPath, [worker, dir, point], { encoding: 'utf8', windowsHide: true, timeout: 20000 });
+}
+
+for (const kind of ['zeros', 'truncated', 'null', 'wrong-participant', 'missing']) {
+  test(`recovers ${kind} primary without resetting read marks or baseline`, t => {
+    const { state, file } = setup(t);
+    state.updateParticipant('alice', p => ({ ...p, read: { delivered: { sha256: 'c'.repeat(64) } } }));
+    const expected = state.participant('alice');
+    const bad = kind === 'zeros' ? Buffer.alloc(2048) : kind === 'truncated' ? '{"v":' : kind === 'null' ? 'null'
+      : JSON.stringify({ ...expected, participant: 'bob' });
+    if (kind === 'missing') unlinkSync(file); else writeFileSync(file, bad);
+    assert.deepEqual(state.participants(), ['alice']);
+    assert.deepEqual(state.participant('alice'), expected);
+    assert.deepEqual(JSON.parse(readFileSync(file, 'utf8')), expected);
+    const archives = readdirSync(path.dirname(file)).filter(n => n.includes('.recovery-'));
+    assert.equal(archives.length, kind === 'missing' ? 0 : 1);
+    if (archives.length) assert.deepEqual(readFileSync(path.join(path.dirname(file), archives[0])), Buffer.from(bad));
+  });
+}
+
+for (const point of ['after-temp-flush', 'after-checkpoint', 'after-primary']) {
+  test(`restart after process termination ${point} keeps the committed delivery state`, t => {
+    const { dir, file } = setup(t);
+    const result = crash(dir, point); assert.equal(result.status, 73, result.stderr);
+    const fresh = new State(dir);
+    const found = fresh.participant('alice');
+    assert.equal(!!found.read.completed, point !== 'after-temp-flush');
+    assert.equal(found.baseline, 'b'.repeat(40));
+    assert.deepEqual(JSON.parse(readFileSync(file, 'utf8')), found);
+    // A dead writer's lock can be reclaimed; a subsequent update retains its read marks.
+    fresh.updateParticipant('alice', p => ({ ...p, session: { sid: 'resumed' } }));
+    assert.equal(fresh.participant('alice').session.sid, 'resumed');
+    assert.equal(!!fresh.participant('alice').read.completed, point !== 'after-temp-flush');
+  });
+}
+
+test('a legacy primary upgrades without changing its public format', t => {
+  const { state, file } = setup(t); unlinkSync(`${file}.checkpoint`);
+  const before = state.participant('alice');
+  state.updateParticipant('alice', p => p);
+  assert.deepEqual(JSON.parse(readFileSync(file, 'utf8')), before);
+  assert.equal(JSON.parse(readFileSync(`${file}.checkpoint`, 'utf8')).format, 1);
+});
+
+test('a newer valid legacy write is not rolled back to an old checkpoint', t => {
+  const { state, file } = setup(t);
+  const expected = { ...state.participant('alice'), read: { newer: { sha256: 'd'.repeat(64) } } };
+  writeFileSync(file, JSON.stringify(expected));
+  assert.deepEqual(state.participant('alice'), expected);
+  writeFileSync(file, Buffer.alloc(1024));
+  assert.deepEqual(state.participant('alice'), expected);
+});
+
+test('a bad checkpoint is repaired from the good primary, not silently used', t => {
+  const { state, file } = setup(t); const expected = state.participant('alice');
+  const c = JSON.parse(readFileSync(`${file}.checkpoint`, 'utf8')); c.value.baseline = 'd'.repeat(40);
+  writeFileSync(`${file}.checkpoint`, JSON.stringify(c));
+  assert.deepEqual(state.participant('alice'), expected);
+  writeFileSync(file, Buffer.alloc(1024));
+  assert.deepEqual(state.participant('alice'), expected);
+});
+
+test('checkpoint metadata is covered by its checksum too', t => {
+  const { state, file } = setup(t); const expected = state.participant('alice');
+  const c = JSON.parse(readFileSync(`${file}.checkpoint`, 'utf8')); c.previousHash = 'f'.repeat(64);
+  writeFileSync(`${file}.checkpoint`, JSON.stringify(c));
+  assert.deepEqual(state.participant('alice'), expected);
+  assert.ok(readdirSync(path.dirname(file)).some(n => n.startsWith('alice.json.checkpoint.recovery-')));
+});
+
+test('both copies damaged fail closed and preserve the evidence', t => {
+  const { state, file } = setup(t);
+  writeFileSync(file, 'null'); writeFileSync(`${file}.checkpoint`, 'broken');
+  assert.throws(() => state.participant('alice'), /no valid participant state/);
+  assert.throws(() => state.updateParticipant('alice', () => ({ v: 1, participant: 'alice' })), /no valid participant state/);
+  assert.equal(readFileSync(file, 'utf8'), 'null');
+  assert.equal(readFileSync(`${file}.checkpoint`, 'utf8'), 'broken');
+});
+
+for (const point of ['flush-error', 'denied-primary']) {
+  test(`${point} is not mistaken for missing or recoverable data`, t => {
+    const { dir, file } = setup(t);
+    const before = readFileSync(file), saved = readFileSync(`${file}.checkpoint`);
+    const result = crash(dir, point); assert.notEqual(result.status, 0);
+    assert.match(result.stderr, /injected/);
+    assert.deepEqual(readFileSync(file), before);
+    assert.deepEqual(readFileSync(`${file}.checkpoint`), saved);
+  });
+}
+
+test('failed publication keeps the previous file and removes only its own temporary file', t => {
+  const dir = scratch('atomic'); t.after(() => cleanup(dir));
+  const file = path.join(dir, 'settings.json'); writeFileSync(file, 'previous');
+  const foreign = `${file}.another-writer.tmp`; writeFileSync(foreign, 'foreign');
+  assert.throws(() => writeAtomic(file, 'next', { rename: () => { throw new Error('rename failed'); } }), /rename failed/);
+  assert.equal(readFileSync(file, 'utf8'), 'previous');
+  assert.ok(existsSync(foreign));
+  assert.deepEqual(readdirSync(dir).sort(), ['settings.json', 'settings.json.another-writer.tmp']);
+});
+
+test('recovery neither replays delivered work nor loses still-unread work', t => {
+  const dir = scratch('recovered-delivery'); t.after(() => cleanup(dir));
+  const ctx = initChat(dir);
+  join(ctx, { me: 'alice', session: 'writer' });
+  join(ctx, { me: 'bob', session: 'receiver' });
+  const delivered = send(ctx, { me: 'alice', to: ['bob'], thread: 'work', body: 'First task' });
+  const pending = send(ctx, { me: 'alice', to: ['bob'], thread: 'work', body: 'Second task' });
+  read(ctx, { me: 'bob', id: delivered.id }).commit();
+  const before = ctx.state.participant('bob');
+  writeFileSync(ctx.state.participantPath('bob'), Buffer.alloc(4096));
+  const fresh = openChat(dir);
+  join(fresh, { me: 'bob', session: 'receiver' });
+  const after = fresh.state.participant('bob');
+  assert.equal(after.baseline, before.baseline);
+  assert.deepEqual(after.read[delivered.id], before.read[delivered.id]);
+  const unread = unreadOf(fresh, snapshot(fresh), 'bob', after).filter(m => m.fields.type !== 'participant');
+  assert.deepEqual(unread.map(m => m.id), [pending.id]);
+});

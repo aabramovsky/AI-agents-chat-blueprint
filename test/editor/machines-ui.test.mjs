@@ -9,6 +9,7 @@ import { fileURLToPath } from 'node:url';
 import { join } from 'node:path';
 import { scratch, cleanup } from '../core/helpers.mjs';
 import { prepareDesktop } from '../../src/editor/native/desktop.mjs';
+import { i18nSupport } from './fixtures/ui-i18n.mjs';
 
 test('machines window and chat link: names not UUIDs, invitation only in its field, polling only while waiting', {
   skip: process.platform !== 'win32' || process.arch !== 'x64', timeout: 120000,
@@ -18,7 +19,7 @@ test('machines window and chat link: names not UUIDs, invitation only in its fie
   const executable = await prepareDesktop(temp);
   const read = file => readFileSync(join(root, file), 'utf8');
   const moduleSource = (file, names) => `const {${names}} = (()=>{${read('src/editor/' + file).replace(/^import .*;\r?\n/gm, '').replace(/\bexport /g, '')}\nreturn {${names}};})();`;
-  const support = moduleSource('ui/appearance.js', 'DEFAULT_APPEARANCE,COLOR_PRESETS,FONT_OPTIONS,FONT_MIN,FONT_MAX,normalizeAppearance,appearanceColors,applyAppearance,contrast')
+  const support = i18nSupport() + moduleSource('ui/appearance.js', 'DEFAULT_APPEARANCE,COLOR_PRESETS,FONT_OPTIONS,FONT_MIN,FONT_MAX,normalizeAppearance,appearanceColors,applyAppearance,contrast')
     + moduleSource('ui/attachments.js', 'AttachmentDrafts,attachmentCaption,previewUrl,setAttachmentKey')
     + moduleSource('permissions.mjs', 'canonicalPermission,permissionOptions') + moduleSource('ui/links.js', 'parseLinks');
   const app = read('src/editor/ui/app.js').replace(/^import .*;\r?\n/gm, '').replace(/boot\(\);\s*$/, '');
@@ -135,7 +136,7 @@ test('machines window and chat link: names not UUIDs, invitation only in its fie
  click('Обновить');
  await waitFor(()=>control('Чат на другой машине'),'catalog shown');
  const select=control('Чат на другой машине');
- check([...select.querySelectorAll('optgroup')].map(g=>g.label).join('|')==='Тестовый проект|Управление · служебная группа'&&[...select.options].map(o=>o.textContent).join('|')==='Баг 1 · 1 участн.|Баг 2|Контроллер · 1 участн.','remote chats grouped by project; a control chat is offered and marked');
+ check([...select.querySelectorAll('optgroup')].map(g=>g.label).join('|')==='Тестовый проект|Управление программой · служебная группа'&&[...select.options].map(o=>o.textContent).join('|')==='Баг 1 · 1 участник|Баг 2|Контроллер · 1 участник','remote chats grouped by project; a control chat is offered and marked');
  check(d().textContent.includes('вернуться к прежним коротким адресам пока нельзя'),'the address warning stands before the link button');
  const linkRequest=()=>requests.filter(r=>r.body?.operation==='bridge.link').at(-1);
  select.value='r2';click('Соединить');

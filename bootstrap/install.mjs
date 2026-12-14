@@ -1,7 +1,12 @@
-import { readFileSync, writeFileSync, mkdirSync, existsSync, copyFileSync, renameSync, openSync, closeSync, unlinkSync, chmodSync } from 'node:fs';
+import { readFileSync, writeFileSync, mkdirSync, lstatSync, existsSync, copyFileSync, renameSync, openSync, closeSync, unlinkSync } from 'node:fs';
 import { dirname, join, resolve, relative, isAbsolute } from 'node:path';
 import { createHash, randomUUID } from 'node:crypto';
 import { fileURLToPath } from 'node:url';
+import { writeAtomic } from '../src/core/atomic-file.mjs';
+import { canonicalPath, sameInstallationPath, selectionPath, transitionPath } from '../src/editor/installation-context.mjs';
+import { readRouteFile } from '../src/editor/managed-routes.mjs';
+import { applyRoutePlan, encodeJson, fileHash, planManagedRoutes, plannedFile, plannedJson, verifyRoutePlan } from './route-transition.mjs';
+import { editorBindingResult, finishEditorBinding, finishWithCleanup, holdTransitionData, transitionScope } from './transition-data.mjs';
 
 const hash = bytes => createHash('sha256').update(bytes).digest('hex');
 function inside(root, file) {
@@ -11,36 +16,30 @@ function inside(root, file) {
   return dest;
 }
 function atomicJson(file, data) {
-  const temp = `${file}.${randomUUID()}.tmp`;
-  writeFileSync(temp, JSON.stringify(data, null, 2) + '\n', { flag: 'wx' });
-  renameSync(temp, file);
+  writeAtomic(file, encodeJson(data), { mode: 0o600 });
 }
-function restoreLaunchers(target, app, previous) {
-  const hashes = {}, obsolete = [];
+function planLaunchers(target, app, previous) {
+  const hashes = {}, files = [];
   for (const name of ['chat.ps1', 'chat.cmd', 'chat.sh', 'editor.cmd', 'editor.sh']) {
-    if (!existsSync(join(app, 'bootstrap', name))) {
-      const dest = join(target, name);
-      if (previous?.launchers?.[name] && existsSync(dest) && hash(readFileSync(dest)) === previous.launchers[name]) obsolete.push(dest);
-      continue;
+    const file = join(target, name);
+    const before = readRouteFile(file), after = readRouteFile(join(app, 'bootstrap', name));
+    if (after === null) {
+      if (before && fileHash(before) === previous?.launchers?.[name]) files.push(plannedFile(file, before, null));
+    } else {
+      const oldHash = fileHash(before), newHash = fileHash(after);
+      if (before && oldHash !== newHash && oldHash !== previous?.launchers?.[name]) throw new Error(`Locally changed launcher: ${name}`);
+      hashes[name] = newHash;
+      files.push(plannedFile(file, before, after));
     }
-    const bytes = readFileSync(join(app, 'bootstrap', name)), dest = join(target, name);
-    if (existsSync(dest) && hash(readFileSync(dest)) !== hash(bytes) && hash(readFileSync(dest)) !== previous?.launchers?.[name]) throw new Error(`Locally changed launcher: ${name}`);
-    hashes[name] = hash(bytes);
   }
-  for (const name of Object.keys(hashes)) {
-    const dest = join(target, name), temp = `${dest}.${randomUUID()}.tmp`;
-    copyFileSync(join(app, 'bootstrap', name), temp);
-    if (name.endsWith('.sh')) chmodSync(temp, 0o755);
-    renameSync(temp, dest);
-  }
-  for (const dest of obsolete) unlinkSync(dest);
-  return hashes;
+  return { hashes, files };
 }
 function parse(args) {
   const result = {};
   for (let i = 0; i < args.length; i++) {
     if (args[i] === '--rollback') result.rollback = true;
-    else if (['--target', '--package', '--node'].includes(args[i]) && args[i + 1]) result[args[i++].slice(2)] = args[i];
+    else if (args[i] === '--finalize-editor') result.finalize = true;
+    else if (['--target', '--package', '--node', '--data-scope', '--editor-home', '--expected-version', '--operation', '--language'].includes(args[i]) && args[i + 1]) result[args[i++].slice(2)] = args[i];
     else throw new Error(`Unknown installer argument ${args[i]}`);
   }
   if (!result.target) throw new Error('--target is required');
@@ -56,75 +55,158 @@ function verifyRelease(root, manifest) {
   }
   if (!paths.has('src/cli/achat.mjs') || !paths.has('runtime-lock.json')) throw new Error('Incomplete release');
 }
-export function install(options) {
-  const target = resolve(options.target);
+export function install(options, hooks = {}) {
+  const target = canonicalPath(options.target);
   mkdirSync(join(target, '.local'), { recursive: true });
-  const marker = join(target, '.local', 'installation.json');
+  if (!lstatSync(join(target, '.local')).isDirectory()) throw new Error('Installation .local must be a directory in Target');
+  const marker = selectionPath(target), journal = transitionPath(target);
   const lock = join(target, '.local', 'install.lock');
   let lockFd;
   try { lockFd = openSync(lock, 'wx'); } catch { throw new Error(`Installation in progress or interrupted: ${lock}. Inspect before removing this lock.`); }
-  try {
+  return finishWithCleanup(() => {
     writeFileSync(lockFd, JSON.stringify({ pid: process.pid, started: new Date().toISOString() }));
-    const previous = existsSync(marker) ? JSON.parse(readFileSync(marker, 'utf8')) : null;
-    if (options.rollback) {
-      if (!previous?.previous) throw new Error('No previous installation to restore');
-      const restored = previous.previous;
-      const app = inside(target, restored.app);
-      verifyRelease(app, JSON.parse(readFileSync(join(app, 'release.json'), 'utf8')));
-      if (hash(readFileSync(inside(target, restored.node))) !== restored.nodeSha256) throw new Error('Previous runtime checksum mismatch');
-      const launchers = restoreLaunchers(target, app, previous);
-      atomicJson(marker, { ...restored, launchers, previous: { ...previous, previous: null } });
-      return { target, version: restored.version, rollback: true };
+    const selectionBytes = readRouteFile(marker), journalBytes = readRouteFile(journal);
+    const current = selectionBytes && JSON.parse(selectionBytes.toString('utf8'));
+    const existing = journalBytes && JSON.parse(journalBytes.toString('utf8'));
+    if (options.finalize) {
+      if (options.rollback || existing) throw new Error('Complete the installation transition before finalizing Editor');
+      return { target, version: current?.version, ...finishEditorBinding(current, options, bound => {
+        hooks.beforeIdentity?.();
+        atomicJson(marker, bound);
+        hooks.afterIdentity?.();
+      }) };
     }
-    const source = resolve(options.package ?? join(dirname(fileURLToPath(import.meta.url)), '..'));
-    const configFile = join(target, '.local', 'config.json');
-    const config = existsSync(configFile) ? JSON.parse(readFileSync(configFile, 'utf8')) : {};
-    if (!config || typeof config !== 'object' || Array.isArray(config)) throw new Error('Invalid local config; preserve and repair it before installation');
-    const manifest = JSON.parse(readFileSync(join(source, 'release.json'), 'utf8'));
-    verifyRelease(source, manifest);
-    const runtime = JSON.parse(readFileSync(join(source, 'runtime-lock.json'), 'utf8'));
-    if (process.version !== runtime.version || !runtime.platforms[`${process.platform}-${process.arch}`]) throw new Error(`Installer must use pinned ${runtime.version}, got ${process.version}/${process.arch}`);
-    const node = resolve(options.node ?? process.execPath);
-    const nodeRelative = relative(target, node).split('\\').join('/');
-    inside(target, nodeRelative);
-    const appRelative = `app/releases/${manifest.version}`;
-    const app = inside(target, appRelative);
-    if (existsSync(app)) {
-      const installedManifest = JSON.parse(readFileSync(join(app, 'release.json'), 'utf8'));
-      if (hash(JSON.stringify(installedManifest)) !== hash(JSON.stringify(manifest))) throw new Error('Version already exists with different payload; use a new version');
-      verifyRelease(app, manifest);
-    } else {
-      const stage = join(target, '.local', `install-${randomUUID()}`);
-      mkdirSync(stage);
-      for (const file of manifest.files) {
-        const dest = inside(stage, file.path);
-        mkdirSync(dirname(dest), { recursive: true });
-        copyFileSync(inside(source, file.path), dest);
+    const rollback = Boolean(options.rollback);
+    if (existing && (existing.schema !== 1 || existing.rollback !== rollback || !Array.isArray(existing.files) || !Array.isArray(existing.roots))) {
+      throw new Error('An unfinished installation can only resume the same operation');
+    }
+    const previous = existing ? existing.previous : current;
+    const scope = transitionScope(target, previous, options);
+    if (existing) assertSamePlan(existing, scope, selectionBytes);
+    const pending = previous?.editorStatus === 'pending' ? previous : null;
+    const staged = rollback ? null : stageRelease(target, options, pending);
+    if (pending) return { target, version: pending.version, ...editorBindingResult(pending, options.language) };
+    const effectiveScope = existing?.scope ?? scope;
+    const data = holdTransitionData(target, effectiveScope, { rollback });
+    const result = finishWithCleanup(() => {
+      const desired = staged ?? previousRelease(target, previous);
+      if (existing && (existing.releaseHash !== desired.releaseHash
+          || Object.entries(desired.release).some(([key, value]) => existing.selection[key] !== value))) {
+        throw new Error('The release or runtime differs from the unfinished installation');
       }
-      copyFileSync(join(source, 'release.json'), join(stage, 'release.json'));
-      verifyRelease(stage, manifest);
-      mkdirSync(dirname(app), { recursive: true });
-      renameSync(stage, app);
+      const plan = existing ?? buildPlan(target, desired, previous, selectionBytes, effectiveScope, data.roots, rollback);
+      if (JSON.stringify(data.roots) !== JSON.stringify(plan.roots)) throw new Error('The installation plan no longer matches the data roots');
+      const files = verifyRoutePlan(target, data.roots, plan.files);
+      if (!existing) atomicJson(journal, plan);
+      if (rollback) data.prepare();
+      applyRoutePlan(files, hooks.afterRouteFile);
+      data.verify();
+      const finalSelection = encodeJson(plan.selection);
+      if (fileHash(readRouteFile(marker)) !== fileHash(finalSelection)) {
+        if (fileHash(readRouteFile(marker)) !== plan.selectionBefore) throw new Error('Installation selection changed during transition');
+        writeAtomic(marker, finalSelection, { mode: 0o600 });
+        hooks.afterSelection?.();
+      }
+      if (fileHash(readRouteFile(marker)) !== fileHash(finalSelection)
+          || verifyRoutePlan(target, data.roots, plan.files).some(file => file.current !== file.expected)) {
+        throw new Error('Cannot confirm the finished installation transition');
+      }
+      if (!rollback) installationReadme(target);
+      return { target, version: plan.selection.version, ...(rollback ? { rollback: true } : { node: desired.nodeVersion, platform: plan.selection.platform }),
+        ...editorBindingResult(plan.selection, options.language) };
+    }, data.release);
+    unlinkSync(journal);
+    return result;
+  }, () => {
+    try { closeSync(lockFd); unlinkSync(lock); }
+    catch (error) { throw new Error(`Could not release installation lock ${lock}: ${error.message}`, { cause: error }); }
+  });
+}
+
+function assertSamePlan(plan, scope, selectionBytes) {
+  if (scope.dataScope !== plan.scope?.dataScope || scope.editorHome !== plan.scope?.editorHome
+      || scope.editorRootId !== plan.scope?.editorRootId || scope.editorStatus !== plan.scope?.editorStatus) {
+    throw new Error('The data scope differs from the unfinished installation');
+  }
+  const current = fileHash(selectionBytes);
+  if (current !== plan.selectionBefore && current !== fileHash(encodeJson(plan.selection))) throw new Error('Selection differs from the unfinished installation');
+}
+
+function previousRelease(target, previous) {
+  if (!previous?.previous) throw new Error('No previous installation to restore');
+  const { schema, version, app, node, nodeSha256, platform } = previous.previous;
+  const dir = inside(target, app);
+  const bytes = readFileSync(join(dir, 'release.json'));
+  const manifest = JSON.parse(bytes);
+  if (version !== manifest.version) throw new Error('Previous release does not match its selection');
+  verifyRelease(dir, manifest);
+  if (hash(readFileSync(inside(target, node))) !== nodeSha256) throw new Error('Previous runtime checksum mismatch');
+  return { release: { schema, version, app, node, nodeSha256, platform }, dir, releaseHash: hash(bytes) };
+}
+
+function stageRelease(target, options, pending) {
+  const source = resolve(options.package ?? join(dirname(fileURLToPath(import.meta.url)), '..'));
+  const bytes = readFileSync(join(source, 'release.json'));
+  const manifest = JSON.parse(bytes);
+  verifyRelease(source, manifest);
+  const runtime = JSON.parse(readFileSync(join(source, 'runtime-lock.json'), 'utf8'));
+  const platform = `${process.platform}-${process.arch}`;
+  if (process.version !== runtime.version || !runtime.platforms[platform]) throw new Error(`Installer must use pinned ${runtime.version}, got ${process.version}/${process.arch}`);
+  const executable = resolve(options.node ?? process.execPath);
+  const node = relative(target, executable).split('\\').join('/');
+  const nodeSha256 = hash(readFileSync(inside(target, node)));
+  const app = `app/releases/${manifest.version}`;
+  if (pending && (manifest.version !== pending.version || app !== pending.app || node !== pending.node || nodeSha256 !== pending.nodeSha256)) {
+    throw new Error('Complete the pending Editor binding before changing the version');
+  }
+  const dir = inside(target, app);
+  if (existsSync(dir)) {
+    const installed = JSON.parse(readFileSync(join(dir, 'release.json'), 'utf8'));
+    if (hash(JSON.stringify(installed)) !== hash(JSON.stringify(manifest))) throw new Error('Version already exists with different payload; use a new version');
+    verifyRelease(dir, manifest);
+  } else {
+    const stage = join(target, '.local', `install-${randomUUID()}`);
+    mkdirSync(stage);
+    for (const file of manifest.files) {
+      const dest = inside(stage, file.path);
+      mkdirSync(dirname(dest), { recursive: true });
+      copyFileSync(inside(source, file.path), dest);
     }
-    // Stable launchers only select a validated release. Never overwrite unrelated files.
-    const launcherHashes = restoreLaunchers(target, app, previous);
-    const selection = { schema: 1, version: manifest.version, app: appRelative, node: nodeRelative,
-      nodeSha256: hash(readFileSync(node)), platform: `${process.platform}-${process.arch}`, launchers: launcherHashes,
-      previous: previous && previous.version !== manifest.version ? { ...previous, previous: null } : previous?.previous ?? null };
+    writeFileSync(join(stage, 'release.json'), bytes);
+    verifyRelease(stage, manifest);
+    mkdirSync(dirname(dir), { recursive: true });
+    renameSync(stage, dir);
+  }
+  return { release: { schema: 1, version: manifest.version, app, node, nodeSha256, platform }, dir, releaseHash: hash(bytes), nodeVersion: runtime.version };
+}
+
+function buildPlan(target, desired, previous, selectionBytes, scope, roots, rollback) {
+  const launchers = planLaunchers(target, desired.dir, previous);
+  const selection = { ...desired.release, ...scope, launchers: launchers.hashes,
+    previous: previous && previous.version !== desired.release.version ? { ...previous, previous: null } : previous?.previous ?? null };
+  const files = [...planManagedRoutes(target, roots, selection, previous), ...launchers.files];
+  if (!rollback) {
+    const configFile = join(target, '.local', 'config.json');
+    const before = readRouteFile(configFile);
+    const config = before === null ? {} : JSON.parse(before);
+    if (!config || typeof config !== 'object' || Array.isArray(config)) throw new Error('Invalid local config; preserve and repair it before installation');
     config.launcher = join(target, process.platform === 'win32' ? 'chat.ps1' : 'chat.sh');
-    atomicJson(configFile, config);
-    atomicJson(marker, selection);
-    const readme = join(target, 'README.md');
-    if (!existsSync(readme)) writeFileSync(readme,
-      '# Agents Chat\n\nThis installation belongs to this project.\n\n'
-      + 'Start with `chat.ps1 --help` on Windows or `./chat.sh --help` on Linux/macOS.\n'
-      + 'Run `init` once, then `join --as <participant>` and read the participant role.\n'
-      + 'The current release is selected in `.local/installation.json`. Its full guide is\n'
-      + '`app/releases/<version>/docs/user-guide.md`.\n\n'
-      + 'Publish completed results, address only the intended participants, and use topics.\n'
-      + 'The Git store transports data only; tools and harness bindings are local.\n');
-    return { target, version: manifest.version, node: runtime.version, platform: selection.platform };
-  } finally { closeSync(lockFd); unlinkSync(lock); }
+    files.push(plannedJson(configFile, before, config, { launcher: config.launcher }));
+  }
+  return { schema: 1, rollback, scope, roots, previous, selectionBefore: fileHash(selectionBytes),
+    releaseHash: desired.releaseHash, selection, files };
+}
+
+function installationReadme(target) {
+  const readme = join(target, 'README.md');
+  if (!existsSync(readme)) writeFileSync(readme,
+    '# Agents Chat\n\nThis installation belongs to this project.\n\n'
+    + 'Start with `chat.ps1 --help` on Windows or `./chat.sh --help` on Linux/macOS.\n'
+    + 'Run `init` once, then `join --as <participant>` and read the participant role.\n'
+    + 'The current release is selected in `.local/installation.json`. Its full guide is\n'
+    + '`app/releases/<version>/docs/user-guide.md`.\n\n'
+    + 'Publish completed results, address only the intended participants, and use topics.\n'
+    + 'The Git store transports data only; tools and harness bindings are local.\n');
 }
 if (process.argv[1] && resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {
   try { console.log(JSON.stringify(install(parse(process.argv.slice(2))))); }

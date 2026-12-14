@@ -12,6 +12,7 @@ import { createMachineRegistry } from '../../src/editor/machines/registry.mjs';
 import { createTelegramTransport } from '../../src/editor/machines/telegram-transport.mjs';
 import { encodeControl, decodeControl, encodeFrame, encodeRecord, decodeRecord, peekFrame, toText, FRAME_MAX } from '../../src/editor/machines/wire.mjs';
 import { createFakeTelegram, until, OWNER } from './machines-fake-telegram.mjs';
+import { programError } from '../../src/editor/layout.mjs';
 
 const BOTS = { win: { id: 810001, username: 'win_machine_bot' }, mac: { id: 810002, username: 'mac_machine_bot' }, rogue: { id: 810003, username: 'rogue_machine_bot' } };
 const fast = { groupIntervalMs: 10, privateIntervalMs: 10, retryMs: 10, maxRetryMs: 40 };
@@ -236,6 +237,24 @@ test('at most 20 frames wait per neighbour and they are handed over in order', a
   await transport.settled();
   assert.deepEqual(seen, ids.slice(0, 20));
   transport.onStop();
+});
+
+test('a handler failure keeps its descriptor only while the cut reason is whole; a foreign reason stays literal', async () => {
+  const failures = [programError('errors.machines.notReady'), programError('errors.machines.frameRejected', { detail: 'x'.repeat(300) }),
+    Object.assign(new Error('EPERM: provider words'), { i18n: undefined })];
+  const problems = [];
+  let index = 0;
+  const transport = createTelegramTransport({ knownBot: () => 'pair-1', onProblem: p => problems.push(p), async onFrame() { throw failures[index++]; } });
+  const api = stubApi();
+  transport.onReady({ api, bot: { id: 9 } });
+  for (let i = 0; i < 3; i++) transport.handleUpdate(botMessage(1, { text: toText(someFrame()) }), { api });
+  await transport.settled();
+  transport.onStop();
+  assert.deepEqual(problems.map(p => [p.code, p.detail.length <= 200, p.detailI18n?.key ?? null]), [
+    ['handler', true, 'errors.machines.notReady'], ['handler', true, null], ['handler', true, null]]);
+  assert.equal(problems[0].detail, failures[0].message);
+  assert.equal(problems[1].detail, failures[1].message.slice(0, 200), 'the cut canonical text, without a translation that would restore it');
+  assert.equal(problems[2].detail, 'EPERM: provider words');
 });
 
 test('one document downloads at a time, and its declared size and name must match the frame', async () => {

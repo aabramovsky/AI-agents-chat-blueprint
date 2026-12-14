@@ -73,6 +73,10 @@ test('two independent Managers pair, link old chats, exchange stored records and
   await until(() => a.service.status().operations.find(o => o.operationId === catalog.operationId)?.state === 'done', 'project binding in catalog');
   assert.deepEqual(a.service.status().operations.find(o => o.operationId === catalog.operationId).result.projectBindings,
     [{ projectId: b.project.id, remoteProjectId: a.project.id }]);
+  const remoteModes = a.service.status().operations.find(o => o.operationId === catalog.operationId).result.providers.find(p => p.id === 'fake').permissionOptions;
+  assert.deepEqual(remoteModes.map(option => Object.keys(option)), remoteModes.map(() => ['value', 'label', 'legacy', 'disabled', 'reason']),
+    'a neighbour reads the permission modes in their former form, without catalog keys of this installation');
+  assert.equal(remoteModes.find(option => option.value === 'full').label, 'Полный доступ');
   await a.service.execute('bridge.link', { pairId, chatId: a.chat.id, remoteChatId: b.chat.id });
   await until(() => [a, b].every(m => m.service.status().links[0]?.state === 'active'), 'activation');
   const ctxA = openChat(a.manager.chat(a.chat.id).store), ctxB = openChat(b.manager.chat(b.chat.id).store);

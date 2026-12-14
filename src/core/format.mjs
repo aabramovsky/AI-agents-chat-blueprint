@@ -1,6 +1,6 @@
 // Message format: tolerant reading of versions 1-3, strict writing of version 3
 // (specification, section 3). Parsing never throws on any input.
-import { PARTICIPANT_RE, ATTACHMENT_NAME_RE, threadProblem } from './ids.mjs';
+import { isReadableId, PARTICIPANT_RE, ATTACHMENT_NAME_RE, threadProblem } from './ids.mjs';
 
 export const SCHEMA_VERSION = 3;
 export const MAX_MESSAGE_BYTES = 262144;
@@ -9,7 +9,22 @@ export const STATUSES = ['in-progress', 'blocked', 'closed', 'cancelled'];
 const NON_ANSWER_STATUSES = new Set(['in-progress', 'blocked']);
 const CLOSING_STATUSES = new Set(['closed', 'cancelled']);
 const HEADER_ORDER = ['schema-version', 'created-at', 'from', 'to', 'thread', 'type', 'needs-reply', 'status',
-  'urgent', 'in-reply-to', 'closes', 'supersedes', 'participant', 'display-name', 'attachments'];
+  'urgent', 'in-reply-to', 'closes', 'supersedes', 'participant', 'display-name', 'attachments', 'task-id', 'task-from', 'task-stage'];
+
+export const TASK_STAGES = ['work','review','fix','recheck','requirements','escalation'];
+export function validTaskFields(f) {
+  const { taskId, taskFrom, taskStage } = f;
+  if (taskId == null && taskFrom == null && taskStage == null) return true;
+  return f.type !== 'participant' &&
+    (taskId == null || !f.inReplyTo && !f.supersedes && typeof taskId === 'string' && /^[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}$/.test(taskId)) &&
+    (taskStage == null || TASK_STAGES.includes(taskStage)) &&
+    (taskFrom == null || typeof taskFrom === 'string' && taskFrom.length <= 255 &&
+      !/[\x00-\x1f]/.test(taskFrom) && isReadableId(taskFrom) && !taskId && !f.inReplyTo && !f.supersedes);
+}
+export function isAssignment(f) {
+  return !f.inReplyTo && !f.supersedes && !f.taskFrom && f.to.length > 0 &&
+    (f.type === 'review-request' || f.type === 'question' && f.needsReply || !!f.taskStage);
+}
 
 const diag = (level, code, message) => ({ level, code, message });
 
@@ -99,6 +114,13 @@ export function parseMessage(input) {
     catch { fields.displayName = get('display-name'); }
     if (typeof fields.displayName !== 'string') fields.displayName = null;
   }
+  if (version === 3 && ['task-id','task-stage','task-from'].some(k => Object.hasOwn(raw, k))) {
+    const task = {};
+    for (const [name, key] of [['task-id','taskId'],['task-stage','taskStage'],['task-from','taskFrom']])
+      if (Object.hasOwn(raw, name)) task[key] = get(name);
+    if (validTaskFields({ ...fields, ...task })) Object.assign(fields, task);
+    else diagnostics.push(diag('warn', 'bad-task', 'invalid task metadata'));
+  }
   const attachments = get('attachments');
   if (attachments) {
     for (const item of splitList(attachments, false)) {
@@ -162,6 +184,7 @@ export function validateNew(fields, body, { roster } = {}) {
   for (const key of ['createdAt', 'thread', 'from']) {
     if (/[\r\n]/.test(String(fields[key] ?? ''))) errors.push(`${key}: line breaks are not allowed`);
   }
+  if (!validTaskFields(fields)) errors.push('invalid task metadata');
   if (Buffer.byteLength(buildMessage(fields, body), 'utf8') > MAX_MESSAGE_BYTES) errors.push(`message is larger than ${MAX_MESSAGE_BYTES} bytes`);
   return errors;
 }
@@ -183,14 +206,19 @@ export function buildMessage(fields, body) {
     supersedes: fields.supersedes || undefined,
     participant: fields.participant || undefined,
     'display-name': fields.displayName === null || fields.displayName === undefined ? undefined : JSON.stringify(fields.displayName),
+    'task-id': fields.taskId, 'task-from': fields.taskFrom, 'task-stage': fields.taskStage,
     attachments: fields.attachments?.length ? fields.attachments.map(a => `${a.name}:${a.sha256}`).join(', ') : undefined,
   };
   const lines = ['---'];
   for (const key of HEADER_ORDER) if (header[key] !== undefined && header[key] !== null) lines.push(`${key}: ${header[key]}`);
   lines.push('---');
+  return lines.join('\n') + '\n' + canonicalBody(body);
+}
+
+export function canonicalBody(body) {
   let text = String(body ?? '').replace(/\r\n/g, '\n').replace(/^﻿/, '');
   if (!text.endsWith('\n')) text += '\n';
-  return `${lines.join('\n')}\n${text}`;
+  return text;
 }
 
 /** Local time with offset, e.g. 2026-11-28T17:30:00+03:00. */

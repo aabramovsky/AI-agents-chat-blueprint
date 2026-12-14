@@ -2,6 +2,7 @@ import { resolve } from "node:path";
 import { pathToFileURL } from "node:url";
 import { startServer, findHost } from "./server.mjs";
 import { prepareHome } from "./layout.mjs";
+import { editorInstallation } from './installation-context.mjs';
 import { createTelegramService } from './telegram/service.mjs';
 
 export function parseHostArgs(args) {
@@ -26,6 +27,9 @@ export function parseHostArgs(args) {
 }
 
 export async function runHost(options) {
+  const application = process.env.ACHAT_APPLICATION;
+  editorInstallation(application, options.home);
+  delete process.env.ACHAT_APPLICATION;
   prepareHome(options.home);
   const existing = await findHost(options.home);
   if (existing) {
@@ -35,7 +39,7 @@ export async function runHost(options) {
     return null;
   }
   const { openManager } = await import("./manager.mjs");
-  const manager = await openManager({ home: resolve(options.home) });
+  const manager = await openManager({ home: resolve(options.home), application });
   let app;
   let telegramService;
   try {

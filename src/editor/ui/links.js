@@ -1,4 +1,5 @@
-// A deliberately small link parser. Everything else stays literal text, never HTML.
+// Both plain and formatted messages use the same link policy. The Markdown
+// renderer also needs to distinguish code and opaque spans from normal prose.
 const drive = /^(?:\/)?[a-z]:[\\/]/i;
 const scheme = /^[a-z][a-z\d+.-]*:/i;
 export function classifyLink(value, { explicit = false, code = false } = {}) {
@@ -52,35 +53,47 @@ function markdownAt(text, start) {
 function trimBare(value) {
   value = value.replace(/[.,;:!?]+$/, "");
   for (const [open, close] of [["(", ")"], ["[", "]"], ["{", "}"]]) {
-    while (value.endsWith(close) && value.split(close).length > value.split(open).length)
+    if (!value.endsWith(close)) continue;
+    let extra = value.split(close).length - value.split(open).length;
+    while (extra-- > 0 && value.endsWith(close))
       value = value.slice(0, -1);
   }
   return value;
 }
 
-export function parseLinks(text) {
+export function parseLinks(text, { markdown = false } = {}) {
   text = String(text ?? "");
-  const parts = [], lastMarkdown = text.lastIndexOf("](");
+  const parts = [], lastMarkdown = text.lastIndexOf("]("), lastAngle = text.lastIndexOf(">");
   let literal = "", i = 0;
   const flush = () => { if (literal) parts.push({ type: "text", text: literal }); literal = ""; };
+  const protect = (raw, type = "literal") => {
+    if (!markdown) { literal += raw; return; }
+    flush(); parts.push({ type, text: raw });
+  };
   const emit = (label, target, raw, explicit = false, code = false) => {
     const link = classifyLink(target, { explicit, code });
-    if (!link) { literal += raw; return; }
+    if (!link) { protect(raw); return; }
     flush(); parts.push({ type: "link", label, ...link });
   };
   while (i < text.length) {
+    if (markdown && text[i] === "\\" && "`*_~#|>[]!+-".includes(text[i + 1])) {
+      protect(text[i + 1]); i += 2; continue;
+    }
     // Fenced code is never autolinked. Preserve it, including an unfinished stream.
     if ((i === 0 || text[i - 1] === "\n") && /^(?:`{3,}|~{3,})/.test(text.slice(i))) {
       const fence = text.slice(i).match(/^(?:`{3,}|~{3,})/)[0];
       const end = text.indexOf("\n" + fence, i + fence.length);
       const stop = end < 0 ? text.length : end + 1 + fence.length;
-      literal += text.slice(i, stop); i = stop; continue;
+      protect(text.slice(i, stop)); i = stop; continue;
     }
     if (text[i] === "`") {
       const ticks = text.slice(i).match(/^`+/)[0], end = text.indexOf(ticks, i + ticks.length);
-      if (end < 0) { literal += text.slice(i); break; }
+      if (end < 0) { protect(text.slice(i)); break; }
       const value = text.slice(i + ticks.length, end);
-      emit(value, value, text.slice(i, end + ticks.length), false, true);
+      const link = classifyLink(value, { code: true });
+      if (link) { flush(); parts.push({ type: "link", label: value, ...link }); }
+      else if (markdown) protect(value, "code");
+      else literal += text.slice(i, end + ticks.length);
       i = end + ticks.length; continue;
     }
     const image = text[i] === "!" && text[i + 1] === "[";
@@ -88,23 +101,26 @@ export function parseLinks(text) {
       const found = markdownAt(text, i + Number(image));
       if (found) {
         const raw = text.slice(i, found.end);
-        if (image || found.invalid) literal += raw;
+        if (image || found.invalid) protect(raw);
         else emit(found.label, found.target, raw, true);
         i = found.end; continue;
       }
     }
-    if (text[i] === "<") {
+    if (text[i] === "<" && i < lastAngle) {
       const end = text.indexOf(">", i + 1);
       if (end >= 0) {
         const value = text.slice(i + 1, end);
         emit(value, value, text.slice(i, end + 1)); i = end + 1; continue;
       }
     }
-    const boundary = i === 0 || /[\s([{«]/.test(text[i - 1]);
-    const sourcePath = boundary && /^(?:[\p{L}\p{N}_.-]+[\\/])+[\p{L}\p{N}_.-]+\.[\p{L}\p{N}.-]+:\d+/u.test(text.slice(i));
+    const wrapper = markdown && /[*_~]/.test(text[i - 1]) &&
+      text.slice(Math.max(0, i - 4), i).match(/(?:^|[\s([{«])(\*{1,3}|_{1,3}|~~)$/)?.[1];
+    const boundary = i === 0 || /[\s([{«]/.test(text[i - 1]) || wrapper;
+    const sourcePath = boundary && /^(?:[\p{L}\p{N}_.-]+[\\/])+[\p{L}\p{N}_.-]+\.[\p{L}\p{N}-]+:\d+/u.test(text.slice(i));
     if (boundary && (sourcePath || /^(?:https?:\/\/|www\.|file:\/\/|[a-z]:[\\/]|\\\\|\.\.?[\\/])/i.test(text.slice(i)))) {
       const candidate = text.slice(i).match(/^[^\s<>"'`»]+/)[0];
-      const value = trimBare(candidate);
+      let value = trimBare(candidate);
+      if (wrapper && value.endsWith(wrapper)) value = value.slice(0, -wrapper.length);
       if (value) { emit(value, value, value, false, sourcePath); i += value.length; continue; }
     }
     literal += text[i++];

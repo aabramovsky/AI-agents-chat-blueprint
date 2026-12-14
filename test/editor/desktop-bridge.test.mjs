@@ -1,6 +1,12 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import { revealInDesktop, readClipboardInDesktop, filePathsInDesktop, pickFolderInDesktop } from "../../src/editor/ui/desktop.js";
+import { useCatalogs, setLanguage } from "../../src/editor/ui/i18n.js";
+import { catalogs } from "../../src/i18n/node.mjs";
+
+// The window renders its messages from the catalogs; these checks read the Russian texts.
+useCatalogs(catalogs);
+setLanguage("ru");
 
 function bridge() {
   const listeners = new Set(), sent = [];

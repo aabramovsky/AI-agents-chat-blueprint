@@ -1,22 +1,17 @@
 // Local state of one installation (specification, section 7). Lives in <chat-root>/.local and is
 // never transported. Every change is atomic (write to a temporary file, then rename) and serialized
 // by a short lock that is never held across network operations or waiting.
-import { existsSync, mkdirSync, readFileSync, writeFileSync, renameSync, rmSync, readdirSync, statSync } from 'node:fs';
-import { randomBytes } from 'node:crypto';
-import os from 'node:os';
+import { mkdtempSync, existsSync, mkdirSync, readFileSync, readdirSync, renameSync, rmSync, writeFileSync } from 'node:fs';
 import path from 'node:path';
+import { createHash } from 'node:crypto';
+import { writeAtomic } from './atomic-file.mjs';
+import { acquireOwnedLock } from './owned-lock.mjs';
+import { inspectParticipant, repairParticipant, writeParticipant } from './participant-checkpoint.mjs';
 
 const LOCK_WAIT_MS = 15000;
-const LOCK_ABANDONED_MS = 10 * 60 * 1000;
-const sleep = ms => Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, ms);
 
 export class StateError extends Error {
   constructor(message, kind) { super(message); this.kind = kind; }
-}
-
-function processAlive(pid) {
-  if (!Number.isInteger(pid) || pid <= 0) return true;
-  try { process.kill(pid, 0); return true; } catch (error) { return error.code !== 'ESRCH'; }
 }
 
 export class State {
@@ -39,39 +34,22 @@ export class State {
     }
   }
 
-  writeJson(file, value) {
+  writeJson(file, value, { durable = true } = {}) {
     mkdirSync(path.dirname(file), { recursive: true });
-    const temporary = `${file}.${process.pid}.${randomBytes(4).toString('hex')}.tmp`;
-    writeFileSync(temporary, `${JSON.stringify(value, null, 2)}\n`);
-    renameSync(temporary, file);
+    writeAtomic(file, `${JSON.stringify(value, null, 2)}\n`, { durable });
+  }
+
+  acquireLock(name = 'lock.d', { waitMs = LOCK_WAIT_MS } = {}) {
+    if (!['lock.d', 'bridge-import.d'].includes(name)) throw new StateError('invalid lock name', 'invalid');
+    mkdirSync(this.stateDir, { recursive: true });
+    return acquireOwnedLock(path.join(this.stateDir, name), { waitMs,
+      busy: () => new StateError('local state is busy or its lock owner requires offline inspection', 'busy') });
   }
 
   /** The ordinary state lock is for short file work; imports use a separate queue. */
   withLock(fn, name = 'lock.d') {
-    if (!['lock.d', 'bridge-import.d'].includes(name)) throw new StateError('invalid lock name', 'invalid');
-    const lock = path.join(this.stateDir, name);
-    const owner = path.join(lock, 'owner.json');
-    mkdirSync(this.stateDir, { recursive: true });
-    const started = Date.now();
-    for (;;) {
-      try {
-        mkdirSync(lock);
-        writeFileSync(owner, JSON.stringify({ pid: process.pid, host: os.hostname(), at: Date.now() }));
-        break;
-      } catch (error) {
-        if (error.code !== 'EEXIST' && error.code !== 'EPERM') throw error;
-      }
-      // Remove a lock only when its owner is provably gone; never a live one.
-      let info = null;
-      try { info = JSON.parse(readFileSync(owner, 'utf8')); } catch { /* being created or removed right now */ }
-      let abandoned = false;
-      if (info) abandoned = (info.host === os.hostname() && !processAlive(info.pid)) || Date.now() - info.at > LOCK_ABANDONED_MS;
-      else { try { abandoned = Date.now() - statSync(lock).mtimeMs > LOCK_ABANDONED_MS; } catch { /* gone */ } }
-      if (abandoned) { rmSync(lock, { recursive: true, force: true }); continue; }
-      if (Date.now() - started > LOCK_WAIT_MS) throw new StateError('local state is busy', 'busy');
-      sleep(15 + Math.floor(Math.random() * 30));
-    }
-    try { return fn(); } finally { rmSync(lock, { recursive: true, force: true }); }
+    const held = this.acquireLock(name);
+    try { return fn(); } finally { held.release(); }
   }
 
   // Configuration of this machine.
@@ -84,17 +62,32 @@ export class State {
     if (typeof id !== 'string' || !/^[a-z0-9][a-z0-9-]{0,31}$/.test(id)) throw new StateError('a local participant id is required', 'invalid');
     return path.join(this.stateDir, 'participants', `${id}.json`);
   }
-  participant(id) { return this.readJson(this.participantPath(id), null); }
+  participant(id) {
+    const file = this.participantPath(id);
+    try {
+      const found = inspectParticipant(file, id);
+      return found.repair ? this.withLock(() => repairParticipant(file, id)) : found.value;
+    } catch (error) {
+      if (error instanceof StateError && error.kind === 'busy') throw error;
+      throw new StateError(`unreadable state file ${file}: ${error.message}`, 'corrupt');
+    }
+  }
   updateParticipant(id, fn) {
     return this.withLock(() => {
-      const current = this.participant(id);
+      const file = this.participantPath(id);
+      let current;
+      try { current = repairParticipant(file, id); }
+      catch (error) { throw new StateError(`unreadable state file ${file}: ${error.message}`, 'corrupt'); }
       const next = fn(current);
-      if (next) this.writeJson(this.participantPath(id), next);
+      if (next) writeParticipant(file, id, next);
       return next;
     });
   }
   participants() {
-    try { return readdirSync(path.join(this.stateDir, 'participants')).filter(f => f.endsWith('.json')).map(f => f.slice(0, -5)); } catch { return []; }
+    try {
+      return [...new Set(readdirSync(path.join(this.stateDir, 'participants'))
+        .map(f => /^([a-z0-9][a-z0-9-]{0,31})\.json(?:\.checkpoint)?$/.exec(f)?.[1]).filter(Boolean))];
+    } catch { return []; }
   }
 
   // Batches.
@@ -116,21 +109,40 @@ export class State {
 
   // Outgoing drafts: the exact bytes of a message, kept until it is in the store.
   outgoingDir(id) { return path.join(this.stateDir, 'outgoing', id.replace(/\.md$/, '')); }
-  saveOutgoing(id, bytes, attachments, bridgeRevision = null) {
-    const dir = this.outgoingDir(id);
-    mkdirSync(path.join(dir, 'attachments'), { recursive: true });
-    for (const a of attachments) writeFileSync(path.join(dir, 'attachments', a.name), a.bytes);
-    this.writeJson(path.join(dir, 'identity.json'), { bridgeRevision });
-    const temporary = path.join(dir, 'message.tmp');
-    writeFileSync(temporary, bytes);
-    renameSync(temporary, path.join(dir, 'message.md'));   // the draft exists once this rename is done
+  withOutgoing(id, fn) {
+    const held = acquireOwnedLock(path.join(this.stateDir, createHash('sha256').update(id).digest('hex').slice(0,24) + '.lock'), { waitMs: LOCK_WAIT_MS,
+      busy: () => new StateError('outgoing message is busy', 'busy') });
+    try { return fn(); } finally {
+      const result = held.release();
+      if (!result.released) throw result.error;
+    }
+  }
+  sentPath(id) { return path.join(this.stateDir, 'sent', id + '.json'); }
+  saveOutgoing(id, bytes, attachments, bridgeRevision = null, intent) {
+    const dir = mkdtempSync(path.join(this.stateDir, '.draft-'));
+    try {
+      mkdirSync(path.join(dir, 'attachments'));
+      for (const a of attachments) writeFileSync(path.join(dir, 'attachments', a.name), a.bytes, { flag: 'wx' });
+      this.writeJson(path.join(dir, 'identity.json'), { bridgeRevision, intent });
+      writeFileSync(path.join(dir, 'message.md'), bytes);
+      if (existsSync(this.outgoingDir(id))) throw new StateError('draft already exists', 'busy');
+      renameSync(dir, this.outgoingDir(id));
+    } catch (error) {
+      rmSync(dir, { recursive: true, force: true });
+      throw error;
+    }
   }
   outgoing(id) {
     const dir = this.outgoingDir(id);
     if (!existsSync(path.join(dir, 'message.md'))) return null;
     let names = [];
     try { names = readdirSync(path.join(dir, 'attachments')); } catch { /* none */ }
-    return { id, bytes: readFileSync(path.join(dir, 'message.md')), bridgeRevision: this.readJson(path.join(dir, 'identity.json'))?.bridgeRevision ?? null,
+    // Pre-bridge drafts had no file. Later legacy drafts had only bridgeRevision.
+    // Preserve an explicit null intent for the same integrity check as any other value.
+    const meta = this.readJson(path.join(dir, 'identity.json'), { bridgeRevision: null });
+    if (!meta || (meta.bridgeRevision !== null && typeof meta.bridgeRevision !== 'string'))
+      throw new StateError('invalid draft identity: ' + id, 'corrupt');
+    return { id, bytes: readFileSync(path.join(dir, 'message.md')), bridgeRevision: meta.bridgeRevision, intent: meta.intent,
       attachments: names.map(name => ({ name, bytes: readFileSync(path.join(dir, 'attachments', name)) })) };
   }
   dropOutgoing(id) { rmSync(this.outgoingDir(id), { recursive: true, force: true }); }
@@ -142,11 +154,11 @@ export class State {
   }
 
   // Cache of parsed headers keyed by blob id. Derived data: deleting it changes nothing.
-  cachePath() { return path.join(this.localDir, 'cache', 'headers.json'); }
+  cachePath() { return path.join(this.localDir, 'cache', 'headers-v2.json'); }
   loadCache() {
     try { return new Map(Object.entries(JSON.parse(readFileSync(this.cachePath(), 'utf8')))); } catch { return new Map(); }
   }
   saveCache(map) {
-    try { this.writeJson(this.cachePath(), Object.fromEntries(map)); } catch { /* a cache may fail silently */ }
+    try { this.writeJson(this.cachePath(), Object.fromEntries(map), { durable: false }); } catch { /* a cache may fail silently */ }
   }
 }

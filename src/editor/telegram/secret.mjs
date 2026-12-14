@@ -12,7 +12,7 @@
 //   await secrets.clear()   → forgets the stored one
 import { spawn } from 'node:child_process';
 import { existsSync, rmSync } from 'node:fs';
-import { EditorError, readJsonFile, writeJsonFile } from '../layout.mjs';
+import { editorError, readJsonFile, writeJsonFile } from '../layout.mjs';
 
 export const TOKEN_ENV = 'ACHAT_TELEGRAM_BOT_TOKEN';
 
@@ -35,11 +35,11 @@ function dpapi(operation, input) {
     let out = '';
     const timer = setTimeout(() => child.kill(), 20000);
     child.stdout.setEncoding('utf8').on('data', chunk => { out += chunk; });
-    child.on('error', () => { clearTimeout(timer); reject(new EditorError('unsupported', 'Защищённое хранилище Windows недоступно: PowerShell не запустился.')); });
+    child.on('error', () => { clearTimeout(timer); reject(editorError('unsupported', 'errors.telegram.vaultNoPowerShell')); });
     child.on('close', code => {
       clearTimeout(timer);
       if (code === 0 && out) resolve(out);
-      else reject(new EditorError('unsupported', 'Защищённое хранилище Windows не выполнило операцию с токеном.'));
+      else reject(editorError('unsupported', 'errors.telegram.vaultFailed'));
     });
     child.stdin.on('error', () => {});
     child.stdin.end(input);
@@ -54,13 +54,13 @@ export function createSecretStore({ file, platform = process.platform, env = pro
     async load() {
       if (stored()) {
         const read = readJsonFile(file);
-        if (read.status !== 'ok' || typeof read.value?.blob !== 'string') throw new EditorError('invalid', 'Файл с токеном бота повреждён; задайте токен заново.');
+        if (read.status !== 'ok' || typeof read.value?.blob !== 'string') throw editorError('invalid', 'errors.telegram.tokenFileDamaged');
         return protect('unprotect', read.value.blob);
       }
       return env[TOKEN_ENV] || null;
     },
     async save(token) {
-      if (!canStore) throw new EditorError('unsupported', `На этой системе токен не сохраняется: задайте переменную окружения ${TOKEN_ENV}.`);
+      if (!canStore) throw editorError('unsupported', 'errors.telegram.tokenNotStored', { name: TOKEN_ENV });
       writeJsonFile(file, { v: 1, kind: 'dpapi', blob: await protect('protect', token) });
     },
     async clear() { rmSync(file, { force: true }); },

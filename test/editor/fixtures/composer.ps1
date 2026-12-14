@@ -26,6 +26,8 @@ $app = [IO.File]::ReadAllText((Join-Path $Root 'src\editor\ui\app.js'))
 function Get-Source($from, $to) { $a = $app.IndexOf($from); $b = $app.IndexOf($to, $a); if ($a -lt 0 -or $b -lt 0) { throw "not found: $from" }; $app.Substring($a, $b - $a) }
 $elSource = Get-Source 'function el(tag' 'function button('
 $retainSource = Get-Source 'function retainComposer(' 'function renderMain('
+$resizeSource = [IO.File]::ReadAllText((Join-Path $Root 'src\editor\ui\composer-resize.js')).Replace('export function ', 'function ')
+$css = [IO.File]::ReadAllText((Join-Path $Root 'src\editor\ui\style.css'))
 
 $test = @'
 const sleep = ms => new Promise(r => setTimeout(r, ms));
@@ -39,10 +41,10 @@ function render(mode, text, disabled) {
     el('span', { class: 'permission-status' }, 'reported ' + mode));
   let textarea = el('textarea', { id: 'message-input', rows: 2, value: text });
   textarea.readOnly = disabled;
-  const composer = el('div', { class: 'composer-area' }, bar,
+  const composer = el('div', { class: 'composer-area' }, el('div', { class: 'composer-resize', role: 'separator' }), bar,
     el('div', { class: 'composer' }, el('div', { class: 'attachment-list' }), textarea, el('div', { class: 'composer-footer' })),
     el('div', { class: 'composer-hint' }));
-  let session = el('section', { class: 'session' }, el('div', { id: 'transcript' }));
+  let session = el('section', { class: 'session' }, el('div', { id: 'transcript', class: 'transcript' }));
   composer.bindInput = node => { textarea = node; };
   session.bindSession = node => { session = node; };
   session.append(composer); next.append(el('div', { class: 'topbar' }), session);
@@ -56,16 +58,34 @@ const active = () => document.activeElement?.id || document.activeElement?.tagNa
   try {
     const main = document.getElementById('main');
     main.replaceChildren(...render('auto', '', false).childNodes);
+    const resize = createComposerResize({ main, label: key => key });
+    const reconcile = (...args) => {
+      const retained = retainComposer(main, render(...args));
+      resize.mount();
+      return retained;
+    };
+    resize.mount();
     out.firstRender = shown();
-    out.retained = retainComposer(main, render('auto', '', false));
+    const divider = main.querySelector('.composer-resize');
+    const oldTranscript = main.querySelector('.transcript');
+    const initialMaximum = divider.getAttribute('aria-valuemax');
+    out.retained = reconcile('auto', '', false);
+    out.transcriptReplaced = !oldTranscript.isConnected && main.querySelector('.transcript') !== oldTranscript;
+    out.sameMaximum = divider.getAttribute('aria-valuemax') === initialMaximum;
+    divider.dispatchEvent(new KeyboardEvent('keydown', { key: 'End' }));
+    out.maximumFits = main.scrollHeight === main.clientHeight
+      && main.querySelector('.transcript').getBoundingClientRect().height >= 150
+      && main.querySelector('.composer-hint').getBoundingClientRect().bottom <= main.getBoundingClientRect().bottom;
+    divider.dispatchEvent(new KeyboardEvent('keydown', { key: 'Home' }));
+    out.sameDividerNode = main.querySelector('.composer-resize') === divider;
     out.afterSameStateRefresh = shown();
-    retainComposer(main, render('full', '', false));
+    reconcile('full', '', false);
     out.afterProviderChangedMode = shown();
     out.statusText = document.querySelector('.permission-status').textContent;
 
     // Focused list: options must stay, refresh is deferred to blur.
     select().focus(); const before = select().selectedIndex;
-    retainComposer(main, render('edits', '', false));
+    reconcile('edits', '', false);
     out.focusedSelect = { active: active(), selectedIndexBefore: before, ...shown(), blurHandler: typeof select().onblur };
 
     // Undo history of the input across a refresh.
@@ -74,22 +94,22 @@ const active = () => document.activeElement?.id || document.activeElement?.tagNa
     // An inactive off-screen WebView does not dispatch focus events itself.
     select().dispatchEvent(new FocusEvent('blur'));
     out.insertText = document.execCommand('insertText', false, 'abc'); if (!out.insertText) input.value = 'abc';
-    retainComposer(main, render('auto', input.value, false));
+    reconcile('auto', input.value, false);
     out.sameInputNode = document.getElementById('message-input') === input;
     out.undo = document.execCommand('undo'); out.valueAfterUndo = input.value;
 
     // Sending uses readOnly while the request is pending; focus and the draft stay.
     input.value = 'next message'; input.focus();
-    retainComposer(main, render('auto', 'next message', true));
+    reconcile('auto', 'next message', true);
     await sleep(250); out.activeWhileSending = active(); out.readOnlyWhileSending = input.readOnly;
-    retainComposer(main, render('auto', '', false));
+    reconcile('auto', '', false);
     await sleep(100); out.activeAfterSending = active(); out.valueAfterSending = input.value; out.readOnlyAfterSending = input.readOnly; out.refreshedOnBlur = refreshed;
     out.documentHasFocus = document.hasFocus();
   } catch (error) { out.error = String(error && error.stack || error); }
   window.__result = JSON.stringify(out); document.title = 'done';
 })();
 '@
-$html = "<!doctype html><meta charset=`"utf-8`"><title>probe</title><div id=`"main`"></div><script>`n$elSource`n$retainSource`n$test`n</script>"
+$html = "<!doctype html><meta charset=`"utf-8`"><title>probe</title><style>$css</style><div id=`"main`" class=`"main-pane`" style=`"height:100vh`"></div><script>`n$elSource`n$retainSource`n$resizeSource`n$test`n</script>"
 
 $form = New-Object Windows.Forms.Form
 $form.ShowInTaskbar = $false; $form.StartPosition = 'Manual'; $form.FormBorderStyle = 'None'

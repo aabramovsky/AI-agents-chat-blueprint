@@ -1,0 +1,300 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import { readFileSync, writeFileSync } from 'node:fs';
+import { spawnSync } from 'node:child_process';
+import { fileURLToPath } from 'node:url';
+import { join } from 'node:path';
+import { scratch, cleanup } from '../core/helpers.mjs';
+import { prepareDesktop } from '../../src/editor/native/desktop.mjs';
+import { i18nSupport } from './fixtures/ui-i18n.mjs';
+
+test('language switch: English window without Russian labels; draft, attachments, selection, scroll and open forms survive', {
+  skip: process.platform !== 'win32' || process.arch !== 'x64', timeout: 90000,
+}, async t => {
+  const root = fileURLToPath(new URL('../../', import.meta.url)), temp = scratch('achat-language-ui');
+  t.after(() => cleanup(temp));
+  const executable = await prepareDesktop(temp);
+  const read = file => readFileSync(join(root, file), 'utf8');
+  const moduleSource = (file, names) => `const {${names}} = (()=>{${read('src/editor/' + file).replace(/^import .*;\r?\n/gm, '').replace(/\bexport /g, '')}\nreturn {${names}};})();`;
+  const support = i18nSupport('ru') + moduleSource('ui/appearance.js', 'DEFAULT_APPEARANCE,COLOR_PRESETS,FONT_OPTIONS,FONT_MIN,FONT_MAX,normalizeAppearance,appearanceColors,applyAppearance,contrast')
+    + moduleSource('ui/attachments.js', 'AttachmentDrafts,attachmentCaption,previewUrl,setAttachmentKey')
+    + moduleSource('ui/turn-view.js', 'showTurn,turnSections,metrics')
+    + moduleSource('ui/turn-selection.js', 'turnSelection,details')
+    + moduleSource('ui/tasks.js', 'showTasks,tasksChanged,watchTasks')
+    + moduleSource('permissions.mjs', 'canonicalPermission,permissionOptions') + moduleSource('ui/links.js', 'parseLinks');
+  const app = read('src/editor/ui/app.js').replace(/^import .*;\r?\n/gm, '').replace(/boot\(\);\s*$/, '');
+  const checks = `
+(async()=>{
+ const out={checks:[]};
+ function check(value,message){if(!value)throw new Error(message);out.checks.push(message);}
+ const sleep=ms=>new Promise(r=>setTimeout(r,ms));
+ if(!crypto.randomUUID){let n=0;crypto.randomUUID=()=>String(++n).padStart(8,'0')+'-0000-4000-8000-000000000000';}
+ const d=()=>document.querySelector('#editor-dialog');
+ const switchButton=language=>document.querySelector('.language-switch [data-language="'+language+'"]');
+ const settle=async()=>{for(let n=0;n<100&&(languageChanging||modalBusy);n++)await sleep(10);};
+ // What the owner, a model or an older journal wrote stays as written; avatars repeat the first letters of a name.
+ // An owner's project may carry the service group's stored name; the group itself is checked by its own row.
+ const written=['Проект','Чат один','Чат два','Координатор','Привет, команда','Ответ модели на русском','Старое уведомление','заметки.txt','Русский','Управление программой'];
+ const allowed=[...written,...written.map(text=>text.slice(0,2).toUpperCase())];
+ const strip=text=>allowed.reduce((rest,item)=>rest.split(item).join(''),text);
+ const russian=/[А-Яа-яЁё]/;
+ // The host prints the result through the console code page: report leftovers as escapes.
+ const ascii=value=>JSON.stringify(value).replace(/[\\u0080-\\uffff]/g,c=>'\\\\u'+c.charCodeAt(0).toString(16).padStart(4,'0'));
+ const leftovers=root=>{
+  const found=[];const walker=document.createTreeWalker(root,NodeFilter.SHOW_TEXT);
+  while(walker.nextNode()){const node=walker.currentNode;if(node.parentElement.closest('script,style'))continue;const rest=strip(node.textContent);if(russian.test(rest))found.push(rest.trim());}
+  for(const node of root.querySelectorAll('[title],[aria-label],[placeholder]'))for(const name of ['title','aria-label','placeholder']){const value=node.getAttribute(name);if(value!=null&&russian.test(strip(value)))found.push(name+'='+value);}
+  return found;
+ };
+ try{
+ const member={id:'lead',name:'Координатор',provider:'codex',model:'test-model',effort:'high',permissions:'full',coordinator:true,state:'idle'};
+ state={language:'ru',appearance:{...DEFAULT_APPEARANCE},projects:[{id:'p1',name:'Проект',paths:['P:/Work']},{id:'pc',kind:'control',name:'Управление программой',paths:['P:/Control']},{id:'p2',name:'Управление программой',paths:['P:/Own']}],chats:[{id:'c1',projectId:'p1',name:'Чат один',state:'running',agents:[member]},{id:'c2',projectId:'p1',name:'Чат два',state:'stopped',agents:[{...member,state:'stopped'}]},{id:'cc',projectId:'pc',name:'Telegram Control',state:'running',control:true,controlConnected:true,agents:[member]}],providers:[{id:'codex',available:true,models:[{id:'test-model',efforts:['high']}]}]};
+ const storedProjects=JSON.stringify(state.projects);
+ // A neighbour's catalog names its service group in that installation's data; the window names it by its kind.
+ const machineStatus={identity:null,peers:[{pairId:'pair1',state:'ready',role:'issuer',peer:{displayName:'Laptop',address:'laptop'}}],links:[],error:null,
+  operations:[{operationId:'op1',operation:'catalog',pairId:'pair1',state:'done',result:{projects:[{id:'rc',kind:'control',name:'Управление программой'},{id:'rp',name:'Управление программой'}],
+   chats:[{id:'x1',projectId:'rc',name:'Telegram Control',agents:[member]},{id:'x2',projectId:'rp',name:'Чат один',agents:[member]}]}}]};
+ events=[];let seq=0;
+ for(let n=0;n<40;n++){events.push({chatId:'c1',agentId:'lead',seq:++seq,type:'input',data:{text:'Привет, команда'}});events.push({chatId:'c1',agentId:'lead',seq:++seq,type:'text',data:{itemId:'m'+n,done:true,text:'Ответ модели на русском'}});}
+ events.push({chatId:'c1',agentId:'lead',seq:++seq,type:'notice',data:{level:'info',text:'Ход прерван',i18n:{key:'ui.transcript.turnInterrupted',params:{}}}});
+ events.push({chatId:'c1',agentId:'lead',seq:++seq,type:'notice',data:{level:'info',text:'Старое уведомление'}});
+ const requests=[],saved=[];let failLanguage=false,delivery=null;
+ const teamPaths=['/api/chats','/api/chats/c2','/api/chats/c2/agents','/api/chats/cc'];
+ api=async(path,method,body)=>{requests.push({path,method,body});
+  if(path==='/api/settings/language'){await sleep(30);if(failLanguage)throw new Error('disk is read-only');state.language=body.language;return {language:state.language};}
+  if(path==='/api/command'&&body.operation==='machine.status')return JSON.parse(JSON.stringify(machineStatus));
+  if(path==='/api/chats/cc/delivery'&&method==='GET'&&delivery)return JSON.parse(JSON.stringify(delivery));
+  // A saved team form; the answer names an existing chat for the window to select.
+  if(teamPaths.includes(path)&&(method==='POST'||method==='PATCH')){saved.push(JSON.parse(JSON.stringify({path,method,body})));return {chat:{id:path.split('/')[3]||'c2'}};}
+  throw new Error('unexpected '+path);};
+ refresh=async()=>{renderSidebar();renderMain();}; connectEvents=()=>{};
+ remember=()=>{}; // about:blank has no session storage for the selection a saved form remembers
+ selectedProject='p1';selectedChat='c1';selectedAgent='lead';connected=true;localizeChrome();renderSidebar();renderMain();
+ check(switchButton('ru').getAttribute('aria-pressed')==='true'&&switchButton('en').getAttribute('aria-pressed')==='false','Russian is marked as the current language');
+ check(switchButton('ru').closest('.sidebar-bottom'),'the switch is at the bottom of the sidebar');
+ const input=document.querySelector('#message-input');input.value='черновик остаётся';drafts.set('c1/lead','черновик остаётся');input.setSelectionRange(3,8);
+ attachmentDrafts.drafts.set('c1/lead',[{file:{id:'f1',name:'заметки.txt',size:1500,mode:'copy'}}]);renderMain();
+ const log=document.querySelector('#transcript');check(log.scrollHeight>log.clientHeight+200,'the transcript scrolls');
+ log.scrollTop=Math.round((log.scrollHeight-log.clientHeight)/2);const scroll=log.scrollTop;
+ check(log.textContent.includes('Ход прерван'),'Russian notice from its descriptor');
+ const collapse=document.querySelector('#collapse-projects'),expand=document.querySelector('#expand-projects');
+ const visibleChats=()=>[...document.querySelectorAll('.project-group .chat-row')].filter(n=>n.getClientRects().length);
+ const ownerRow=()=>document.querySelector('.project-row.active');
+ check(collapse.title==='Свернуть все'&&expand.title==='Развернуть все'&&visibleChats().length===4,'Russian group actions and initial chat rows');
+ collapse.click();
+ check(!visibleChats().length&&document.querySelectorAll('.project-row[aria-expanded="false"]').length===3,'collapse all hides chats, control and add-chat but keeps all projects');
+ const toggleRow=()=>{
+  for(const [type,detail] of [['click',1],['click',2],['dblclick',2]])
+   ownerRow().dispatchEvent(new MouseEvent(type,{bubbles:true,detail}));
+ };
+ toggleRow();
+ check(visibleChats().length===3&&visibleChats().every(n=>!n.closest('.control-project')),'double-click expands only the chosen group');
+ toggleRow();
+ check(!visibleChats().length&&document.querySelector('#transcript')===log&&document.querySelector('#message-input')===input,'double-click collapses without leaving the chat');
+ switchButton('en').click();
+ check(switchButton('ru').disabled&&switchButton('en').disabled,'the switch waits for the saved setting');
+ check(document.documentElement.lang==='ru','nothing changes before the setting is saved');
+ await settle();
+ check(requests.filter(r=>r.path==='/api/settings/language').length===1&&requests[0].method==='PATCH'&&requests[0].body.language==='en','one PATCH with the chosen language');
+ check(document.documentElement.lang==='en'&&document.title===t('ui.app.title')&&!russian.test(document.title),'page language and title follow the saved setting');
+ check(collapse.title==='Collapse all'&&expand.title==='Expand all'&&!visibleChats().length,'language redraw keeps collapsed groups and translates actions');
+ ownerRow().dispatchEvent(new KeyboardEvent('keydown',{key:'ArrowRight'}));
+ check(visibleChats().length===3,'right arrow expands one project');
+ ownerRow().dispatchEvent(new KeyboardEvent('keydown',{key:'ArrowLeft'}));
+ check(!visibleChats().length,'left arrow collapses one project');
+ expand.click();
+ check(visibleChats().length===4&&document.querySelectorAll('.project-row[aria-expanded="true"]').length===3,'expand all restores control and add-chat');
+ check(switchButton('en').getAttribute('aria-pressed')==='true'&&!switchButton('en').disabled,'English is marked and the switch is usable again');
+ const newLog=document.querySelector('#transcript');
+ check(document.querySelector('#message-input')===input&&input.value==='черновик остаётся'&&input.selectionStart===3&&input.selectionEnd===8,'the same composer keeps the draft and its selection');
+ check(document.querySelector('.attachment-card')?.textContent.includes('заметки.txt'),'the attachment draft stays');
+ check(selectedProject==='p1'&&selectedChat==='c1'&&selectedAgent==='lead','the selected chat and participant stay');
+ check(Math.abs(newLog.scrollTop-scroll)<=1,'the transcript keeps its scroll position');
+ check(newLog.textContent.includes('Turn interrupted')&&newLog.textContent.includes('Старое уведомление')&&newLog.textContent.includes('Ответ модели на русском'),'notices with a descriptor follow the language; stored and model texts stay as written');
+ let found=leftovers(document.body);check(found.length===0,'no Russian labels in the English window: '+ascii(found.slice(0,8)));
+ const shell=document.querySelector('.app-shell');
+ for(const width of [1280,1024,800]){
+  shell.style.width=width+'px';
+  const header=document.querySelector('.topbar').getBoundingClientRect();
+  check([...document.querySelectorAll('.topbar-actions > *')].every(n=>{const r=n.getBoundingClientRect();return r.left>=header.left-1&&r.right<=header.right+1;}),'English header actions fit at '+width);
+  const sidebar=document.querySelector('.sidebar').getBoundingClientRect(),group=document.querySelector('.language-switch');
+  check(group.scrollWidth<=group.clientWidth+1&&[...group.children].every(n=>{const r=n.getBoundingClientRect();return r.width>0&&r.left>=sidebar.left-1&&r.right<=sidebar.right+1;}),'the switch fits in the sidebar at '+width);
+ }
+ shell.style.width='';
+ editChat(null,'p1');found=leftovers(d());check(d().open&&found.length===0,'new team form in English: '+ascii(found.slice(0,8)));d().close();
+ selectedChat=null;renderMain();document.querySelector('.topbar-actions').lastElementChild.click();
+ found=leftovers(d());check(d().open&&found.length===0,'project settings in English: '+ascii(found.slice(0,8)));d().close();
+ selectedChat='c1';renderMain();document.querySelector('.topbar-actions').lastElementChild.click();
+ const name=d().querySelector('[aria-label="'+t('ui.chatSettings.name')+'"]');check(name&&name.value==='Чат один','chat settings open with the stored name');
+ found=leftovers(d());check(found.length===0,'chat and appearance settings in English: '+ascii(found.slice(0,8)));
+ name.value='Несохранённое имя';name.dispatchEvent(new Event('input',{bubbles:true}));
+ await changeLanguage('ru');
+ check(document.documentElement.lang==='ru'&&d().open&&name.isConnected&&name.value==='Несохранённое имя','an open form keeps what the owner typed');
+ check(state.chats[0].name==='Чат один','the switch saves nothing from the form');d().close();
+ failLanguage=true;switchButton('en').click();await settle();
+ check(document.documentElement.lang==='ru'&&switchButton('ru').getAttribute('aria-pressed')==='true','a failed save keeps the current language');
+ check(!document.querySelector('#toast').hidden&&document.querySelector('#toast').textContent.includes('disk is read-only')&&!switchButton('en').disabled,'the failure is shown and the switch is usable');
+ // The service group is named by its kind in the window language: the sidebar, its page and a neighbour's catalog.
+ // An owner's project with the same name, the stored names and the IDs stay as they are.
+ failLanguage=false;
+ const rows=()=>[...document.querySelectorAll('.project-row')].map(n=>({control:Boolean(n.closest('.control-project')),text:n.textContent}));
+ const heading=id=>{selectedChat=null;selectedProject=id;renderMain();return document.querySelector('.page-heading h1').textContent;};
+ const remoteGroups=async()=>{await showChatLink(state.chats[0]);const labels=[...d().querySelectorAll('optgroup')].map(g=>g.label);d().close();return labels;};
+ for(const [language,control,linked] of [['en','Application control','Application control · service group'],['ru','Управление программой','Управление программой · служебная группа']]){
+  await changeLanguage(language);check(document.documentElement.lang===language&&t('ui.project.control')===control,'the window is in '+language);
+  const shown=rows();
+  check(shown.length===3&&shown[0].control&&shown[0].text===control,'the service group row reads '+ascii(control));
+  check(!shown[1].control&&shown[1].text==='Проект'&&!shown[2].control&&shown[2].text==='Управление программой','owner projects keep their names in '+language);
+  check(heading('pc')===control,'the service group page is named '+ascii(control));
+  found=leftovers(document.body);check(language==='ru'||found.length===0,'no Russian labels on the service group page: '+ascii(found.slice(0,8)));
+  check(heading('p2')==='Управление программой','an owner project page with the same name keeps it in '+language);
+  const groups=await remoteGroups();
+  check(groups.length===2&&groups[0]===linked&&groups[1]==='Управление программой','a neighbour catalog names its service group '+ascii(groups[0])+' and keeps an owner project name');
+ }
+ check(JSON.stringify(state.projects)===storedProjects,'stored project names, kinds and IDs are unchanged');
+ check(requests.every(r=>r.path==='/api/settings/language'&&r.method==='PATCH'||r.path==='/api/command'&&r.body.operation==='machine.status'),'the window only saved the language and read the machine status');
+ // A new team's coordinator template is filled once in the window language and is then the owner's text: a language
+ // switch keeps it, an edited or copied team keeps its stored prompt even if it equals the former Russian default,
+ // and a new agent starts empty.
+ const oldDefault='Координируй работу команды. Общайся с владельцем, распределяй задачи и собирай результаты.';
+ const english="Coordinate the team's work. Communicate with the owner, assign tasks, and collect the results.";
+ const same=(a,b)=>JSON.stringify(a)===JSON.stringify(b);
+ const prompts=()=>[...d().querySelectorAll('.team-card textarea')].map(n=>n.value);
+ const type=(index,text)=>{const n=d().querySelectorAll('.team-card textarea')[index];n.value=text;n.dispatchEvent(new Event('input',{bubbles:true}));};
+ const save=async()=>{const before=saved.length;d().querySelector('.dialog-footer .button.primary').click();await settle();
+  if(saved.length!==before+1||d().open)throw new Error('the form was not saved: '+(d().querySelector('.form-error')?.textContent||''));return saved.at(-1);};
+ const newTeam=()=>{editChat(null,'p1');d().querySelector('.dialog-body input').value='Team';};
+ check(document.documentElement.lang==='ru'&&t('ui.team.coordinatorPrompt')===oldDefault,'the Russian template is the former default');
+ newTeam();check(same(prompts(),[oldDefault]),'a new Russian form offers the Russian template');
+ let sent=await save();
+ check(sent.method==='POST'&&sent.path==='/api/chats'&&sent.body.agents.length===1&&sent.body.agents[0].coordinator&&sent.body.agents[0].prompt===oldDefault,'the Russian team is saved with the visible template');
+ await changeLanguage('en');
+ newTeam();check(same(prompts(),[english]),'a new English form offers the English template');
+ d().querySelector('.add-agent').click();check(same(prompts(),[english,'']),'an added agent gets no template');
+ await changeLanguage('ru');
+ check(document.documentElement.lang==='ru'&&d().open&&same(prompts(),[english,'']),'a language switch rewrites neither the filled template nor the empty prompt');
+ d().querySelector('.team-card select').dispatchEvent(new Event('change'));check(same(prompts(),[english,'']),'a redrawn form keeps them in Russian');
+ sent=await save();check(same(sent.body.agents.map(a=>a.prompt),[english,'']),'the open form saves what it shows');
+ newTeam();check(same(prompts(),[oldDefault]),'the next new form follows the current language');
+ d().querySelector('.add-agent').click();type(0,'');type(1,'Проверяй план.');
+ await changeLanguage('en');check(d().open&&same(prompts(),['','Проверяй план.']),'a cleared template and the owner text survive a language switch');
+ sent=await save();check(same(sent.body.agents.map(a=>a.prompt),['','Проверяй план.']),'a cleared template and the owner text are saved as they are');
+ const stored=state.chats[1];stored.agents[0].prompt=oldDefault;const storedTeam=JSON.stringify(stored.agents);
+ editChat(stored,'p1');check(same(prompts(),[oldDefault]),'an edited team shows its stored Russian prompt in English');
+ sent=await save();check(sent.method==='PATCH'&&sent.path==='/api/chats/c2'&&sent.body.agents[0].prompt===oldDefault,'an edited team keeps its stored prompt');
+ editChat(null,'p1',stored);check(same(prompts(),[oldDefault]),'a copied team shows the stored prompt');
+ sent=await save();check(sent.method==='POST'&&sent.path==='/api/chats'&&sent.body.agents[0].prompt===oldDefault,'a copied team keeps the stored prompt');
+ editChat(stored,'p1',null,true);check(same(prompts(),['']),'a new agent of a saved team has an empty prompt');
+ sent=await save();check(sent.method==='POST'&&sent.path==='/api/chats/c2/agents'&&sent.body.prompt==='','the new agent is saved with an empty prompt');
+ check(JSON.stringify(stored.agents)===storedTeam,'the forms leave the stored team as it is');
+ check(requests.every(r=>r.path==='/api/settings/language'||r.path==='/api/command'||teamPaths.includes(r.path)),'the window sent only the language, the machine status and the saved forms');
+ // The control agent the program named (defaultName) reads in the window language; its stored name, a name the owner
+ // gave, a controller without the mark and ordinary agents stay as written, and a language switch saves nothing.
+ const controller={id:'controller',name:'Управляющий агент',defaultName:true,provider:'codex',model:'test-model',effort:'high',permissions:'full',coordinator:true,state:'stopped'};
+ const cc=state.chats[2];cc.state='stopped';cc.agents=[controller];
+ const nameField=()=>d().querySelector('.team-card input:not([type="radio"])');
+ const rename=text=>{const n=nameField();n.value=text;n.dispatchEvent(new Event('input',{bubbles:true}));};
+ const sentName=s=>({name:s.body.agents[0].name,defaultName:s.body.agents[0].defaultName});
+ const showController=()=>{selectedProject='pc';selectedChat='cc';selectedAgent='controller';events=[{chatId:'cc',agentId:'controller',seq:1,type:'text',data:{itemId:'r1',done:true,text:'Ready.'}}];renderSidebar();renderMain();};
+ const shown=()=>{const tab=document.querySelector('.agent-tab'),input=document.querySelector('#message-input');
+  return {tab:tab.querySelector('strong').textContent,label:tab.getAttribute('aria-label').split(':')[0],avatar:tab.querySelector('.avatar').textContent,
+   author:document.querySelector('.message.assistant .message-meta strong')?.textContent,placeholder:input?.getAttribute('placeholder'),input:input?.getAttribute('aria-label')};};
+ await changeLanguage('en');showController();let view=shown();
+ check(view.tab==='Control agent'&&view.label==='Control agent'&&view.avatar==='CO'&&view.author==='Control agent','the tab, avatar and transcript name the control agent in English: '+ascii(view));
+ check(view.placeholder?.includes('Control agent')&&view.input?.includes('Control agent'),'the composer names it in English: '+ascii(view));
+ found=leftovers(document.body);check(found.length===0,'no Russian labels on the control agent page: '+ascii(found.slice(0,8)));
+ const card=()=>{selectedChat=null;selectedProject='pc';renderMain();const n=document.querySelector('.chat-card');return {text:n.querySelector('.chat-card-head p').textContent,avatar:n.querySelector('.mini-avatar').textContent};};
+ let shownCard=card();check(shownCard.text.endsWith(' · Control agent')&&shownCard.avatar==='CO','the project card names the control agent in English: '+ascii(shownCard));
+ found=leftovers(document.body);check(found.length===0,'no Russian labels on the service group page with its control agent: '+ascii(found.slice(0,8)));
+ // The delivery window reads the roster of the shared chat, which holds the stored name; refreshes keep the window name.
+ const box=()=>document.querySelector('.delivery-dialog');
+ const deliveryNames=async count=>{for(let n=0;n<300&&(box()?.querySelectorAll('.delivery-message').length??0)<count;n++)await sleep(10);
+  return {from:[...box().querySelectorAll('.delivery-message-heading strong')].map(n=>n.textContent),to:[...box().querySelectorAll('.delivery-recipient')].map(n=>n.textContent.split(' · ')[0])};};
+ delivery={participants:[{id:'controller',name:'Управляющий агент'},{id:'guest-1',name:'Внешний гость'}],total:1,
+  messages:[{id:'m1',from:'controller',type:'status',at:'2026-12-05T08:00:00Z',thread:'t1',text:'Ready.',recipients:[{id:'guest-1',status:'received',reason:'read'}]}]};
+ showController();openDelivery(cc);let names=await deliveryNames(1);
+ check(same(names,{from:['Control agent'],to:['Внешний гость']}),'the delivery window names the control agent in English and keeps a guest name: '+ascii(names));
+ delivery.messages.unshift({id:'m2',from:'guest-1',type:'answer',at:'2026-12-05T08:05:00Z',thread:'t1',text:'Ok.',recipients:[{id:'controller',status:'pending',reason:'due'}]});delivery.total=2;
+ box().querySelector('.dialog-footer button').click();names=await deliveryNames(2);
+ check(same(names,{from:['Control agent','Внешний гость'],to:['Внешний гость','Control agent']}),'a refreshed delivery window keeps both: '+ascii(names));
+ box().close();
+ editChat(cc);check(nameField().value==='Control agent','the team form shows the program name in English');
+ sent=await save();check(sent.method==='PATCH'&&sent.path==='/api/chats/cc'&&same(sentName(sent),{name:'Управляющий агент',defaultName:true}),'a save without a rename sends the stored name with the mark');
+ editChat(cc);await changeLanguage('ru');check(d().open&&nameField().value==='Control agent','an open form keeps its text across a language switch');
+ sent=await save();check(same(sentName(sent),{name:'Управляющий агент',defaultName:true}),'saved untouched, it still sends the stored name with the mark');
+ showController();view=shown();check(view.tab==='Управляющий агент'&&view.avatar==='УП'&&view.author==='Управляющий агент','the same agent reads Управляющий агент in Russian');
+ shownCard=card();check(shownCard.text.endsWith(' · Управляющий агент')&&shownCard.avatar==='УП','the project card names it in Russian');
+ editChat(cc);check(nameField().value==='Управляющий агент','the Russian form shows the Russian name');
+ rename('Управляющий агент');sent=await save();check(same(sentName(sent),{name:'Управляющий агент',defaultName:false}),'retyping the same text is an explicit rename');
+ await changeLanguage('en');editChat(cc);rename('Control agent');sent=await save();
+ check(same(sentName(sent),{name:'Control agent',defaultName:false}),'a typed translation becomes the owner name');
+ editChat(cc);rename('Мой контроллер');sent=await save();check(same(sentName(sent),{name:'Мой контроллер',defaultName:false}),'a new name becomes the owner name');
+ check(cc.agents[0].name==='Управляющий агент'&&cc.agents[0].defaultName===true,'the forms leave the stored agent as it is');
+ for(const name of ['Мой контроллер','Пример · Control','Управляющий агент']){
+  cc.agents=[{...controller,name,defaultName:undefined}];showController();view=shown();
+  check(view.tab===name&&view.author===name&&card().text.endsWith(' · '+name),'a controller without the mark keeps '+ascii(name)+' in English');
+  editChat(cc);check(nameField().value===name,'its form shows '+ascii(name));
+  sent=await save();check(same(sentName(sent),{name}),'and saves it without a mark');
+ }
+ cc.agents=[{...controller,coordinator:false}];check(card().text.endsWith(' · '+t('ui.team.coordinator')),'a card without a coordinator keeps the generic label');
+ selectedProject='p1';selectedChat='c1';selectedAgent='lead';renderMain();
+ check(document.querySelector('.agent-tab strong').textContent==='Координатор','an ordinary agent keeps its name in English');
+ editChat(null,'p1',{...state.chats[0],agents:[{...member,defaultName:true}]});check(nameField().value==='Координатор','a copied team shows the stored name');
+ sent=await save();check(sent.method==='POST'&&sent.path==='/api/chats'&&sent.body.agents[0].defaultName===undefined,'a copy carries no mark');
+ const savedBefore=saved.length;await changeLanguage('ru');await changeLanguage('en');check(saved.length===savedBefore,'a language switch saves no team');
+ check(requests.every(r=>r.path==='/api/settings/language'||r.path==='/api/command'||teamPaths.includes(r.path)||r.path==='/api/chats/cc/delivery'&&r.method==='GET'),'the window sent only the language, the machine status, the saved forms and delivery reads');
+ const samples=[[0,0],[100,100],[900,0],[200,25]];
+ const usageReads=[];
+ let unavailable=false;
+ api=async path=>{
+  if(!path.includes('/token-usage?'))throw Error('unexpected request '+path);
+  const filtered=path.includes('unassigned=1');
+  usageReads.push(filtered);
+  if(filtered&&unavailable)throw Object.assign(Error('storage unavailable'),{code:'conflict'});
+  const rows=samples.map(([input,cached],i)=>({number:4-i,input,cached,output:100,turnRef:{endSeq:4-i},
+   task:i||unavailable?undefined:{title:'QA',mixed:true,extra:1}}));
+  return {turns:4,measured:4,taskRevision:unavailable?null:0,input:1200,cached:125,output:400,rows:filtered?rows.slice(1):rows};
+ };
+ openTokenUsage(cc,cc.agents[0]);await sleep(10);
+ const stats=document.querySelector('.token-dialog');
+ check(stats.querySelector('.task-badge').textContent==='QA · Mixed · +1'&&stats.textContent.includes('Unassigned')&&stats.textContent.includes('Add to task'),'task badge, filter and action use English');
+ check(stats.querySelector('.token-summary > :nth-child(3)').textContent==='Cache share10.4%','cache share uses total cached divided by total input');
+ check(same([...stats.querySelectorAll('tbody tr')].map(row=>row.cells[4].textContent),['—','100%','0%','12.5%']),'per-turn cache shares include zero input and exclude output');
+ const filter=stats.querySelector('.token-tools label:last-child input');
+ filter.click();await sleep(10);
+ check(stats.querySelectorAll('tbody tr').length===3,'unassigned filter is active');
+ stats.querySelector('tbody input').click();
+ unavailable=true;tasksChanged(cc.id);await sleep(10);
+ check(same(usageReads,[false,true,true,false]),'reconnect retries a failed filter once without filtering');
+ check(!filter.checked&&filter.disabled&&stats.querySelector('.token-note').textContent.includes(t('errors.tasks.storage')),'unavailable task data disables the filter and explains why');
+ check(stats.querySelectorAll('tbody tr').length===4&&stats.querySelector('tbody tr:nth-child(2) input').checked,'ordinary statistics restore the selected turn by key');
+ unavailable=false;tasksChanged(cc.id);await sleep(10);
+ check(!filter.disabled,'a later successful read re-enables the filter');
+ const ordinaryApi=api;
+ let rejectOld;
+ api=()=>new Promise((resolve,reject)=>{rejectOld=reject;});
+ filter.click();
+ api=ordinaryApi;tasksChanged(cc.id);await sleep(10);
+ rejectOld(Error('late error'));await sleep(10);
+ check(filter.checked&&stats.querySelectorAll('tbody tr').length===3,'an obsolete failure does not clear the recovered filter');
+ stats.close();
+ }catch(error){out.error=String(error.stack);}
+ window.__result=JSON.stringify(out);document.title='done';
+})();`;
+  const html = read('src/editor/ui/index.html').replace('<script type="module" src="/app.js"></script>', '')
+    .replace('<link rel="stylesheet" href="/style.css" />', '<style>' + read('src/editor/ui/style.css') + '</style>')
+    .replace('</body>', '<script>' + support + app + checks + '</script></body>');
+  writeFileSync(join(temp, 'page.html'), html);
+  // Reuse the native test host's off-screen, non-activating WebView setup.
+  let ps = read('test/editor/fixtures/composer.ps1');
+  const a = ps.indexOf('$app = '), b = ps.indexOf('$form = ', a);
+  ps = ps.slice(0, a) + "$html = [IO.File]::ReadAllText((Join-Path $Scratch 'page.html'))\n" + ps.slice(b);
+  ps = ps.replace('Drawing.Size(800, 600)', 'Drawing.Size(1280, 1000)');
+  writeFileSync(join(temp, 'probe.ps1'), '\uFEFF' + ps);
+  const result = spawnSync('powershell.exe', ['-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', join(temp, 'probe.ps1'), '-Root', root, '-Scratch', temp, '-Executable', executable], {
+    windowsHide: true, encoding: 'utf8', timeout: 70000, env: { ...process.env, TEMP: temp, TMP: temp },
+  });
+  assert.equal(result.status, 0, result.stderr || String(result.error));
+  const out = JSON.parse(result.stdout); assert.equal(out.error, undefined, JSON.stringify(out));
+  assert.ok(out.checks.length >= 20, JSON.stringify(out));
+});

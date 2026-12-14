@@ -70,13 +70,19 @@ export async function startFakeTelegram({ bot = BOT, token = TOKEN } = {}) {
       if (!file) { res.writeHead(404); res.end('not found'); return; }
       res.writeHead(200, { 'content-type': 'audio/ogg' }); res.write(file.bytes); res.end(); return;
     }
-    let body = '';
-    for await (const chunk of req) body += chunk;
+    const chunks = [];
+    for await (const chunk of req) chunks.push(chunk);
+    const body = Buffer.concat(chunks);
     const reply = (status, value) => { res.writeHead(status, { 'content-type': 'application/json' }); res.end(JSON.stringify(value)); };
     const match = /^\/bot([^/]+)\/([A-Za-z]+)$/.exec(req.url);
     if (!match) return reply(404, { ok: false, error_code: 404, description: 'Not Found' });
     if (match[1] !== fake.token) return reply(401, { ok: false, error_code: 401, description: 'Unauthorized' });
-    const method = match[2], params = body ? JSON.parse(body) : {};
+    const method = match[2];
+    let params;
+    if (method === 'sendVoice') {
+      const form = await new Response(body, { headers: { 'content-type': req.headers['content-type'] } }).formData();
+      params = Object.fromEntries(form);
+    } else params = body.length ? JSON.parse(body.toString('utf8')) : {};
     fake.calls.push({ method, params });
     if (holds.has(method)) await holds.get(method);
     const failure = failures.get(method);
@@ -84,6 +90,7 @@ export async function startFakeTelegram({ bot = BOT, token = TOKEN } = {}) {
       if (--failure.times <= 0) failures.delete(method);
       return reply(failure.answer.error_code ?? 400, { ok: false, ...failure.answer });
     }
+    if (method === 'sendVoice') return reply(200, { ok: true, result: { message_id: fake.nextMessage++ } });
     if (!methods[method]) return reply(404, { ok: false, error_code: 404, description: 'Not Found: method not found' });
     try { reply(200, { ok: true, result: await methods[method](params) }); }
     catch (error) { reply(error.error_code ?? 500, { ok: false, error_code: error.error_code ?? 500, description: error.description ?? String(error) }); }

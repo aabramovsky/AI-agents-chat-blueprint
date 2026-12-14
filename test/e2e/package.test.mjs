@@ -14,7 +14,7 @@ function fixture(t) {
   put('package.json', JSON.stringify({ version: '0.0.0' }) + '\n');
   put('runtime-lock.json', JSON.stringify(runtime) + '\n');
   put('bootstrap/runtime-lock.tsv', 'test\tv24.22.3\tnode.zip\thash\n');
-  for (const name of ['install.ps1', 'install-editor.ps1', 'INSTALL.md', 'install.sh', 'docs/user-guide.md', 'docs/editor.md', 'docs/releases/0.0.0/README.md']) put(name, '# fixture\n');
+  for (const name of ['install.ps1', 'install-editor.ps1', 'INSTALL.md', 'install.sh', 'docs/user-guide.md', 'docs/editor.md', 'docs/quickstart.ru.md', 'docs/quickstart.en.md', 'docs/releases/0.0.0/README.md']) put(name, '# fixture\n');
   put('src/cli.mjs', '#!/usr/bin/env node\nconsole.log("ok");\n');
   put('bootstrap/chat.cmd', '@echo off\r\n');
   put('src/binary.bin', Buffer.from([0, 13, 10, 255]));

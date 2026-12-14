@@ -92,7 +92,8 @@ and removed hooks are respected by recovery.
 `scripts/package.mjs` uses an explicit payload list and creates `release.json` with
 per-file SHA-256 hashes. Tests, source-only helpers, and local work are not installed.
 Bootstrap verifies the pinned runtime and release payload before activation.
-Updates install beside the previous version; rollback selects that previous release.
+Updates install beside the previous version. A segmented Editor journal
+requires a compatible reader and blocks rollback for that Editor root.
 
 See the [full specification](specification.md) and [adapter contract](adapters-and-installation.md)
 for implementation details, the [user guide](user-guide.md) for commands, and [validation](validation.md) for
@@ -111,7 +112,8 @@ The editor adds an optional application layer above the same chat core.
 pump. The window connects to a separately running loopback server through an
 authenticated API and one event stream; closing it does not stop that manager.
 
-Codex uses its app-server protocol; Claude Code uses stream-json. Driver modules
+Codex uses its app-server protocol and Claude Code uses stream-json.
+Optional OpenCode runs a local server for a separate profile. Driver modules
 normalize text, tool activity, approval requests, input and interruption. Stored
 native session IDs are resumed on restart. Failed resume requires an explicit
 recovery choice; a new session is never silently substituted.
@@ -151,6 +153,20 @@ Core Git synchronization transfers chat
 messages; it does not transfer provider sessions or editor attachment files.
 Permission choices are stored per agent, and requested, actual and pending values
 remain distinct. See [the editor guide](editor.md) for operational limits.
+
+## Task history and usage
+
+Each agent has an append-only event journal. Writes are flushed per event.
+Closed segments carry checksums. Indexes can be rebuilt from the original
+events. The turn viewer connects replies to acknowledged inputs and marks
+uncertain links. A shared task can include turns by several participants.
+Only a primary assignment contributes that turn's usage to task totals.
+
+The editor can compare costs using saved measurements and a rate table.
+File-based grouping suggestions require confirmation before changing tasks.
+An authenticated local channel can supply task context for CLI messages.
+The message store still works independently when live context is unavailable.
+Removing a chat retains its history and attachments for read-only inspection.
 
 ## Membership and workspaces
 

@@ -89,7 +89,8 @@ test('a data folder of another kind is refused untouched; the launcher of an ear
 
   let result = install(pkg, target);
   assert.notEqual(result.status, 0);
-  assert.match(result.stderr, /not usable by this program/);
+  assert.match(result.stderr, /Editor is not ready/);
+  assert.equal(existsSync(join(target, 'Application/.local/installation.json')), false);
   assert.deepEqual(tree(editor), ['notes.txt'], 'nothing was written into the foreign folder');
   assert.equal(existsSync(join(target, 'Start Editor.ps1')), false);
 

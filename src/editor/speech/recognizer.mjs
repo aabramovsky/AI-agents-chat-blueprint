@@ -3,37 +3,42 @@
 import { spawn } from 'node:child_process';
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, writeFileSync, symlinkSync } from 'node:fs';
 import path from 'node:path';
-import { writeJsonFile } from '../layout.mjs';
+import { errorField, programError, writeJsonFile } from '../layout.mjs';
 import { nativeEnvironment } from '../native-env.mjs';
 
 export const VOICE_LIMITS = Object.freeze({ bytes: 20 * 1024 * 1024, seconds: 600, timeoutMs: 300000, pending: 4 });
 const DEFAULTS = { v: 1, enabled: true, engine: 'whisper.cpp', language: 'ru', device: 'auto', threads: 8,
   glossary: 'Codex, Claude Code, Astra, Fable, Opus, Sonnet, Haiku, Agents Chat, Telegram, effort, xhigh, extra high, git status, git pull, git push.' };
-const error = (code, message) => Object.assign(new Error(message), { code });
-const cancelled = () => error('cancelled', 'Распознавание отменено.');
+/** A failure of recognition for a person: its code, the canonical Russian message and its catalog descriptor. */
+const error = (code, key, params) => Object.assign(programError(key, params), { code });
+const cancelled = () => error('cancelled', 'errors.speech.cancelled');
 const checkAbort = signal => { if (signal?.aborted) throw cancelled(); };
 
 /** Start an executable directly. Raw output is never exposed as an error (it may include local data). */
-export function runSpeechProcess(file, args, { signal, timeoutMs = VOICE_LIMITS.timeoutMs, cwd, env } = {}) {
+export function runSpeechProcess(file, args, { signal, timeoutMs = VOICE_LIMITS.timeoutMs, cwd, env, input } = {}) {
   return new Promise((resolve, reject) => {
     if (signal?.aborted) return reject(cancelled());
     let child, timer, failure = null, outputBytes = 0, tail = '', gpu = false;
     const abort = () => { failure = cancelled(); child?.kill(); };
     const cleanup = () => { clearTimeout(timer); signal?.removeEventListener('abort', abort); };
-    try { child = spawn(file, args, { cwd, env, windowsHide: true, shell: false, stdio: ['ignore', 'pipe', 'pipe'] }); }
-    catch { return reject(error('speech-runtime', 'Не удалось запустить локальное распознавание. Проверьте установку голосового ввода.')); }
+    try { child = spawn(file, args, { cwd, env, windowsHide: true, shell: false, stdio: [input == null ? 'ignore' : 'pipe', 'pipe', 'pipe'] }); }
+    catch { return reject(error('speech-runtime', 'errors.speech.startFailed')); }
     const drain = chunk => {
       outputBytes += chunk.length;
       tail += chunk.toString('utf8');
       if (/whisper_backend_init_gpu: using (?:CUDA|Vulkan|Metal|SYCL)/.test(tail)) gpu = true;
       tail = tail.slice(-4096);
-      if (outputBytes > 1024 * 1024) { failure = error('speech-output', 'Процесс распознавания выдал слишком много служебных данных.'); child.kill(); }
+      if (outputBytes > 1024 * 1024) { failure = error('speech-output', 'errors.speech.tooMuchOutput'); child.kill(); }
     };
     child.stdout.on('data', drain); child.stderr.on('data', drain);
-    child.once('error', () => { cleanup(); reject(error('speech-runtime', 'Не удалось запустить локальное распознавание. Проверьте установку голосового ввода.')); });
-    child.once('close', code => { cleanup(); failure ? reject(failure) : code === 0 ? resolve({ device: gpu ? 'gpu' : 'cpu' }) : reject(error('speech-runtime', 'Локальное распознавание завершилось с ошибкой. Проверьте модель и выбранное устройство.')); });
+    if (child.stdin) {
+      child.stdin.on('error', () => { failure ??= error('speech-runtime', 'errors.speech.failed'); });
+      child.stdin.end(input, 'utf8');
+    }
+    child.once('error', () => { cleanup(); reject(error('speech-runtime', 'errors.speech.startFailed')); });
+    child.once('close', code => { cleanup(); failure ? reject(failure) : code === 0 ? resolve({ device: gpu ? 'gpu' : 'cpu' }) : reject(error('speech-runtime', 'errors.speech.failed')); });
     signal?.addEventListener('abort', abort, { once: true });
-    timer = setTimeout(() => { failure = error('speech-timeout', 'Распознавание не завершилось вовремя. Попробуйте более короткое сообщение.'); child.kill(); }, timeoutMs);
+    timer = setTimeout(() => { failure = error('speech-timeout', 'errors.speech.timeout'); child.kill(); }, timeoutMs);
     if (signal?.aborted) abort();
   });
 }
@@ -43,38 +48,38 @@ export function createSpeechRecognizer({ home, run = runSpeechProcess, limits = 
   let queue = Promise.resolve(), pending = 0, last = null;
   function config() {
     let saved = {};
-    if (existsSync(file)) { try { saved = JSON.parse(readFileSync(file, 'utf8')); } catch { throw error('speech-config', 'Не читается config/speech.json. Переустановите голосовой ввод.'); } }
-    if (!saved || typeof saved !== 'object' || Array.isArray(saved)) throw error('speech-config', 'Некорректные настройки голосового ввода.');
+    if (existsSync(file)) { try { saved = JSON.parse(readFileSync(file, 'utf8')); } catch { throw error('speech-config', 'errors.speech.configUnreadable'); } }
+    if (!saved || typeof saved !== 'object' || Array.isArray(saved)) throw error('speech-config', 'errors.speech.badConfig');
     const value = { ...DEFAULTS, ...saved };
     if (value.engine !== 'whisper.cpp' || !['auto', 'cpu', 'gpu'].includes(value.device) ||
         !/^(auto|[a-z]{2,3})$/.test(value.language) || !Number.isInteger(value.threads) || value.threads < 1 || value.threads > 64 ||
         typeof value.enabled !== 'boolean' || typeof value.glossary !== 'string' || value.glossary.length > 2000)
-      throw error('speech-config', 'Некорректные настройки голосового ввода.');
+      throw error('speech-config', 'errors.speech.badConfig');
     for (const key of ['executable', 'model', 'ffmpeg', 'vadModel']) {
-      if (typeof value[key] !== 'string' || !value[key].trim()) throw error('speech-unavailable', 'Голосовой ввод ещё не установлен. Запустите установку распознавания из руководства программы.');
+      if (typeof value[key] !== 'string' || !value[key].trim()) throw error('speech-unavailable', 'errors.speech.notInstalled');
       value[key] = path.resolve(home, value[key]);
-      if (!existsSync(value[key]) || !statSync(value[key]).isFile()) throw error('speech-unavailable', 'Не найдены файлы голосового ввода. Повторите его установку.');
+      if (!existsSync(value[key]) || !statSync(value[key]).isFile()) throw error('speech-unavailable', 'errors.speech.filesMissing');
     }
     return value;
   }
   function status() {
     try { const value = config(); return { ready: true, enabled: value.enabled, engine: value.engine, model: 'large-v3-turbo', language: value.language, device: value.device, pending, last }; }
-    catch (cause) { return { ready: false, enabled: false, detail: cause.message, pending }; }
+    catch (cause) { return { ready: false, enabled: false, ...errorField('detail', cause), pending }; }
   }
   function configure(patch) {
     const current = config();
-    for (const key of Object.keys(patch)) if (!['enabled', 'language', 'device', 'glossary'].includes(key)) throw error('speech-config', 'Неизвестная настройка голосового ввода.');
+    for (const key of Object.keys(patch)) if (!['enabled', 'language', 'device', 'glossary'].includes(key)) throw error('speech-config', 'errors.speech.unknownSetting');
     const next = { ...current, ...patch };
     if (typeof next.enabled !== 'boolean' || !['auto','cpu','gpu'].includes(next.device) || !/^(auto|[a-z]{2,3})$/.test(next.language) || typeof next.glossary !== 'string' || next.glossary.length > 2000)
-      throw error('speech-config', 'Некорректные настройки голосового ввода.');
+      throw error('speech-config', 'errors.speech.badConfig');
     writeJsonFile(file, next);
     return status();
   }
   async function recognize(bytes, { signal, glossary = '' } = {}) {
     checkAbort(signal);
     const value = config();
-    if (!value.enabled) throw error('speech-disabled', 'Голосовой ввод выключен в настройках Telegram.');
-    if (!Buffer.isBuffer(bytes) || !bytes.length || bytes.length > limits.bytes) throw error('speech-size', 'Голосовое сообщение пустое или больше 20 MiB.');
+    if (!value.enabled) throw error('speech-disabled', 'errors.speech.disabled');
+    if (!Buffer.isBuffer(bytes) || !bytes.length || bytes.length > limits.bytes) throw error('speech-size', 'errors.speech.size');
     mkdirSync(cache, { recursive: true });
     const dir = mkdtempSync(path.join(cache, 'voice-'));
     const cudaCache = path.join(home, 'cache', 'speech-cuda');
@@ -83,7 +88,7 @@ export function createSpeechRecognizer({ home, run = runSpeechProcess, limits = 
     const started = Date.now(), deadline = started + limits.timeoutMs;
     const remaining = () => {
       const ms = deadline - Date.now();
-      if (ms <= 0) throw error('speech-timeout', 'Распознавание не завершилось вовремя. Попробуйте более короткое сообщение.');
+      if (ms <= 0) throw error('speech-timeout', 'errors.speech.timeout');
       return ms;
     };
     try {
@@ -103,19 +108,19 @@ export function createSpeechRecognizer({ home, run = runSpeechProcess, limits = 
           pos += 8 + size + (size % 2);
         }
       }
-      if (!data?.length) throw error('speech-audio', 'Не удалось прочитать звук в голосовом сообщении.');
+      if (!data?.length) throw error('speech-audio', 'errors.speech.audioUnreadable');
       const seconds = data.length / 32000;
-      if (seconds > limits.seconds) throw error('speech-duration', 'Голосовое длиннее 10 минут. Разделите его на несколько сообщений.');
+      if (seconds > limits.seconds) throw error('speech-duration', 'errors.speech.tooLong');
       let peak = 0;
       for (let i = 0; i + 1 < data.length; i += 2) peak = Math.max(peak, Math.abs(data.readInt16LE(i)));
-      if (peak < 32) throw error('speech-empty', 'Речь не обнаружена. Запишите сообщение ещё раз.');
+      if (peak < 32) throw error('speech-empty', 'errors.speech.noSpeech');
       // whisper-cli's Windows argv and file streams use the system code page. Its UTF-8
       // response file preserves the prompt; relative ASCII paths below a Unicode cwd
       // preserve file access. Junctions point only to the two installed model directories.
       const modelPath = (key, alias) => {
         if (process.platform !== 'win32') return value[key];
         const name = path.basename(value[key]);
-        if (!/^[\x20-\x7e]+$/.test(name)) throw error('speech-config', 'Имена файлов моделей должны быть английскими; переустановите голосовой ввод.');
+        if (!/^[\x20-\x7e]+$/.test(name)) throw error('speech-config', 'errors.speech.modelNames');
         symlinkSync(path.dirname(value[key]), path.join(dir, alias), 'junction');
         return `${alias}/${name}`;
       };
@@ -123,7 +128,7 @@ export function createSpeechRecognizer({ home, run = runSpeechProcess, limits = 
         '--vad', '-vm', modelPath('vadModel', 'vad'), '-sns', '--carry-initial-prompt', '--prompt', `${value.glossary} ${String(glossary).slice(0, 500)}`.replace(/\s+/g, ' ').trim()];
       if (value.device === 'cpu') args.push('-ng');
       const invoke = async argv => {
-        if (argv.some(arg => /[\r\n\0]/.test(arg))) throw error('speech-config', 'Некорректный путь модели распознавания.');
+        if (argv.some(arg => /[\r\n\0]/.test(arg))) throw error('speech-config', 'errors.speech.badModelPath');
         writeFileSync(path.join(dir, 'arguments.txt'), argv.join('\n') + '\n', 'utf8');
         return run(value.executable, ['@arguments.txt'], { signal, timeoutMs: remaining(), cwd: dir,
           env });
@@ -138,22 +143,22 @@ export function createSpeechRecognizer({ home, run = runSpeechProcess, limits = 
       }
       checkAbort(signal);
       let result;
-      try { result = JSON.parse(readFileSync(`${out}.json`, 'utf8')); } catch { throw error('speech-result', 'Распознавание не вернуло текст. Попробуйте записать сообщение ещё раз.'); }
+      try { result = JSON.parse(readFileSync(`${out}.json`, 'utf8')); } catch { throw error('speech-result', 'errors.speech.noText'); }
       const text = (result.transcription ?? []).map(segment => typeof segment.text === 'string' ? segment.text : '').join(' ').replace(/\s+/g, ' ').trim();
       if (!text || !/[\p{L}\p{N}]/u.test(text.replace(/\[[^\]]*\]|\([^)]*\)/g, '')))
-        throw error('speech-empty', 'Речь не распознана. Запишите сообщение ещё раз.');
-      if (text.length > 20000) throw error('speech-result', 'Расшифровка слишком длинная. Разделите запись на несколько сообщений.');
+        throw error('speech-empty', 'errors.speech.notRecognized');
+      if (text.length > 20000) throw error('speech-result', 'errors.speech.transcriptTooLong');
       last = { at: new Date().toISOString(), device: execution?.device ?? 'unknown', fallback, elapsedMs: Date.now() - started, seconds };
       return { text, seconds, engine: value.engine, language: result.result?.language || value.language, ...last };
     } finally { rmSync(dir, { recursive: true, force: true }); }
   }
   return { status, configure,
     transcribe(bytes, options = {}) {
-      if (pending >= limits.pending) return Promise.reject(error('speech-busy', 'Распознавание занято предыдущими записями. Повторите отправку чуть позже.'));
+      if (pending >= limits.pending) return Promise.reject(error('speech-busy', 'errors.speech.busy'));
       pending += 1;
       const task = queue.then(() => recognize(bytes, options)).catch(cause => {
         if (cause?.code === 'cancelled' || /^speech-/.test(cause?.code ?? '')) throw cause;
-        throw error('speech-runtime', 'Не удалось обработать голосовое локально. Проверьте установку, свободное место и доступ к папке данных.');
+        throw error('speech-runtime', 'errors.speech.processingFailed');
       });
       queue = task.catch(() => {});
       return task.finally(() => { pending -= 1; });

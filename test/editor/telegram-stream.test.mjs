@@ -49,6 +49,23 @@ test('long text is split at line ends and never inside a character', () => {
   assert.equal(cut.join(''), emoji);
 });
 
+test('turning off a category while sending removes it from a retry without dropping the reply', async t => {
+  const sent = [];
+  const outbox = new Outbox({ ...fast, send: async (target, text) => {
+    sent.push(text);
+    if (sent.length === 1) {
+      outbox.discardCategory('forwardAgentMessages');
+      throw Object.assign(new Error('offline'), { kind: 'network' });
+    }
+  } });
+  t.after(() => outbox.close());
+  outbox.push(group('a'), 'peer', { category: 'forwardAgentMessages' });
+  outbox.push(group('a'), 'answer');
+  await until(() => sent.length === 2, 'retry');
+  assert.deepEqual(sent, ['peer\nanswer', 'answer']);
+  assert.equal(outbox.pending(), 0);
+});
+
 test('lines of one stream are merged into blocks and one chat is paced', async t => {
   const sent = [];
   const outbox = new Outbox({ ...fast, groupIntervalMs: 60, send: async (target, text, how) => { sent.push({ key: target.key, text, quiet: how.quiet, at: Date.now() }); } });

@@ -13,6 +13,7 @@ import { fileURLToPath } from 'node:url';
 import { join } from 'node:path';
 import { scratch, cleanup } from '../core/helpers.mjs';
 import { prepareDesktop } from '../../src/editor/native/desktop.mjs';
+import { i18nSupport } from './fixtures/ui-i18n.mjs';
 
 const BACKGROUNDS = ['#ffffff', '#121722', '#000000', '#808080', '#0b3d91', '#ffe08a'];
 
@@ -24,7 +25,7 @@ test('appearance probe: controls inside the chat area stay readable on user back
   const executable = await prepareDesktop(temp);
   const read = file => readFileSync(join(root, file), 'utf8');
   const moduleSource = (file, names) => `const {${names}} = (()=>{${read('src/editor/' + file).replace(/^import .*;\r?\n/gm, '').replace(/\bexport /g, '')}\nreturn {${names}};})();`;
-  const support = moduleSource('ui/appearance.js', 'DEFAULT_APPEARANCE,COLOR_PRESETS,FONT_OPTIONS,FONT_MIN,FONT_MAX,normalizeAppearance,appearanceColors,contrast,applyAppearance')
+  const support = i18nSupport() + moduleSource('ui/appearance.js', 'DEFAULT_APPEARANCE,COLOR_PRESETS,FONT_OPTIONS,FONT_MIN,FONT_MAX,normalizeAppearance,appearanceColors,contrast,applyAppearance')
     + moduleSource('ui/attachments.js', 'AttachmentDrafts,attachmentCaption,previewUrl,setAttachmentKey')
     + moduleSource('permissions.mjs', 'canonicalPermission,permissionOptions') + moduleSource('ui/links.js', 'parseLinks');
   const app = read('src/editor/ui/app.js').replace(/^import .*;\r?\n/gm, '').replace(/boot\(\);\s*$/, '');
@@ -67,7 +68,7 @@ test('appearance probe: controls inside the chat area stay readable on user back
  };
  state.appearance={...DEFAULT_APPEARANCE};measure('stock',true);
  for(const background of ${JSON.stringify(BACKGROUNDS)}){state.appearance={...DEFAULT_APPEARANCE,backgroundColor:background};measure(background,false);}
- for(const preset of COLOR_PRESETS){state.appearance={...DEFAULT_APPEARANCE,...preset};measure(preset.name,false);}
+ for(const preset of COLOR_PRESETS){state.appearance={...DEFAULT_APPEARANCE,...preset};measure(preset.nameKey,false);}
  state.appearance={...DEFAULT_APPEARANCE,fontFamily:'Georgia',fontSize:20};selectedAgent='lead';renderMain();
  for(const [selector,label] of [['#message-input','поле ввода'],['.composer-footer .button.quiet','кнопка «Прикрепить»'],['#agent-permissions','список разрешений'],['.permission-status','статус разрешений']]){
   const style=getComputedStyle(document.querySelector(selector));out.fonts[label]=style.fontFamily.split(',')[0]+' '+style.fontSize;}

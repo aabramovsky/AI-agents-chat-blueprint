@@ -2,6 +2,7 @@
 // A notification only announces a batch; the bodies are delivered by `read`, and reading is the receipt.
 import { randomBytes } from 'node:crypto';
 import { statSync, readFileSync } from 'node:fs';
+import path from 'node:path';
 import { parseMessage } from './format.mjs';
 import { parseId } from './ids.mjs';
 import { requiresAction } from './views.mjs';
@@ -18,7 +19,8 @@ const shortRef = id => parseId(id)?.hex ?? id;
  */
 export function launcherOf(ctx) {
   if (ctx.config.launcherCommand) return ctx.config.launcherCommand;
-  const launcher = ctx.config.launcher ?? 'achat';
+  const launcher = ctx.config.editorManaged && ctx.root ? path.join(ctx.root, process.platform === 'win32' ? 'chat.ps1' : 'chat.sh')
+    : ctx.config.launcher ?? 'achat';
   if (/\.ps1$/i.test(launcher)) return `& '${launcher.replace(/'/g, "''")}'`;          // PowerShell call operator
   if (/\.(cmd|bat)$/i.test(launcher)) return `"${launcher}"`;
   return /[^A-Za-z0-9_./:@%+=-]/.test(launcher) ? `'${launcher.replace(/'/g, `'\\''`)}'` : launcher;   // POSIX shell
@@ -207,7 +209,7 @@ function evaluate(ctx, me, sid, boundary, chain, participantState, snap, inform 
  * `inform`: information is a reason to notify as well, not only what calls for action (see reasonFor).
  * For a caller that passes messages on at once; a tool boundary still announces urgent messages only.
  */
-export function notify(ctx, { me, session = null, boundary = 'stop', chain = null, inlineChars = null, inform = false, excludeCards = false } = {}) {
+export function notify(ctx, { me, session = null, boundary = 'stop', chain = null, inlineChars = null, inform = false, excludeCards = false, capture = null } = {}) {
   if (!['stop', 'tool', 'idle'].includes(boundary)) throw new ChatError('--boundary must be stop, tool or idle', EXIT.USAGE, 'bad-boundary');
   const participantState = requireParticipant(ctx, me, session, { touch: false });
   const sid = session ?? participantState.session?.sid ?? 'manual';
@@ -257,11 +259,14 @@ export function notify(ctx, { me, session = null, boundary = 'stop', chain = nul
     });
   }
   const result = view(ctx, snap, me, batch, decision.unread);
-  return { notify: true, inline: inlineText !== null, ...result, reminder: batch.announcements - 1,
-    text: inlineText ?? noticeText(ctx, me, batch, result) };
+  const listed = [];
+  const text = inlineText ?? noticeText(ctx, me, batch, result, listed);
+  capture?.({ token: batch.token, offered: batch.ids.map(({ id, sha256 }) => ({ id, sha256 })),
+    listed, recipient: wireId(snap.binding, me), inline: inlineText !== null, reminder: batch.announcements - 1 });
+  return { notify: true, inline: inlineText !== null, ...result, reminder: batch.announcements - 1, text };
 }
 
-function noticeText(ctx, me, batch, result) {
+function noticeText(ctx, me, batch, result, listed) {
   const command = `${launcherOf(ctx)} read ${batch.token} --as ${me} --unread-only`;
   const head = `[agents-chat] Участнику ${me} пришли сообщения агентского чата: ${result.count}`
     + `${result.more ? ` (ещё в очереди — ${result.more})` : ''}.`
@@ -275,6 +280,7 @@ function noticeText(ctx, me, batch, result) {
     const line = `${shown + 1}. ${shortRef(m.id)} от ${m.from} · ${m.thread} · ${m.type}`
       + `${m.needs_reply ? ' · нужен ответ' : ''}${m.urgent ? ' · срочно' : ''}\n   ${m.first_line}`;
     if (used + line.length + 1 > ctx.limits.noticeChars - 40) break;
+    listed.push(m.id);
     lines.push(line); used += line.length + 1; shown++;
   }
   if (shown < result.messages.length) lines.push(`… и ещё ${result.messages.length - shown} в этой пачке`);

@@ -1,7 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { EventEmitter } from 'node:events';
-import { mkdtempSync, readFileSync, rmSync } from 'node:fs';
+import { copyFileSync, mkdtempSync, readFileSync, readdirSync, rmSync } from 'node:fs';
 import { join } from 'node:path';
 import { tmpdir } from 'node:os';
 import { createTelegramBridge } from '../../src/editor/telegram/bridge.mjs';
@@ -318,8 +318,141 @@ test('text in an agent topic becomes owner input; other places and people are ig
   await until(() => texts(GROUP).some(text => /Не передано агенту: agent coder has no live session/.test(text)), 'the refusal in the topic');
 });
 
+const voiceCalls = fake => fake.calls.filter(call => call.method === 'sendVoice').map(call => call.params);
+if (process.env.ACHAT_TEST_TTS_CONFIG) test('installed Silero renders one real voice reply through a loopback topic', async t => {
+  const { home, bridge, fake, topic, manager } = await mapped(t);
+  copyFileSync(process.env.ACHAT_TEST_TTS_CONFIG, join(home, 'config', 'tts.json'));
+  await bridge.configure({ voiceReplies: true });
+  const body = '**Готово.** Прошли 44 теста. Подробности в сообщении.';
+  answer(manager, body);
+  await until(() => voiceCalls(fake).length || bridge.status().lastError, 'local Silero generation', 90000);
+  assert.equal(bridge.status().lastError, null);
+  const [sent] = voiceCalls(fake);
+  assert.equal(sent.message_thread_id, String(topic.coder));
+  assert.equal(fake.sent.at(-1).text, body);
+  assert.equal(voiceCalls(fake).length, 1);
+  const bytes = Buffer.from(await sent.voice.arrayBuffer());
+  assert.ok(bytes.length > 1000 && bytes.subarray(0, 64).includes('OpusHead'));
+  assert.deepEqual(readdirSync(join(home, 'cache', 'tts')), []);
+});
+
+const speechStub = render => ({ replySpeech: { ready: () => true, render } });
+const voiceBytes = Buffer.from('OggS\0\0OpusHead\0fixture', 'utf8');
+function answer(manager, text, outcome = 'ok', chat = 'chat-1', agent = 'coder') {
+  manager.emit(chat, agent, 'text', { done: true, channel: 'answer', text });
+  manager.emit(chat, agent, 'turn-completed', { outcome });
+}
+
+test('spoken replies default off, require a renderer and follow only a delivered final answer', async t => {
+  const spoken = [];
+  const options = speechStub(async (text, { voice }) => {
+    assert.deepEqual(voice, { engine: 'silero', speaker: 'aidar' });
+    spoken.push(text);
+    return voiceBytes;
+  });
+  const { bridge, manager, topic, fake, texts } = await mapped(t, { options });
+  assert.equal(bridge.status().voiceReplies, false);
+  assert.equal(bridge.status().voiceRepliesReady, true);
+  answer(manager, 'без озвучки');
+  await until(() => texts(GROUP).length);
+  const since = bridge.status().since;
+  await bridge.configure({ voiceReplies: true, forwardService: true, forwardAgentMessages: true });
+  assert.equal(bridge.status().since, since);
+  manager.emit('chat-1', 'coder', 'text', { done: true, channel: 'answer', text: 'промежуточный ответ' });
+  manager.emit('chat-1', 'coder', 'tool', { status: 'completed', title: 'tool' });
+  manager.emit('chat-1', 'coder', 'input', { source: 'chat', text: 'peer' });
+  manager.emit('chat-1', 'coder', 'text', { done: true, channel: 'reasoning', text: 'hidden' });
+  manager.emit('chat-1', 'coder', 'text', { done: true, channel: 'answer', text: '**Итог**' });
+  await until(() => texts(GROUP).some(s => s.includes('**Итог**')));
+  assert.deepEqual(spoken, []);
+  manager.emit('chat-1', 'coder', 'turn-completed', { outcome: 'ok' });
+  await until(() => voiceCalls(fake).length);
+  const [sent] = voiceCalls(fake);
+  assert.deepEqual(spoken, ['**Итог**']);
+  assert.equal(sent.chat_id, String(GROUP));
+  assert.equal(sent.message_thread_id, String(topic.coder));
+  assert.deepEqual(JSON.parse(sent.reply_parameters), { message_id: fake.sent.at(-1).message_id });
+  assert.equal(sent.disable_notification, 'true');
+  assert.equal(sent.voice.type, 'audio/ogg');
+  assert.deepEqual(Buffer.from(await sent.voice.arrayBuffer()), voiceBytes);
+});
+
+test('control voice waits for every text piece across retries and never repeats on a voice failure', async t => {
+  const spoken = [];
+  const { bridge, manager, fake } = await bound(t, { options: speechStub(async text => { spoken.push(text); return voiceBytes; }) });
+  bridge.bindControl({ chatId: 'chat-control', agentId: 'control' });
+  await bridge.configure({ voiceReplies: true });
+  fake.fail('sendMessage', { error_code: 500, description: 'temporary' });
+  fake.fail('sendVoice', { error_code: 500, description: 'failure' });
+  const text = 'Длинный ответ '.repeat(320);
+  answer(manager, text, 'ok', 'chat-control', 'control');
+  await until(() => voiceCalls(fake).length && bridge.status().lastError);
+  assert.equal(fake.sent.length, 2);
+  assert.deepEqual(spoken, [text]);
+  const [sent] = voiceCalls(fake);
+  assert.equal(sent.chat_id, String(OWNER));
+  assert.equal(sent.message_thread_id, undefined);
+  assert.equal(JSON.parse(sent.reply_parameters).message_id, fake.sent.at(-1).message_id);
+  answer(manager, 'дальше', 'ok', 'chat-control', 'control');
+  await until(() => voiceCalls(fake).length === 2);
+  assert.equal(fake.sent.length, 3);
+  assert.equal(fake.sent.at(-1).text, 'дальше');
+});
+
+test('voice synthesis cannot block text, and disable, unmap or stop cancels pending replies', async t => {
+  for (const action of ['disable', 'unmap', 'stop']) {
+    let started = 0, cancelled = 0;
+    const { manager, bridge, fake, texts } = await mapped(t, { options: speechStub((text, { signal }) => new Promise(resolve => {
+      started++;
+      signal.addEventListener('abort', () => { cancelled++; resolve(voiceBytes); }, { once: true });
+    })) });
+    await bridge.configure({ voiceReplies: true });
+    answer(manager, 'первая');
+    await until(() => started === 1);
+    answer(manager, 'вторая');
+    await until(() => texts(GROUP).includes('вторая'));
+    if (action === 'disable') await bridge.configure({ voiceReplies: false });
+    if (action === 'unmap') bridge.unmapChat('chat-1');
+    if (action === 'stop') await bridge.stop();
+    await bridge.close();
+    assert.equal(cancelled, 1);
+    assert.equal(started, 1);
+    assert.equal(voiceCalls(fake).length, 0);
+  }
+});
+
+test('voice skips failed, interrupted and undelivered answers, and synthesis errors are private', async t => {
+  const spoken = [];
+  const { bridge, manager, fake, texts } = await mapped(t, { options: speechStub(async text => {
+    spoken.push(text);
+    throw Error('private text');
+  }) });
+  await bridge.configure({ voiceReplies: true });
+  fake.fail('sendMessage', { error_code: 400, description: 'rejected' });
+  answer(manager, 'отклонено');
+  await until(() => bridge.status().counters.droppedChars);
+  answer(manager, 'ошибка', 'failed');
+  answer(manager, 'прервано', 'interrupted');
+  answer(manager, 'обычный ответ');
+  await until(() => spoken.length && bridge.status().lastError?.text.includes('озвучить'));
+  assert.deepEqual(spoken, ['обычный ответ']);
+  assert.equal(voiceCalls(fake).length, 0);
+  assert.ok(texts(GROUP).some(s => s.includes('обычный ответ')));
+  assert.ok(!JSON.stringify(bridge.status()).includes('private text'));
+});
+
+test('voice replies without a local installer fail independently of text', async t => {
+  const { bridge, manager, texts } = await mapped(t);
+  assert.equal(bridge.status().voiceRepliesReady, false);
+  await assert.rejects(bridge.configure({ voiceReplies: true }), { code: 'invalid' });
+  assert.equal(bridge.status().voiceReplies, false);
+  answer(manager, 'только текст');
+  await until(() => texts(GROUP).includes('только текст'));
+});
+
 test('stored events of a mapped agent go to its topic; unmapped chats and partial text send nothing', async t => {
   const { fake, bridge, manager, topic } = await mapped(t);
+  await bridge.configure({ forwardService: true });
   manager.emit('chat-1', 'coder', 'text', { channel: 'answer', delta: 'Го' }, null);
   manager.emit('chat-2', 'solo', 'text', { channel: 'answer', text: 'из непривязанного чата', done: true });
   manager.emit('chat-1', 'coder', 'input', { source: 'owner', text: 'из телеграма', origin: { source: 'telegram' } });
@@ -337,6 +470,58 @@ test('stored events of a mapped agent go to its topic; unmapped chats and partia
   assert.ok(!JSON.stringify(fake.sent).includes('из непривязанного чата'));
   assert.ok(fake.sent.every(message => message.link_preview_options?.is_disabled === true));
   await until(() => bridge.status().counters.sent === 2 + 1, 'the counter of the greeting and two blocks');
+});
+
+test('private control and mapped topics share independent opt-ins without reconnecting', async t => {
+  const { fake, manager, bridge, texts } = await mapped(t);
+  await bridge.bindControl({ chatId: 'chat-control', agentId: 'control' });
+  const before = bridge.status().since;
+  for (const [forwardService, forwardAgentMessages] of [[false, false], [true, false], [true, true], [false, true], [false, false]]) {
+    const patch = { forwardService, forwardAgentMessages };
+    if (forwardService !== bridge.status().forwardService || forwardAgentMessages !== bridge.status().forwardAgentMessages)
+      await bridge.configure(patch);
+    assert.equal(bridge.status().forwardService, forwardService);
+    assert.equal(bridge.status().forwardAgentMessages, forwardAgentMessages);
+    assert.equal(bridge.status().since, before);
+    fake.sent.length = 0;
+    for (const [chat, agent] of [['chat-control', 'control'], ['chat-1', 'coder']]) {
+      const emit = (type, data) => manager.emit(chat, agent, type, data);
+      emit('session', { state: 'idle', model: 'model-start' });
+      emit('notice', { text: 'notice-text', level: 'warning' });
+      emit('notice', { code: 'input-failed', text: 'queued-input-refused', level: 'error' });
+      emit('input', { source: 'system', text: 'system-text' });
+      emit('tool', { status: 'failed', title: 'run-tool', output: 'hidden-output' });
+      emit('input', { source: 'chat', text: 'from-peer' });
+      emit('input', { source: 'owner', origin: { channel: 'control-agent' }, text: 'controller-input' });
+      emit('input', { source: 'owner', origin: { source: 'telegram' }, text: 'no-echo' });
+      emit('input', { source: 'owner', text: 'window-input' });
+      emit('approval', { approvalId: 'test-id', title: 'approve-me' });
+      emit('turn-completed', { outcome: 'failed', error: 'failure-reason' });
+      emit('text', { channel: 'answer', done: true, text: '[agents-chat] owner-visible answer' });
+    }
+    await until(() => texts(GROUP).some(s => s.includes('owner-visible')) && texts(OWNER).some(s => s.includes('owner-visible')), 'both destinations');
+    for (const dest of [GROUP, OWNER]) {
+      const body = texts(dest).join('\n');
+      for (const item of ['model-start', 'notice-text', 'system-text', 'run-tool'])
+        assert.equal(body.includes(item), forwardService, item);
+      for (const item of ['from-peer', 'controller-input']) assert.equal(body.includes(item), forwardAgentMessages, item);
+      for (const item of ['window-input', 'approve-me', 'queued-input-refused', 'failure-reason', '[agents-chat] owner-visible answer'])
+        assert.ok(body.includes(item), item);
+      assert.doesNotMatch(body, /hidden-output|no-echo/);
+    }
+  }
+});
+
+test('switching off a category keeps replies and unrelated events already waiting in the topic', async t => {
+  const { bridge, manager, texts } = await mapped(t);
+  await bridge.configure({ forwardService: true, forwardAgentMessages: true });
+  manager.emit('chat-1', 'coder', 'tool', { status: 'completed', title: 'queued-tool' });
+  manager.emit('chat-1', 'coder', 'input', { source: 'chat', text: 'queued-peer' });
+  manager.emit('chat-1', 'coder', 'text', { channel: 'answer', done: true, text: 'queued-answer' });
+  await bridge.configure({ forwardService: false });
+  await until(() => texts(GROUP).some(s => s.includes('queued-answer')), 'answer survived');
+  assert.match(texts(GROUP).join(''), /queued-peer/);
+  assert.doesNotMatch(texts(GROUP).join(''), /queued-tool/);
 });
 
 test('an agent added later gets its topic on first need, and a deleted topic is made again', async t => {
@@ -465,6 +650,19 @@ test('voice and following text keep their order; transcript is replied in the sa
   const reply = await until(() => fake.sent.find(item => item.text.startsWith('Распознано:')), 'transcript');
   assert.equal(reply.chat_id, GROUP); assert.equal(reply.message_thread_id, topic.coder);
   assert.equal(reply.reply_parameters.message_id, voice.message.message_id);
+});
+
+test('mapped text and voice acknowledge queued input in the topic', async t => {
+  const transcriber = { async transcribe() { return { text: 'распознанное поручение' }; } };
+  const { fake, manager, topic } = await mapped(t, { handlers: { transcriber } });
+  const input = manager.sendInput.bind(manager);
+  manager.sendInput = (...args) => ({ ...input(...args), queued: true });
+  fake.file('v', Buffer.from('ogg'));
+  fake.message({ chat: GROUP, thread: topic.coder, text: 'печатное поручение' });
+  fake.message({ chat: GROUP, thread: topic.coder, voice: { file_id: 'v', duration: 2 } });
+  await until(() => fake.sent.filter(item => item.text === 'Ввод поставлен в очередь.').length === 2, 'both queued receipts');
+  assert.deepEqual(manager.inputs.map(item => item.origin.input ?? 'text'), ['text', 'voice']);
+  assert.ok(fake.sent.filter(item => item.text === 'Ввод поставлен в очередь.').every(item => item.message_thread_id === topic.coder));
 });
 
 test('control voice goes to onControl; ASR failures and empty results leave the chain usable', async t => {
@@ -672,6 +870,21 @@ test('unmapping while the group is checked or its topics are made also wins', as
   const mapping = await bridge.mapChat('chat-1', { telegramChatId: GROUP });
   assert.equal(mapping.problem, null);
   assert.deepEqual(mapping.topics.map(item => item.agentId), ['coordinator', 'coder']);
+});
+
+test('a slow topic creation rechecks forwarding before sending a mixed block', async t => {
+  const { fake, bridge, manager, texts } = await mapped(t);
+  await bridge.configure({ forwardAgentMessages: true });
+  manager.chats[0].agents.push({ id: 'tester', name: 'Тестер' });
+  const release = fake.hold('createForumTopic');
+  try {
+    manager.emit('chat-1', 'tester', 'input', { source: 'chat', text: 'hidden-peer-message' });
+    manager.emit('chat-1', 'tester', 'text', { channel: 'answer', text: 'visible-reply', done: true });
+    await until(() => fake.calls.some(call => call.method === 'createForumTopic' && call.params.name.includes('Тестер')), 'creating the topic');
+    await bridge.configure({ forwardAgentMessages: false });
+  } finally { release(); }
+  await until(() => texts(GROUP).length, 'reply');
+  assert.deepEqual(texts(GROUP), ['visible-reply']);
 });
 
 test('a block that waits for a new topic is not sent once the chat is unmapped, and nothing is reported', async t => {

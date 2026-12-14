@@ -1,14 +1,16 @@
 // Persisted values stay compatible with 0.3.x. Labels and supported modes are provider-specific.
+// `label` is the canonical text other machines and older windows show; `labelKey` names it in the catalogs.
 const choices = {
+  opencode: [['ask', 'permissions.opencode.ask', 'Подтверждать действия']],
   claude: [
-    ['manual', 'Manual — правила Claude Code'], ['auto', 'Auto — автоматическая проверка'],
-    ['edits', 'Автопринятие правок'], ['plan', 'Plan — планирование'], ['full', 'Полный доступ'],
+    ['manual', 'permissions.claude.manual', 'Manual — правила Claude Code'], ['auto', 'permissions.claude.auto', 'Auto — автоматическая проверка'],
+    ['edits', 'permissions.edits', 'Автопринятие правок'], ['plan', 'permissions.claude.plan', 'Plan — планирование'], ['full', 'permissions.full', 'Полный доступ'],
   ],
   codex: [
-    ['ask', 'Строгий — запрашивать непроверенные команды'],
-    ['manual', 'Песочница — запрос по решению модели'], ['auto', 'Песочница — автоодобрение'], ['full', 'Полный доступ'],
+    ['ask', 'permissions.codex.ask', 'Строгий — запрашивать непроверенные команды'],
+    ['manual', 'permissions.codex.manual', 'Песочница — запрос по решению модели'], ['auto', 'permissions.codex.auto', 'Песочница — автоодобрение'], ['full', 'permissions.full', 'Полный доступ'],
   ],
-  fake: [['full', 'Полный доступ'], ['edits', 'Автопринятие правок'], ['ask', 'Спрашивать разрешение']],
+  fake: [['full', 'permissions.full', 'Полный доступ'], ['edits', 'permissions.edits', 'Автопринятие правок'], ['ask', 'permissions.fake.ask', 'Спрашивать разрешение']],
 };
 
 export function canonicalPermission(provider, mode) {
@@ -18,8 +20,8 @@ export function canonicalPermission(provider, mode) {
 }
 
 export function permissionOptions(provider, unavailable = {}) {
-  return (choices[provider] ?? choices.fake).map(([value, label, legacy = false]) => ({
-    value, label, legacy, disabled: Boolean(unavailable[value]), reason: unavailable[value] ?? null,
+  return (choices[provider] ?? choices.fake).map(([value, labelKey, label, legacy = false]) => ({
+    value, label, labelKey, legacy, disabled: Boolean(unavailable[value]), reason: unavailable[value] ?? null,
   }));
 }
 

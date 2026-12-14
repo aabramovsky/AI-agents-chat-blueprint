@@ -43,7 +43,8 @@ function allowedPath(p) {
 
 export class Store {
   /** signalFile is rewritten after every change of the branch (section 4.5). */
-  constructor(gitDir, { signalFile = null } = {}) {
+  constructor(gitDir, { signalFile = null, readGit = git } = {}) {
+    this.readGit = readGit;
     this.gitDir = path.resolve(gitDir);
     this.signalFile = signalFile;
   }
@@ -92,12 +93,12 @@ export class Store {
   }
 
   head() {
-    const r = git(this.gitDir, ['rev-parse', '--verify', '-q', `${BRANCH}^{commit}`], { allowFail: true });
+    const r = this.readGit(this.gitDir, ['rev-parse', '--verify', '-q', `${BRANCH}^{commit}`], { allowFail: true });
     return r.status === 0 ? r.stdout.trim() : null;
   }
 
   chatInfoAt(commit) {
-    const r = git(this.gitDir, ['cat-file', 'blob', `${commit}:chat.json`], { allowFail: true });
+    const r = this.readGit(this.gitDir, ['cat-file', 'blob', `${commit}:chat.json`], { allowFail: true });
     if (r.status !== 0) return null;
     try { return JSON.parse(r.stdout); } catch { return null; }
   }
@@ -116,7 +117,7 @@ export class Store {
     } catch { /* a missed signal is covered by periodic re-checks */ }
   }
   #blobAt(commit, treePath) {
-    const r = git(this.gitDir, ['ls-tree', '-z', '--full-tree', commit, '--', treePath], { allowFail: true });
+    const r = this.readGit(this.gitDir, ['ls-tree', '-z', '--full-tree', commit, '--', treePath], { allowFail: true });
     const entry = /^(\d+) (\w+) ([0-9a-f]+)\t/.exec(r.stdout ?? '');
     return entry ? { mode: entry[1], type: entry[2], sha: entry[3] } : null;
   }
@@ -124,7 +125,7 @@ export class Store {
   /** Message files present at a commit: [{ id, blob }]. */
   listMessages(commit = this.head()) {
     if (!commit) return [];
-    const out = git(this.gitDir, ['ls-tree', '-r', '-z', '--full-tree', commit, '--', 'messages/']).stdout;
+    const out = this.readGit(this.gitDir, ['ls-tree', '-r', '-z', '--full-tree', commit, '--', 'messages/']).stdout;
     const list = [];
     for (const record of out.split('\0')) {
       const m = /^(\d+) (\w+) ([0-9a-f]+)\t(.+)$/.exec(record);
@@ -138,7 +139,7 @@ export class Store {
     const unique = [...new Set(shas)];
     const result = new Map();
     if (!unique.length) return result;
-    const out = git(this.gitDir, ['cat-file', '--batch'], { input: `${unique.join('\n')}\n`, raw: true }).stdout;
+    const out = this.readGit(this.gitDir, ['cat-file', '--batch'], { input: `${unique.join('\n')}\n`, raw: true }).stdout;
     let pos = 0;
     while (pos < out.length) {
       const nl = out.indexOf(0x0a, pos);
@@ -285,7 +286,7 @@ export class Store {
   }
 
   isAncestor(ancestor, descendant) {
-    return git(this.gitDir, ['merge-base', '--is-ancestor', ancestor, descendant], { allowFail: true }).status === 0;
+    return this.readGit(this.gitDir, ['merge-base', '--is-ancestor', ancestor, descendant], { allowFail: true }).status === 0;
   }
 
   /**

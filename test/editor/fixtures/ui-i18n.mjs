@@ -1,0 +1,18 @@
+// The window's i18n modules for page tests that inline the UI scripts: imports are stripped, so the shared
+// runtime, the browser module and both catalogs are put first. The language is fixed, never taken from the OS.
+import { readFileSync } from 'node:fs';
+import { fileURLToPath } from 'node:url';
+
+const root = fileURLToPath(new URL('../../../', import.meta.url));
+const read = file => readFileSync(root + file, 'utf8');
+const inline = (file, names) => `const {${names}} = (()=>{${read(file).replace(/^import .*;\r?\n/gm, '').replace(/\bexport /g, '')}\nreturn {${names}};})();`;
+
+export function i18nSupport(language = 'ru') {
+  return inline('src/i18n/runtime.mjs', 'createTranslator,normalizeLanguage,formatNumber,formatDate,renderDescriptor')
+    + inline('src/editor/ui/i18n.js', 't,tNodes,tStored,currentLanguage,setLanguage,loadCatalogs,useCatalogs,localizeStatic,formatDateTime,formatCount')
+    + inline('src/editor/ui/sidebar.js', 'createSidebar')
+    + inline('src/editor/ui/limits.js', 'createLimits,displayCost')
+    + inline('src/editor/ui/composer-resize.js', 'createComposerResize')
+    + inline('src/editor/ui/markdown.js', 'renderMarkdown')
+    + `useCatalogs({ru:${read('src/i18n/locales/ru.json')},en:${read('src/i18n/locales/en.json')}});setLanguage(${JSON.stringify(language)});\n`;
+}

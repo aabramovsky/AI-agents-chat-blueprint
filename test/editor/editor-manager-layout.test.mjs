@@ -95,7 +95,7 @@ test('manager layout: a foreign Git store stops the chat even when its GUI descr
   await x.manager.startChat(id);
   const runtime = x.manager.chatRuntime(id);
   clearInterval(runtime.timer); runtime.timer = null;
-  await until(() => [...runtime.agents.values()].every(a => !a.checking));
+  await until(() => [...runtime.agents.values()].every(a => !a.deliveryTask));
   const foreign = path.join(x.root, 'foreign.git'), store = path.join(x.chat.store, 'store.git'), saved = path.join(x.root, 'saved.git');
   Store.create(foreign, { chatId: 'another-chat' });
   assert.ok([foreign, store, saved].every(p => path.relative(x.root, p) && !path.relative(x.root, p).startsWith('..')));

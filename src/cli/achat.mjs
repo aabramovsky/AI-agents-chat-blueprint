@@ -5,7 +5,7 @@
 import { readFileSync, writeFileSync, mkdirSync, existsSync, rmSync } from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { openChat, initChat, join, leave, send, reply, retryOutgoing, statusOf, who, snapshot, ChatError, EXIT } from '../core/chat.mjs';
+import { openChat, initChat, join, leave, sendWithContext, reply, retryOutgoing, statusOf, who, snapshot, ChatError, EXIT } from '../core/chat.mjs';
 import { inbox, notify, markInline, read, ack, wait } from '../core/delivery.mjs';
 import { owedBy, owedTo, threadMessages, currentSummaries } from '../core/views.mjs';
 import { wireId } from '../core/identity.mjs';
@@ -16,6 +16,10 @@ import { StateError } from '../core/state.mjs';
 import { git, gitVersion, gitIsSupported, GitError } from '../core/git.mjs';
 import { createTransport, syncOnce } from '../transport/api.mjs';
 import { fetchRemoteHead } from '../transport/git.mjs';
+
+import { clientFor } from '../core/task-channel.mjs';
+const taskClient = clientFor(process.env.ACHAT_TASK_CHANNEL);
+delete process.env.ACHAT_TASK_CHANNEL;
 
 export const VERSION = JSON.parse(readFileSync(new URL('../../package.json', import.meta.url), 'utf8')).version;
 const FLAGS = new Set(['json', 'needs-reply', 'urgent', 'takeover', 'peek', 'mine', 'summary', 'watch', 'retry', 'no-sync', 'help', 'version', 'unread-only', 'inform']);
@@ -31,6 +35,8 @@ function parseArgs(argv) {
     if (!arg.startsWith('--')) { options._.push(arg); continue; }
     const eq = arg.indexOf('=');
     const key = eq > 0 ? arg.slice(2, eq) : arg.slice(2);
+    if (key.startsWith('task') && (!['task','task-stage','task-from'].includes(key) || Object.hasOwn(options, key)))
+      throw new ChatError('invalid or repeated task option');
     if (FLAGS.has(key)) { options[key] = true; continue; }
     const value = eq > 0 ? arg.slice(eq + 1) : argv[++i];
     if (value === undefined) throw new ChatError(`option --${key} needs a value`, EXIT.USAGE, 'usage');
@@ -142,23 +148,23 @@ const commands = {
     if (options.retry) {
       const results = retryOutgoing(ctx);
       const sync = ctx.config.transport && !options['no-sync'] && results.length ? await runSync(ctx) : null;
-      return { data: { retried: results, sync }, text: results.length ? results.map(r => `опубликовано: ${r.id}`).join('\n') : 'Неопубликованных черновиков нет.',
+      return { data: { retried: results, sync }, text: results.length ? results.map(r => `${r.cleanupPending ? 'Очистка отложена. ' : ''}опубликовано: ${r.id}`).join('\n') : 'Неопубликованных черновиков нет.',
         code: results.length ? EXIT.OK : EXIT.NOTHING };
     }
     let body = options.body ?? null;
     if (options['body-file']) body = readFileSync(options['body-file'], 'utf8');
     else if (body === null && !process.stdin.isTTY) body = readFileSync(0, 'utf8');
-    const result = send(ctx, { me: options.as, session: options.session ?? null, to: options.to ?? [], thread: options.thread, type: options.type,
+    const result = await sendWithContext(ctx, { task: options.task, taskFrom: options['task-from'], taskStage: options['task-stage'], me: options.as, session: options.session ?? null, to: options.to ?? [], thread: options.thread, type: options.type,
       needsReply: Boolean(options['needs-reply']), urgent: Boolean(options.urgent), status: options.status ?? null,
       replyTo: options['reply-to'] ?? null, closes: options.closes ?? [], supersedes: options.supersedes ?? null,
-      participant: options.participant ?? null, slug: options.slug ?? null, attach: options.attach ?? [], id: options.id ?? null, body: body ?? '' });
+      participant: options.participant ?? null, slug: options.slug ?? null, attach: options.attach ?? [], id: options.id ?? null, body: body ?? '' }, taskClient);
     let sync = 'none';
     if (ctx.config.transport) {
       if (options['no-sync']) sync = 'pending';
       else { const s = await runSync(ctx); sync = s.state === 'ok' ? 'ok' : s.state; }
     }
-    return { data: { id: result.id, commit: result.commit, duplicate: result.duplicate, sync },
-      text: `${result.duplicate ? 'уже было опубликовано' : 'опубликовано'}: ${result.id}${sync !== 'none' && sync !== 'ok' ? `\nсинхронизация: ${sync} (сообщение сохранено локально и уйдёт при следующей синхронизации)` : ''}` };
+    return { data: { id: result.id, commit: result.commit, duplicate: result.duplicate, sync, cleanupPending: result.cleanupPending, taskSkipped: result.taskSkipped },
+      text: `${result.taskSkipped ? 'Метка задачи не поместилась. ' : ''}${result.cleanupPending ? 'Очистка отложена. ' : ''}${result.duplicate ? 'уже было опубликовано' : 'опубликовано'}: ${result.id}${sync !== 'none' && sync !== 'ok' ? `\nсинхронизация: ${sync} (сообщение сохранено локально и уйдёт при следующей синхронизации)` : ''}` };
   },
 
   async reply(options) {
@@ -167,15 +173,15 @@ const commands = {
     let body = options.body ?? null;
     if (options['body-file']) body = readFileSync(options['body-file'], 'utf8');
     else if (body === null && !process.stdin.isTTY) body = readFileSync(0, 'utf8');
-    const result = reply(ctx, { me: options.as, ref: options._[0], type: options.type ?? null, body: body ?? '', session: options.session ?? null,
+    const result = reply(ctx, { taskStage: options['task-stage'], me: options.as, ref: options._[0], type: options.type ?? null, body: body ?? '', session: options.session ?? null,
       needsReply: Boolean(options['needs-reply']), urgent: Boolean(options.urgent), closes: options.closes ?? [], attach: options.attach ?? [] });
     let sync = 'none';
     if (ctx.config.transport) {
       if (options['no-sync']) sync = 'pending';
       else { const s = await runSync(ctx); sync = s.state; }
     }
-    return { data: { id: result.id, commit: result.commit, duplicate: result.duplicate, sync },
-      text: `ответ опубликован: ${result.id}${sync !== 'none' && sync !== 'ok' ? `\nсинхронизация: ${sync} (сообщение сохранено локально и уйдёт при следующей синхронизации)` : ''}` };
+    return { data: { id: result.id, commit: result.commit, duplicate: result.duplicate, sync, cleanupPending: result.cleanupPending },
+      text: `${result.cleanupPending ? 'Очистка отложена. ' : ''}ответ опубликован: ${result.id}${sync !== 'none' && sync !== 'ok' ? `\nсинхронизация: ${sync} (сообщение сохранено локально и уйдёт при следующей синхронизации)` : ''}` };
   },
 
   async inbox(options) {
@@ -355,6 +361,8 @@ const HELP = `agents-chat ${VERSION}
 join/connect --name <имя> задаёт понятное имя участника. leave завершает привязку сессии; прощание отправляется обычным сообщением.
 notify/wait --inform доставляют также адресованные сообщения к сведению; ответ на них не обязателен.
 Редактор проектов и команд: editor [--home <каталог данных>] [--no-open].
+Поручение: question --needs-reply или review-request. Продолжение: --task-from <id>. Отдельная задача: --task new. Без задачи: --task none.
+Этап send или reply: --task-stage work|review|fix|recheck|requirements|escalation.
 Ответить на сообщение: reply <id> --as <id> --body "текст" (или --body-file <путь>).
 Новое сообщение: send --as <id> --to 'id1,id2' --thread <тема> --type question|answer|review-request|review|note|status|summary [--needs-reply] --body "текст".
 Несколько адресатов: одно значение в кавычках через запятую, либо --to id1 --to id2, либо all — всем участникам.
@@ -372,6 +380,10 @@ export async function main(argv) {
     options = parseArgs(argv);
     if (options.version) { process.stdout.write(`${VERSION}\n`); return EXIT.OK; }
     const name = options._.shift();
+    if ((options.task != null || options['task-from'] != null) && name !== 'send' ||
+        options['task-stage'] != null && !['send','reply'].includes(name) ||
+        options.retry && ['task','task-from','task-stage'].some(k => k in options))
+      throw new ChatError('invalid task options for command');
     if (!name || options.help || name === 'help') { process.stdout.write(`${HELP}\n`); return name || options.help ? EXIT.OK : EXIT.USAGE; }
     const command = commands[name];
     if (!command) throw new ChatError(`unknown command: ${name}`, EXIT.USAGE, 'usage');

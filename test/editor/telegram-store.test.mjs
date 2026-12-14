@@ -17,13 +17,37 @@ const DUMMY = `${4242}:${'D'.repeat(35)}`;          // shaped like a token, obvi
 test('settings start disabled, are checked, and survive a restart', t => {
   const home = folder(t);
   const store = open(home);
-  assert.deepEqual(store.config, { v: 1, enabled: false, ownerId: null, machineName: '', staleSeconds: 300 });
+  assert.deepEqual(store.config, { v: 1, enabled: false, ownerId: null, machineName: '', staleSeconds: 300,
+    forwardService: false, forwardAgentMessages: false, voiceReplies: false });
   store.saveConfig({ enabled: true, ownerId: '5001', machineName: '  винда ' });
-  assert.deepEqual(open(home).config, { v: 1, enabled: true, ownerId: 5001, machineName: 'винда', staleSeconds: 300 });
+  assert.deepEqual(open(home).config, { v: 1, enabled: true, ownerId: 5001, machineName: 'винда', staleSeconds: 300,
+    forwardService: false, forwardAgentMessages: false, voiceReplies: false });
   for (const patch of [{ ownerId: -1 }, { ownerId: 'abc' }, { ownerId: 1.5 }, { enabled: 'yes' }, { machineName: 'a\nb' }, { machineName: 'x'.repeat(41) }, { staleSeconds: 5 }, { token: 'x' }])
     assert.throws(() => store.saveConfig(patch), { code: 'invalid' }, JSON.stringify(patch));
   assert.equal(open(home).config.ownerId, 5001, 'a refused change writes nothing');
   assert.ok(!readFileSync(join(home, 'config', 'telegram.json'), 'utf8').includes('token'));
+});
+
+test('existing connections opt into each forwarding preference independently', t => {
+  const home = folder(t);
+  mkdirSync(join(home, 'config'));
+  const file = join(home, 'config', 'telegram.json');
+  const previous = JSON.stringify({ v: 1, enabled: true, ownerId: 5001, machineName: 'work' });
+  writeFileSync(file, previous);
+  const store = open(home);
+  assert.equal(store.config.forwardService, false);
+  assert.equal(store.config.forwardAgentMessages, false);
+  assert.equal(store.config.voiceReplies, false);
+  assert.equal(readFileSync(file, 'utf8'), previous);
+  store.saveConfig({ forwardService: true });
+  open(home).saveConfig({ forwardAgentMessages: true });
+  for (const patch of [{ forwardService: 'false' }, { forwardAgentMessages: 1 }, { forwardAgentMessages: null }, { voiceReplies: 1 }])
+    assert.throws(() => store.saveConfig(patch), { code: 'invalid' });
+  const next = open(home);
+  assert.equal(next.config.forwardAgentMessages, true);
+  assert.equal(next.config.forwardService, true);
+  next.saveConfig({ forwardService: false, voiceReplies: true });
+  assert.deepEqual(open(home).config, { ...JSON.parse(previous), staleSeconds: 300, forwardService: false, forwardAgentMessages: true, voiceReplies: true });
 });
 
 test('state is written at once and a damaged file is put aside with a notice', t => {
@@ -37,7 +61,10 @@ test('state is written at once and a damaged file is put aside with a notice', t
   writeFileSync(join(home, 'state', 'telegram.json'), '{ "lastUpdateId": 41, "chats": ');
   const again = open(home);
   assert.deepEqual(again.state, { v: 1, lastUpdateId: null, bot: null, control: null, chats: {} });
-  assert.match(again.takeNotice(), /повреждено.*привязать снова/);
+  const notice = again.takeNotice();
+  assert.match(notice.text, /повреждено.*привязать снова/);
+  assert.equal(notice.i18n.key, 'service.telegram.stateReset');
+  assert.match(notice.i18n.params.file, /^telegram.json.broken-/);
   assert.equal(again.takeNotice(), null, 'the notice is given once');
   assert.ok(readdirSync(join(home, 'state')).some(name => name.startsWith('telegram.json.broken-')), 'the damaged file is kept');
 });

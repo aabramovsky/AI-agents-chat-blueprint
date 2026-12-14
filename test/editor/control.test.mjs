@@ -9,6 +9,7 @@ import { createTelegramService } from '../../src/editor/telegram/service.mjs';
 import { provisionTelegramGroup } from '../../src/editor/telegram/provisioner.mjs';
 import { startServer } from '../../src/editor/server.mjs';
 import { controlRequest } from '../../src/editor/control-cli.mjs';
+import { t as translate } from '../../src/i18n/node.mjs';
 import { scratch, cleanup } from '../core/helpers.mjs';
 
 async function fixture(t) {
@@ -20,6 +21,26 @@ async function fixture(t) {
 }
 async function until(fn) { for (let i = 0; i < 1000; i++) { if (fn()) return; await new Promise(r => setTimeout(r, 10)); } throw new Error('timeout'); }
 const agent = { id: 'coordinator', name: 'Координатор', provider: 'fake', model: 'small', prompt: '', coordinator: true };
+
+test('Telegram service supports combined setup and forwarding-only edits without activating Telegram', async t => {
+  const { home, manager } = await fixture(t);
+  const service = createTelegramService({ home, manager, options: { replySpeech: { ready: () => true } } });
+  try {
+    const first = await service.configure({ enabled: false, machineName: 'test', forwardService: true, forwardAgentMessages: false, voiceReplies: true });
+    assert.equal(first.voiceReplies, true);
+    assert.equal(first.forwardService, true);
+    assert.equal(first.forwardAgentMessages, false);
+    const second = await service.configure({ forwardAgentMessages: true });
+    assert.equal(second.voiceReplies, true);
+    assert.equal((await service.configure({ voiceReplies: false })).voiceReplies, false);
+    assert.equal(second.forwardService, true);
+    assert.equal(second.forwardAgentMessages, true);
+    assert.equal(second.enabled, false);
+    assert.equal(second.machineName, 'test');
+    await assert.rejects(service.configure({ forwardService: 'true' }), { code: 'invalid' });
+    assert.equal(service.status().forwardService, true);
+  } finally { await service.close(); }
+});
 
 test('commands create/start a real Manager chat; mapping requires an explicit operation; origin survives queued input', async t => {
   const f = await fixture(t), mapped = [], cmd = createCommands({ manager: f.manager, telegram: () => ({ mapChat: (...args) => mapped.push(args) }) });
@@ -90,6 +111,67 @@ test('control is one resumable managed chat; service does not create mappings or
   assert.equal(f.manager.chat(a.chatId).agents[0].name, 'Прежнее имя · Control');
   assert.equal(f.manager.chat(a.chatId).agents[0].session.id, session);
   assert.equal(f.manager.snapshot().chats.length, 1);
+});
+
+test('a new controller carries the program name mark; a save without rename keeps it, a rename ends it, legacy and other agents get none', async t => {
+  const f = await fixture(t);
+  writeFileSync(path.join(f.home, 'config', 'telegram-control.json'), JSON.stringify({ v: 1, provider: 'fake', model: 'small', effort: null }));
+  const bridge = { status: () => ({ enabled: true, control: { telegramBound: true } }), bindControl: () => {}, start: async () => {}, stop: async () => {}, close: async () => {}, configure: async () => {} };
+  const { chatId, agentId } = await createTelegramService({ ...f, bridgeFactory: () => bridge }).prepareControl();
+  let m = f.manager;
+  const view = () => m.viewChat(m.chat(chatId)).agents[0];
+  const file = () => readFileSync(path.join(m.storage.chatDir(chatId), 'chat.json'));
+  const stored = () => JSON.parse(file()).agents[0];
+  // What the GUI sends for a member, with the given changes.
+  const member = (a, changes = {}) => ({ id: a.id, name: a.name, ...(a.defaultName ? { defaultName: a.defaultName } : {}), provider: a.provider, model: a.model,
+    effort: a.effort, prompt: a.prompt, coordinator: a.coordinator, permissions: a.permissions, paths: a.paths, ...changes });
+  const save = async changes => { const chat = m.chat(chatId); await m.updateChat(chatId, { teamRevision: chat.teamRevision ?? 0, agents: [member(view(), changes)] }); return view(); };
+  // The stored name is canonical Russian, the same text as the Russian window label; the mark is stored with it.
+  assert.equal(view().name, translate('ru', 'ui.team.controlAgentName'));
+  assert.equal(view().defaultName, true); assert.equal(stored().name, 'Управляющий агент'); assert.equal(stored().defaultName, true);
+  // A save without a rename keeps the mark: the GUI sends it back with the stored name, another client may omit it.
+  assert.equal((await save({ model: 'large' })).defaultName, true);
+  const omitted = member(view(), { prompt: 'Новая задача' }); delete omitted.defaultName;
+  await m.updateChat(chatId, { teamRevision: m.chat(chatId).teamRevision, agents: [omitted] });
+  assert.equal(view().defaultName, true); assert.equal(view().prompt, 'Новая задача'); assert.equal(view().model, 'large');
+  // A language switch changes no stored byte of the team.
+  const before = file();
+  m.configureLanguage({ language: 'en' });
+  assert.deepEqual(file(), before); assert.equal(view().name, 'Управляющий агент');
+  // The mark survives a restart and a repeated ensure of the controller.
+  await m.close({ stopAgents: true });
+  m = await openManager({ home: f.home, drivers: { fake: fakeDriver({ step: 1 }) }, pollMs: 25 });
+  t.after(() => m.close({ stopAgents: true }));
+  assert.equal(view().defaultName, true); assert.equal(view().name, 'Управляющий агент');
+  assert.deepEqual(await createTelegramService({ home: f.home, manager: m, bridgeFactory: () => bridge }).prepareControl(), { chatId, agentId });
+  assert.equal(view().defaultName, true);
+  // The rule itself: only an unchanged name without an explicit rename keeps the mark, and no client can set it.
+  const marked = m.chat(chatId).agents[0], spec = changes => member(marked, changes);
+  const keeps = (list, previous) => m.team(list, previous)[0].defaultName === true;
+  assert.equal(keeps([spec()], [marked]), true);
+  assert.equal(keeps([spec({ defaultName: undefined })], [marked]), true);
+  assert.equal(keeps([spec({ defaultName: false })], [marked]), false, 'an explicit rename to the same text');
+  assert.equal(keeps([spec({ name: 'Control agent' })], [marked]), false, 'a typed translation is the owner\'s name');
+  assert.equal(keeps([spec({ name: 'Мой контроллер' })], [marked]), false);
+  assert.equal(keeps([spec()], []), false, 'a new participant');
+  assert.equal(keeps([spec()], [{ ...marked, defaultName: undefined }]), false, 'a participant without the mark');
+  // An explicit rename, even to the same text, ends the mark for good.
+  assert.equal((await save({ defaultName: false })).defaultName, undefined);
+  assert.equal(stored().defaultName, undefined); assert.equal(stored().name, 'Управляющий агент');
+  assert.equal((await save({ defaultName: true })).defaultName, undefined);
+  // A controller without the mark (an older installation) is not marked by its name when it is ensured again.
+  for (const name of ['Управляющий агент', 'Пример · Control']) {
+    m.chat(chatId).agents[0].name = name; m.storage.saveChat(chatId);
+    await createTelegramService({ home: f.home, manager: m, bridgeFactory: () => bridge }).prepareControl();
+    assert.equal(view().name, name); assert.equal(view().defaultName, undefined);
+  }
+  // Other agents never carry the mark, whatever a client sends.
+  const project = m.saveProject({ name: 'Work', paths: [f.projectDir] });
+  const chat = await m.createChat({ projectId: project.id, name: 'Team', agents: [{ ...agent, name: 'Управляющий агент', defaultName: true }] });
+  assert.equal(chat.agents[0].defaultName, undefined);
+  const added = await m.addAgent(chat.id, { id: 'helper', name: 'Control agent', provider: 'fake', model: 'small', defaultName: true });
+  assert.ok(added.agents.every(a => a.defaultName === undefined));
+  await m.close({ stopAgents: true }); // Before the fixture removes the folder.
 });
 
 test('broken control settings leave the editor usable and can be repaired by saving settings', async t => {

@@ -6,7 +6,9 @@
 its first change; without it this script takes the lock itself. It unpacks the pinned packages, copies the component code, writes the launcher and finally
 <Root>/app/component.json. That file is removed first and written last: while it is absent the
 component is not installed. Whatever is already in place and byte-identical is kept; anything
-missing or changed is rebuilt beside its final place and renamed in. <Root>/data is not touched.
+missing or changed is rebuilt beside its final place and renamed in. <Root>/data is not touched,
+nor is <Root>/language.json, the copy of the program's language that the login window reads.
+The component code is app/*.py and the login window's texts app/locales/{ru,en}.json.
 
 Everything is printed to standard output, in ASCII: the caller is Windows PowerShell 5.1.
 Exit codes: 0 done, 2 the account is in use by the helper or a login window, 1 anything else.
@@ -34,6 +36,9 @@ echo.
 pause
 exit /b %STATUS%
 """
+
+
+LOCALES = ("ru", "en")
 
 
 class Failed(Exception):
@@ -125,6 +130,11 @@ def install(root: Path, source: Path, cache: Path, python_name: str, locked: boo
             print("Packages unpacked.")
 
         code = {path.name: path.read_bytes() for path in sorted((source / "app").glob("*.py"))}
+        for language in LOCALES:
+            texts = source / "app" / "locales" / (language + ".json")
+            if not texts.is_file():
+                raise Failed("The login window texts are missing: app/locales/" + language + ".json")
+            code["locales/" + language + ".json"] = texts.read_bytes()
         if place(app, code):
             print("Component code copied.")
 
@@ -145,6 +155,11 @@ def install(root: Path, source: Path, cache: Path, python_name: str, locked: boo
         if check.returncode != 0:
             raise Failed("The installed runtime does not start.")
         version, protocol, telethon = check.stdout.split()
+        # The login window reads its texts from the installed copy: both catalogs, the same keys.
+        texts = subprocess.run([str(python), "-X", "utf8", "-c", "import connect; print(connect.check_catalogs())"],
+                               capture_output=True, text=True, timeout=180, cwd=str(root))
+        if texts.returncode != 0 or not texts.stdout.strip().isdigit():
+            raise Failed("The login window texts are damaged.")
 
         for old in runtime.iterdir():                # earlier pinned versions are not kept
             if old.is_dir() and old.name not in (python_name, site.name):

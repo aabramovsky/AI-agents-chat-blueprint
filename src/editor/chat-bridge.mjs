@@ -16,16 +16,20 @@ import { fork } from 'node:child_process';
 import path from 'node:path';
 import { initChat, openChat, snapshot, unreadOf, who,
   join as joinChat, leave as leaveChat } from '../core/chat.mjs';
-import { Store } from '../core/store.mjs';
+import { Store, sha256 } from '../core/store.mjs';
 import { notify, markInline, launcherOf } from '../core/delivery.mjs';
 import { recipientsOf, withdrawnByAuthor } from '../core/views.mjs';
 import { parseMessage } from '../core/format.mjs';
 import { userGuide } from '../adapters/recovery.mjs';
 import { agentFolders } from './agent-folders.mjs';
 import { samePath } from './session-binding.mjs';
+import { directConversationFiles, ensureRouteFiles, managedConversationFiles } from './managed-routes.mjs';
 import { participantIdentity, readBinding } from '../core/identity.mjs';
 import { activateBinding, registerIdentities, bridgeHead, exportBridgeRecords, importBridgeRecord,
   receivedPosition, validateBridgeAck } from '../core/bridge.mjs';
+
+import { historySources } from './history-git.mjs';
+import { checkSender, messagePage } from './team-git.mjs';
 
 export const SESSION = 'editor';
 const CLI = fileURLToPath(new URL('../cli/achat.mjs', import.meta.url));
@@ -33,47 +37,20 @@ const INLINE_CHARS = 3000;
 const TEXT_LIMIT = 6000;
 const REMINDER_CHECK_MS = 30000;
 
-const psQuote = text => `'${String(text).replace(/'/g, "''")}'`;
 const shQuote = text => `'${String(text).replace(/'/g, `'\\''`)}'`;
 
 /** Launchers inside the chat root: the command an agent pastes to run the chat tool. */
-function writeLaunchers(root, node, cli) {
-  const adapter = path.resolve(path.dirname(cli), '../adapters/cli.mjs');
-  const files = {
-    'chat.ps1': [
-      "$ErrorActionPreference = 'Stop'",
-      '[Console]::OutputEncoding = [Text.UTF8Encoding]::new($false)',
-      '$OutputEncoding = [Text.UTF8Encoding]::new($false)',
-      '$oldOptions = $env:NODE_OPTIONS; $oldNodePath = $env:NODE_PATH',
-      `$entry = ${psQuote(cli)}`,
-      '$forwardArgs = @($args)',
-      'if ($forwardArgs.Count -gt 0 -and $forwardArgs[0] -eq \'adapter\') {',
-      `    $entry = ${psQuote(adapter)}`,
-      '    $forwardArgs = @($forwardArgs | Select-Object -Skip 1)',
-      '}',
-      'try {',
-      '    $env:NODE_OPTIONS = $null; $env:NODE_PATH = $null',
-      `    & ${psQuote(node)} $entry @forwardArgs --chat $PSScriptRoot`,
-      '    $achatExit = $LASTEXITCODE',
-      '} finally { $env:NODE_OPTIONS = $oldOptions; $env:NODE_PATH = $oldNodePath }',
-      'exit $achatExit', '',
-    ].join('\r\n'),
-    'chat.sh': [
-      '#!/bin/sh',
-      'dir=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)',
-      `entry=${shQuote(cli)}`,
-      `if [ "\${1:-}" = adapter ]; then shift; entry=${shQuote(adapter)}; fi`,
-      `NODE_OPTIONS= NODE_PATH= exec ${shQuote(node)} "$entry" "$@" --chat "$dir"`, '',
-    ].join('\n'),
-  };
-  for (const [name, content] of Object.entries(files)) {
-    // Windows PowerShell 5.1 otherwise reads Unicode installation paths as ANSI.
-    const text = name.endsWith('.ps1') ? '\uFEFF' + content : content;
-    const file = path.join(root, name);
-    let current = null;
-    try { current = readFileSync(file, 'utf8'); } catch { /* not written yet */ }
-    if (current !== text) writeFileSync(file, text);
-    if (name.endsWith('.sh')) { try { chmodSync(file, 0o755); } catch { /* no modes on this file system */ } }
+function writeLaunchers(root, node, cli, installation) {
+  if (installation) {
+    ensureRouteFiles(root, managedConversationFiles(installation));
+  } else {
+    for (const [name, text] of Object.entries(directConversationFiles(node, cli))) {
+      const file = path.join(root, name);
+      let current = null;
+      try { current = readFileSync(file, 'utf8'); } catch { /* not written yet */ }
+      if (current !== text) writeFileSync(file, text);
+      if (name.endsWith('.sh')) { try { chmodSync(file, 0o755); } catch { /* no modes on this file system */ } }
+    }
   }
   return path.join(root, process.platform === 'win32' ? 'chat.ps1' : 'chat.sh');
 }
@@ -150,8 +127,8 @@ function chatAt(root, chatId) {
 }
 
 /** Launchers, the readme and the launcher recorded in the local state of the chat, for where the chat stands now. */
-function settle(root, chatId, { node, cli }) {
-  const launcher = writeLaunchers(root, node, cli);
+function settle(root, chatId, { node, cli, installation }) {
+  const launcher = writeLaunchers(root, node, cli, installation);
   writeReadme(root, chatId);
   let ctx = openChat(root);
   if (ctx.config.launcher !== launcher || ctx.config.launcherCommand || ctx.config.editorManaged !== true) {
@@ -178,6 +155,15 @@ function remember(cache, key, make) {
 
 /** The core calls themselves. Runs inside the helper process; every method blocks until Git is done. */
 export const core = {
+  historySources,
+  teamBody(root, { chatId, id, sha }) {
+    const ctx = chatAt(root, chatId);
+    const bytes = ctx.store.readMessageBytes(id);
+    if (!bytes || sha256(bytes) !== sha) throw refuse('conflict', 'team message changed');
+    return { body: parseMessage(bytes).body };
+  },
+  teamPage(root, { chatId, ...args }) { return messagePage(chatAt(root, chatId), args); },
+  teamSender(root, { chatId, request }) { return checkSender(chatAt(root, chatId), request); },
   bridgeStatus(root, { chatId }) { return readBinding(chatAt(root, chatId).root); },
   bridgeActivate(root, { chatId, ...args }) { return activateBinding(chatAt(root, chatId), args); },
   bridgeRegister(root, { chatId, ...args }) { return registerIdentities(chatAt(root, chatId), args); },
@@ -190,13 +176,13 @@ export const core = {
    * Make the message store of a new chat inside the existing folder `root`, with the chat id the editor
    * has chosen, and point its launchers at this program. Refused when a store is already there.
    */
-  create(root, { chatId, node = process.execPath, cli = CLI } = {}) {
+  create(root, { chatId, node = process.execPath, cli = CLI, installation = null } = {}) {
     if (!CHAT_ID.test(chatId ?? '')) throw refuse('invalid', 'a chat id is required to create a message store');
     if (!existsSync(root)) throw refuse('store-missing', `the chat root does not exist: ${root}`);
     if (Store.exists(path.join(root, 'store.git'))) throw refuse('store-exists', `a message store already exists: ${root}`);
     initChat(root, { chatId });
     expectStore(root, chatId);
-    return settle(root, chatId, { node, cli });
+    return settle(root, chatId, { node, cli, installation });
   },
 
   /**
@@ -204,9 +190,33 @@ export const core = {
    * which is checked before anything is written. Launchers and the readme are brought up to date for
    * where the chat stands now.
    */
-  open(root, { chatId, node = process.execPath, cli = CLI } = {}) {
+  open(root, { chatId, node = process.execPath, cli = CLI, installation = null } = {}) {
     expectStore(root, chatId);
-    return settle(root, chatId, { node, cli });
+    return settle(root, chatId, { node, cli, installation });
+  },
+
+  // Verify the retained conversation before retirement. Only an explicit
+  // export needs the formatted bodies copied to the manager.
+  archive(root, { chatId, checkHead, verifyOnly = false }) {
+    verified.delete(root);
+    const ctx = chatAt(root, chatId);
+    if (checkHead !== undefined) return { matches: ctx.store.head() === checkHead };
+    const snap = snapshot(ctx);
+    const ids = new Map(ctx.store.listMessages(snap.head).map(entry => [entry.id, entry.blob]));
+    const all = snap.messages.filter(m => m.valid && m.fields.type !== 'participant');
+    const messages = [];
+    for (let i = 0; i < all.length; i += 100) {
+      const page = all.slice(i, i + 100);
+      const blobs = ctx.store.readBlobs(page.map(m => ids.get(m.id)));
+      for (const m of page) {
+        const bytes = blobs.get(ids.get(m.id));
+        if (!bytes) throw Error('Missing conversation message');
+        if (verifyOnly) continue;
+        const f = m.fields;
+        messages.push(`[${f.createdAt ?? m.id}] ${f.from} → ${f.to} · ${f.thread} · ${f.type}\n${m.id}\n${parseMessage(bytes).body}`);
+      }
+    }
+    return verifyOnly ? { head: snap.head } : { head: snap.head, messages };
   },
 
   /** Is the store at `root` there and this chat's? Reads only. Throws like `open`, with kind 'store-missing' or 'store-mismatch'. */
@@ -291,8 +301,9 @@ export const core = {
    */
   pending(root, { id, boundary, context = false, chatId }) {
     const ctx = chatAt(root, chatId);
-    const note = notify(ctx, { me: id, session: SESSION, boundary, inlineChars: ctx.limits.inlineChars || INLINE_CHARS, inform: true, excludeCards: true });
-    const result = note.notify ? { token: note.token, inline: note.inline, text: note.text, count: note.count } : null;
+    let batch;
+    const note = notify(ctx, { capture: value => { batch = value; }, me: id, session: SESSION, boundary, inlineChars: ctx.limits.inlineChars || INLINE_CHARS, inform: true, excludeCards: true });
+    const result = note.notify ? { token: note.token, inline: note.inline, text: note.text, count: note.count, ...(context && { batch }) } : null;
     return context ? { note: result, membership: core.membership(root, { id, chatId }) } : result;
   },
 
@@ -366,7 +377,8 @@ export const core = {
  * then waits for the provider to end. Seen live: the first join hung until its two-minute timeout.
  */
 export class ChatWorker {
-  constructor() {
+  constructor(installation = null) {
+    this.installation = installation;
     this.child = fork(fileURLToPath(new URL('./chat-worker.mjs', import.meta.url)), [], { execArgv: [], serialization: 'advanced', stdio: ['ignore', 'ignore', 'ignore', 'ipc'], windowsHide: true });
     this.child.unref();
     this.child.channel?.unref();           // kept referenced only while an answer is awaited
@@ -396,7 +408,7 @@ export class ChatWorker {
       const id = this.next++;
       if (!this.waiting.size) this.child.channel?.ref();
       this.waiting.set(id, { resolve, reject });
-      this.child.send({ id, op, root, args }, error => { if (error && this.waiting.has(id)) { this.settle(id); reject(error); } });
+      this.child.send({ id, op, root, args, installation: this.installation }, error => { if (error && this.waiting.has(id)) { this.settle(id); reject(error); } });
     });
   }
 
@@ -571,6 +583,8 @@ export class ChatLink {
       `  ${run} reply <id сообщения> --as ${agent.id} --body-file <путь>`,
       `  ${run} help`,
       ...(this.bash ? [`Это запись для PowerShell. В bash те же команды начинаются с ${this.bash} вместо «${run}».`] : []),
+      'Поручение — question с --needs-reply, ревью — review-request, исправление — --task-stage fix. Отвечай через reply. Для продолжения укажи --task-from <id сообщения>.',
+      ...(agent.provider === 'opencode' ? [] : ['Самостоятельную задачу начинай через send --task new.']),
       'Несколько адресатов пиши одним значением в кавычках, как показано: без кавычек оболочка разобьёт список. `--to all` — всем участникам.',
       'Темы можно писать по-русски: `--thread команда/перекличка`. Буквы, цифры и дефис, подтемы через /, без пробелов; регистр приводится к строчному (Unicode NFKC), максимум 120 кодовых точек.',
       'Команда send сообщает, что сообщение опубликовано; дошло ли оно до адресата, владелец видит в окне редактора.',

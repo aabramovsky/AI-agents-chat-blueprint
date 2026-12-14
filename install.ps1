@@ -2,6 +2,9 @@
 param(
     [Parameter(Mandatory=$true)][string]$Target,
     [string]$RuntimeArchive,
+    [ValidateSet('standalone','editor')][string]$DataScope,
+    [string]$EditorHome,
+    [ValidateSet('ru','en')][string]$EditorLanguage,
     [switch]$Rollback
 )
 $ErrorActionPreference = 'Stop'
@@ -17,13 +20,19 @@ $sourceRoot = $PSScriptRoot
 $targetRoot = [IO.Path]::GetFullPath($Target)
 $localDir = Join-Path $targetRoot '.local'
 [IO.Directory]::CreateDirectory($localDir) | Out-Null
+$scopeArgs = @()
+if ($DataScope) { $scopeArgs += @('--data-scope',$DataScope) }
+if ($EditorHome) { $scopeArgs += @('--editor-home',[IO.Path]::GetFullPath($EditorHome)) }
+if ($EditorLanguage) { $scopeArgs += @('--language',$EditorLanguage) }
 $oldOptions=$env:NODE_OPTIONS; $oldNodePath=$env:NODE_PATH
 try {
     $env:NODE_OPTIONS=$null; $env:NODE_PATH=$null
     if ($Rollback) {
-        $selection = Get-Content -Raw -LiteralPath (Join-Path $localDir 'installation.json') | ConvertFrom-Json
+        $selection = Get-Content -Encoding UTF8 -Raw -LiteralPath (Join-Path $localDir 'installation.json') | ConvertFrom-Json
+        if ($selection.node -cnotmatch '^[A-Za-z0-9._/-]+$' -or ($selection.node -split '/') -contains '' -or ($selection.node -split '/') -contains '.' -or ($selection.node -split '/') -contains '..') { throw 'Invalid current runtime selection' }
         $runtimeExe = Join-Path $targetRoot $selection.node
-        & $runtimeExe (Join-Path $sourceRoot 'bootstrap/install.mjs') --target $targetRoot --rollback
+        if ((Get-Digest $runtimeExe) -ne $selection.nodeSha256) { throw 'Current runtime checksum mismatch' }
+        & $runtimeExe (Join-Path $sourceRoot 'bootstrap/install.mjs') --target $targetRoot --rollback @scopeArgs
         exit $LASTEXITCODE
     }
     $lockSpec = Get-Content -Raw -LiteralPath (Join-Path $sourceRoot 'runtime-lock.json') | ConvertFrom-Json
@@ -79,12 +88,19 @@ try {
         } else { Copy-Item -LiteralPath (Join-Path $stage $entryName) -Destination $destination }
     }
     $runtimeExe=Join-Path $runtimeDir 'node.exe'
-    & $runtimeExe (Join-Path $sourceRoot 'bootstrap/install.mjs') --target $targetRoot --package $sourceRoot --node $runtimeExe
+    $receipt = & $runtimeExe (Join-Path $sourceRoot 'bootstrap/install.mjs') --target $targetRoot --package $sourceRoot --node $runtimeExe @scopeArgs
     $achatExit=$LASTEXITCODE
-    if ($achatExit -ne 0) { throw "Installation failed ($achatExit); previous selection retained" }
+    if ($achatExit -ne 0) { throw "Installation failed ($achatExit); inspect the selection and any transition journal before restarting" }
+    $prepared = $receipt | ConvertFrom-Json
+    if ($prepared.editorStatus -eq 'pending') {
+        if (-not $EditorHome) { throw 'Pass the expected EditorHome to finalize the pending installation.' }
+        $receipt = & $runtimeExe (Join-Path $sourceRoot 'bootstrap/install.mjs') --target $targetRoot --finalize-editor --expected-version $prepared.version --operation $prepared.editorOperation @scopeArgs
+        if ($LASTEXITCODE -ne 0) { throw 'Program installed, but Editor identity was not confirmed. Diagnose the pending operation before starting.' }
+    }
     # Staging is retained on failure for diagnosis, and cleaned only after success.
     foreach ($entryName in @($platform.archive,'node.exe','LICENSE')) { Remove-Item -LiteralPath (Join-Path $stage $entryName) }
     Remove-Item -LiteralPath $stage
+    $receipt
     exit 0
 } catch { [Console]::Error.WriteLine($_.Exception.Message); exit 1 }
 finally { $env:NODE_OPTIONS=$oldOptions; $env:NODE_PATH=$oldNodePath }
