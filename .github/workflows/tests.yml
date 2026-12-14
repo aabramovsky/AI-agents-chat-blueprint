@@ -27,6 +27,14 @@ jobs:
         run: |
           node --version
           git --version
+      - name: Check the Windows PowerShell compiler used for the task channel
+        if: runner.os == 'Windows'
+        shell: powershell
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $elapsed = Measure-Command { Add-Type -LiteralPath (Resolve-Path 'src/core/TaskPipe.cs').Path }
+          Write-Output "TaskPipe compilation took $($elapsed.TotalMilliseconds) ms"
+          if (-not ('TaskPipe' -as [type])) { throw 'TaskPipe is unavailable' }
       - name: Test suite
         run: node scripts/test.mjs
         env:

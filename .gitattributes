@@ -1,5 +1,6 @@
 * text=auto
 .gitattributes text eol=lf
+LICENSE text eol=lf
 *.sh text eol=lf
 *.mjs text eol=lf
 *.py text eol=lf
