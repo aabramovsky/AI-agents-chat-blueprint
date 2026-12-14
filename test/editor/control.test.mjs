@@ -248,6 +248,7 @@ test('updated controller instructions arrive once on next real GUI input, surviv
 
 test('HTTP control request cannot forge the GUI origin to elevate Telegram scope', async t => {
   const f = await fixture(t);
+  f.manager.configureLanguage({ language: 'ru' });
   const bridge = { status: () => ({ mappings: [] }), close: async () => {} };
   const service = createTelegramService({ ...f, bridgeFactory: () => bridge });
   const app = await startServer({ home: f.home, manager: f.manager, telegramService: service });

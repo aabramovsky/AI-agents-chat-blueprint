@@ -71,6 +71,7 @@ test('legacy binding is adopted in place, keeps native session and settings, and
 
 test('direct model selection preserves the role and recovers a changed provider without a GUI', async t => {
   const f = await fixture(t), m = f.manager;
+  m.configureLanguage({ language: 'ru' });
   writeFileSync(join(f.home, 'config/telegram-control.json'), JSON.stringify({ v: 1, provider: 'fake', model: 'small' }));
   let callbacks;
   const state = { enabled: true, control: { telegramBound: true } };
