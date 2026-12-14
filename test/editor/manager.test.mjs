@@ -56,7 +56,10 @@ test('attachments persist in journal and provider input; queued missing referenc
   await s.idle(chat.id, 'lead');
   assert.ok(s.texts(chat.id, 'lead').at(-1).includes(JSON.stringify(file.path)));
   const input = s.log(chat.id, 'lead').find(e => e.type === 'input' && e.data.attachments);
-  assert.deepEqual(input.data.attachments, [{ id: file.id, name: file.name, size: file.size, mode: file.mode, mime: file.mime }]);
+  const generation = chat.agents.find(a => a.id === 'lead').generation;
+  assert.ok(generation);
+  assert.deepEqual(input.data.attachments, [{ id: file.id, name: file.name, size: file.size, mode: file.mode,
+    mime: file.mime, memberGeneration: generation }]);
   const bigPath = path.join(s.root, 'large.bin'), fd = openSync(bigPath, 'w'); ftruncateSync(fd, 21 * 1024 * 1024); closeSync(fd);
   const big = await store.add({ path: bigPath });
   await s.manager.sendInput(chat.id, 'lead', { text: '/hold' });
