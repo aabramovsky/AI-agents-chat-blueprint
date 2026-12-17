@@ -2,11 +2,17 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { spawnSync, spawn } from 'node:child_process';
 import { createHash } from 'node:crypto';
-import { chmodSync, cpSync, existsSync, mkdirSync, readFileSync, readdirSync, renameSync, statSync, writeFileSync, unlinkSync } from 'node:fs';
+import fs, { chmodSync, cpSync, existsSync, mkdirSync, readFileSync, readdirSync, renameSync, statSync, symlinkSync, writeFileSync, unlinkSync } from 'node:fs';
+import { syncBuiltinESMExports } from 'node:module';
 import path from 'node:path';
 import { setTimeout as delay } from 'node:timers/promises';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { install } from '../../bootstrap/install.mjs';
+import { finishEditorMail, prepareEditorMail, reserveEditorMail } from '../../bootstrap/editor-mail.mjs';
+import { ISOLATED_STORE } from '../../src/core/conversation-files.mjs';
+import { inbox, read, wait as waitForMail } from '../../src/core/delivery.mjs';
+import { readMark } from '../../src/core/keyed-participants.mjs';
+import { core } from '../../src/editor/chat-bridge.mjs';
 import { initChat, join, openChat, send, snapshot, unreadOf } from '../../src/core/chat.mjs';
 import { acquireLock, chatPaths, homePaths } from '../../src/editor/layout.mjs';
 import { Storage } from '../../src/editor/storage.mjs';
@@ -210,6 +216,625 @@ async function editorChats(f) {
   } finally { await manager.close(); }
 }
 
+async function mailUpgrade(t) {
+  const f = fixture(t,{editor:true});
+  f.finish(f.doInstall(packageFixture(f,spare[0])));
+  const chats = await editorChats(f);
+  for (const {store} of chats) {
+    for (const [name,text] of Object.entries(directConversationFiles(f.node,path.join(f.target,f.select().app,'src/cli/achat.mjs')))) {
+      publishRouteFile(path.join(store,name),text);
+    }
+  }
+  const next = packageFixture(f,spare[1]), manifest = path.join(next,'release.json');
+  writeJson(manifest,{...json(manifest),editorMailLayout:2});
+  return {...f,chats,upgrade: hooks => f.doInstall(next,hooks)};
+}
+
+function keyedPackage(f) {
+  const next=packageFixture(f,'0.93.0'), manifest=path.join(next,'release.json');
+  writeJson(manifest,{...json(manifest),editorMailLayout:3});
+  return next;
+}
+
+test('Keyed Editor refuses a runtime without SQLite before staging a transfer',async t=>{
+  const f=await mailUpgrade(t), next=keyedPackage(f);
+  const entry=pathToFileURL(path.join(next,'bootstrap/install.mjs')).href;
+  const options={target:f.target,node:f.node,package:next,'data-scope':'editor','editor-home':f.home};
+  const before=f.select();
+  const attempt=spawnSync(f.node,['--no-experimental-sqlite','--input-type=module','-e',
+    'import {install} from '+JSON.stringify(entry)+';install('+JSON.stringify(options)+');'],
+    {encoding:'utf8',windowsHide:true,timeout:30000});
+  assert.equal(attempt.status,1,attempt.stderr);
+  assert.match(attempt.stderr,/requires a Node runtime with node:sqlite/);
+  assert.deepEqual(f.select(),before);
+  assert(!existsSync(transitionPath(f.target)));
+  for(const chat of f.chats) assert.ok(statSync(path.join(chat.store,'store.git')).isDirectory());
+});
+
+test('Keyed Editor creates a new chat and retains its messages and receipts in the archive',async t=>{
+  const f=fixture(t,{editor:true});
+  f.finish(f.doInstall(keyedPackage(f)));
+  const module=pathToFileURL(path.join(f.target,f.select().app,'src/editor/manager.mjs')).href;
+  const archive=run(f.node,['--input-type=module','-e',`
+    import {openManager} from ${JSON.stringify(module)};
+    import {openChat,join,send} from ${JSON.stringify(new URL('../core/chat.mjs',module).href)};
+    import {read} from ${JSON.stringify(new URL('../core/delivery.mjs',module).href)};
+    const [application,home,work]=process.argv.slice(1);
+    const m=await openManager({home,application});
+    try {
+      const project=m.saveProject({name:'Project',paths:[work]});
+      const chat=await m.createChat({projectId:project.id,name:'Chat',agents:[
+        {id:'a',name:'A',provider:'codex',coordinator:true,model:'default'}]});
+      const ctx=openChat(chat.store);
+      for (const me of ['a','b']) join(ctx,{me,session:'test-'+me});
+      const {id}=send(ctx,{me:'a',to:['b'],thread:'test',body:'stored'});
+      read(ctx,{me:'b',id}).commit();
+      const head=ctx.store.head();
+      const task=m.removeConfirmed('chats',chat.id,{name:chat.name,chats:[
+        {id:chat.id,name:chat.name,teamRevision:chat.teamRevision??0}]});
+      const job=m.removalJobs.get(task.id);
+      await job.done;
+      if(job.result.stage!=='done') throw Error(JSON.stringify(job.result));
+      console.log(JSON.stringify({folder:job.result.folder,id,head,chatId:chat.id}));
+    } finally {await m.close();}`,f.target,f.home,f.root]);
+  const {folder,id,head,chatId}=JSON.parse(archive);
+  const root=path.join(folder,'conversation'), ctx=openChat(root);
+  assert(ctx.state.keyed);
+  assert(readMark(ctx.state.participant('b').read,id));
+  assert.equal(core.archive(root,{chatId,verifyOnly:true}).head,head);
+  assert.equal(read(ctx,{me:'b',id,unreadOnly:true}).printed,0);
+  await Promise.resolve();
+});
+
+for (const from of [1,2]) test('Keyed Editor mail resumes an upgrade from layout '+from+' with a committed checkpoint',async t=>{
+  const f=await mailUpgrade(t);
+  if (from===2) f.upgrade();
+  const {store:root,id:chatId}=f.chats[0];
+  const old=openChat(root);
+  for (const me of ['a','b']) join(old,{me,session:'test-'+me});
+  const post=body=>send(old,{me:'a',to:['b'],thread:'work',type:'question',needsReply:true,body}).id;
+  const seen=post('seen');
+  read(old,{me:'b',id:seen}).commit();
+  const interrupted=post('receipt only in checkpoint');
+  const fresh=post('fresh');
+  const {token}=inbox(old,{me:'b'});
+  const delayed=read(old,{me:'b',token});
+  assert.deepEqual(delayed.messages.map(m=>m.id),[interrupted,fresh]);
+  const receipt=read(old,{me:'b',id:interrupted});
+  const file=old.state.participantPath('b'), primary=sha(file);
+  withMailFaults(t,{renameSync:rename=>(from,to)=>{
+    if (to===file) throw Error('paused after checkpoint');
+    return rename(from,to);
+  }},()=>assert.throws(()=>receipt.commit(),/paused after checkpoint/));
+  // Avoid an ordinary participant read here: it would repair the primary.
+  const checkpoint=sha(file+'.checkpoint'), saved=json(file+'.checkpoint').value;
+  assert.equal(sha(file),primary);
+  assert.equal(json(file+'.checkpoint').previousHash,primary);
+  assert.equal(json(file).read[interrupted],undefined);
+  assert.ok(saved.read[interrupted]);
+  const header=old.store.head();
+  const next=keyedPackage(f);
+  const upgrade=hooks=>f.doInstall(next,hooks);
+  const stop=()=>{throw Error('paused mail upgrade');};
+  for(const hook of ['afterMailMove','afterMailSwitch','afterSelection']) {
+    assert.throws(()=>upgrade({[hook]:stop}),/paused mail upgrade/);
+    assert.ok(existsSync(transitionPath(f.target)));
+  }
+  const record=json(transitionPath(f.target)).mail.find(m=>m.id===chatId);
+  const backup=path.join(root,record.folder,'l','state','participants','b.json');
+  assert.equal(sha(backup),primary);
+  assert.equal(sha(backup+'.checkpoint'),checkpoint);
+  assert.equal(upgrade().version,'0.93.0');
+  assert.equal(f.select().editorMailLayout,3);
+  assert.throws(()=>delayed.commit());
+  assert.throws(()=>post('late'));
+  const active=openChat(root);
+  assert.equal(active.store.head(),header);
+  const {read:marks,...member}=active.state.participant('b');
+  const {read:prior,...previous}=saved;
+  assert.deepEqual(member,previous);
+  assert.deepEqual(readMark(marks,seen),prior[seen]);
+  assert.deepEqual(readMark(marks,interrupted),prior[interrupted]);
+  assert.equal(readMark(marks,fresh),undefined);
+  assert.equal(existsSync(active.state.participantPath('b')),false);
+  const cli=path.join(f.target,f.select().app,'src/cli/achat.mjs');
+  const fetch=()=>JSON.parse(run(f.node,[cli,'read',token,'--chat',root,'--as','b','--unread-only','--json']));
+  assert.deepEqual(fetch().messages.map(m=>m.id),[fresh]);
+  assert.equal(fetch().printed,0);
+  assert.equal(sha(backup),primary);
+  assert.equal(sha(backup+'.checkpoint'),checkpoint);
+  assert.equal(core.archive(root,{chatId,verifyOnly:true}).head,header);
+  assert.throws(()=>f.rollback(),/isolated Editor conversations|journal parts/);
+  assert.equal(upgrade().version,'0.93.0');
+});
+
+test('Keyed Editor retries a failed database publication and detects a missing staged receipt before switching',async t=>{
+  const f=await mailUpgrade(t), next=keyedPackage(f);
+  const upgrade=hooks=>f.doInstall(next,hooks);
+  const {store:root,id}=f.chats[0], ctx=openChat(root);
+  for (const me of ['a','b']) join(ctx,{me,session:'test-'+me});
+  const post=send(ctx,{me:'a',to:['b'],thread:'test',body:'seen'}).id;
+  read(ctx,{me:'b',id:post}).commit();
+  const original=path.join(root,'.local/state/participants/b.json'), before=sha(original);
+  const taken=path.join(root,'.mail-v3');
+  mkdirSync(taken);
+  assert.throws(()=>upgrade(),/destination is occupied/);
+  assert(!existsSync(transitionPath(f.target)));
+  renameSync(taken,path.join(f.root,'held'));
+  const attempted=[];
+  withMailFaults(t,{renameSync: rename=>(from,to)=>{
+    if (path.basename(to)==='receipts.sqlite') {
+      attempted.push(from);
+      throw new Error('paused database publication');
+    }
+    return rename(from,to);
+  }},()=>{
+    for (let i=0;i<2;i++) {
+      assert.throws(()=>upgrade(),/paused database publication/);
+      assert.equal(attempted.length,i+1);
+      assert(!existsSync(attempted[i]));
+    }
+  });
+  const stage=json(transitionPath(f.target)).mailStage.find(m=>m.id===id);
+  const dbFile=path.join(root,stage.folder,'n/state/receipts.sqlite');
+  assert(!existsSync(dbFile));
+  // A Windows sharing lock can deny rename and then rm on the same file.
+  // Retry from the journal without creating a second copy in that directory.
+  const pending=attempted[0], neighbor=path.join(path.dirname(pending),'receipts-neighbor.sqlite');
+  writeFileSync(neighbor,'keep',{flag:'wx'});
+  let cleanups=0;
+  withMailFaults(t,{
+    renameSync:rename=>(from,to)=>{
+      if (path.basename(to)!=='receipts.sqlite') return rename(from,to);
+      assert.equal(from,pending);
+      throw Object.assign(Error('database is busy'),{code:'EBUSY',syscall:'rename'});
+    },
+    rmSync:rm=>(file,...args)=>{
+      if (file!==pending) return rm(file,...args);
+      cleanups++;
+      throw Object.assign(Error('sharing violation'),{code:'EPERM'});
+    },
+  },()=>{
+    assert.throws(()=>upgrade(),{code:'EBUSY',syscall:'rename',message:/database is busy.*sharing violation/});
+    const bytes=sha(pending);
+    assert.throws(()=>upgrade(),{code:'EBUSY',syscall:'rename'});
+    assert.equal(sha(pending),bytes);
+    assert.equal(cleanups,1);
+  });
+  const saved=readFileSync(pending);
+  const changed=new (process.getBuiltinModule('node:sqlite').DatabaseSync)(pending);
+  try { changed.exec("INSERT INTO participants VALUES('unexpected','{}')"); }
+  finally { changed.close(); }
+  const mismatch=sha(pending);
+  assert.throws(()=>upgrade(),/Temporary database differs/);
+  assert.equal(sha(pending),mismatch);
+  assert.equal(sha(original),before);
+  writeFileSync(pending,saved);
+  // A reconstruction can preserve every row and pass integrity_check
+  // while losing the keys used by ON CONFLICT on the first real write.
+  function rejectMissingKey(file,table) {
+    const bytes=readFileSync(file);
+    const db=new (process.getBuiltinModule('node:sqlite').DatabaseSync)(file);
+    try {
+      const rows=()=>db.prepare('SELECT * FROM '+table+' ORDER BY 1,2').all();
+      const prior=rows();
+      db.exec('BEGIN; CREATE TABLE copy AS SELECT * FROM '+table+
+        '; DROP TABLE '+table+'; ALTER TABLE copy RENAME TO '+table+'; COMMIT');
+      assert.deepEqual(rows(),prior);
+      assert.equal(db.prepare('PRAGMA integrity_check').get().integrity_check,'ok');
+    } finally { db.close(); }
+    const modified=sha(file);
+    assert.throws(()=>upgrade(),error=>/Unexpected receipt database schema/.test(error.message) && error.message.includes(file));
+    assert.equal(sha(file),modified);
+    assert.equal(sha(original),before);
+    assert(!existsSync(taken));
+    assert.equal(f.select().version,spare[0]);
+    writeFileSync(file,bytes);
+  }
+  rejectMissingKey(pending,'receipts');
+  assert.throws(()=>upgrade({afterMailCopy(){throw Error('paused after copy');}}),/paused after copy/);
+  assert(!existsSync(pending));
+  assert.equal(readFileSync(neighbor,'utf8'),'keep');
+  rejectMissingKey(dbFile,'participants');
+  const db=new (process.getBuiltinModule('node:sqlite').DatabaseSync)(dbFile);
+  try { assert.equal(db.prepare('DELETE FROM receipts WHERE recipient=? AND id=?').run('b',post).changes,1); }
+  finally { db.close(); }
+  assert.throws(()=>upgrade(),/copy differs/);
+  assert.equal(sha(original),before);
+  assert.ok(statSync(path.join(root,'store.git')).isDirectory());
+  assert(!existsSync(taken));
+  assert.equal(f.select().version,spare[0]);
+});
+
+function withMailFaults(t, methods, run) {
+  const faults = Object.entries(methods).map(([name,wrap])=>t.mock.method(fs,name,wrap(fs[name])));
+  syncBuiltinESMExports();
+  try { run(); }
+  finally {
+    for (const fault of faults) fault.mock.restore();
+    syncBuiltinESMExports();
+  }
+}
+
+test('Editor mail checks link support in each chat before closing the previous installation', async t => {
+  const f = await mailUpgrade(t), roots = f.chats.map(chat=>chat.store).sort();
+  const before = roots.map(root => [readdirSync(root),readFileSync(path.join(root,'chat.ps1'))]);
+  const blocked = roots.at(-1);
+  withMailFaults(t,{linkSync: original => (from,to) => {
+    if (to.startsWith(blocked+path.sep)) throw Object.assign(new Error('unsupported link'),{code:'ENOTSUP'});
+    return original(from,to);
+  }},()=>{
+    for (let pass=0;pass<2;pass++) {
+      assert.throws(()=>f.upgrade(),e=>e.code==='ENOTSUP' && e.message.includes(blocked));
+      assert.equal(existsSync(transitionPath(f.target)),false);
+      assert.equal(f.select().version,spare[0]);
+      for (const [i,root] of roots.entries()) {
+        assert.deepEqual([readdirSync(root),readFileSync(path.join(root,'chat.ps1'))],before[i]);
+        assert.ok(statSync(path.join(root,'.local/config.json')).isFile());
+        assert.ok(statSync(path.join(root,'store.git/HEAD')).isFile());
+      }
+    }
+  });
+  assert.equal(f.upgrade().version,spare[1]);
+});
+
+test('Editor mail resumes across both renames and publication without replacing a chat or its data', async t => {
+  const f = await mailUpgrade(t), [first] = f.chats;
+  const ctx = openChat(first.store);
+  join(ctx,{me:'alice',session:'synthetic'});
+  join(ctx,{me:'bob',session:'synthetic-b'});
+  const {id} = send(ctx,{me:'alice',to:['bob'],thread:'work',body:'retained'});
+  const original = readFileSync(ctx.state.participantPath('alice'));
+  const journal = transitionPath(f.target);
+  const interrupted = () => { throw new Error('synthetic interruption'); };
+  for (const hook of ['afterMailMove','afterMailMove','afterMailSwitch','afterSelection']) {
+    assert.throws(()=>f.upgrade({[hook]:interrupted}),/synthetic interruption/);
+    assert.equal(json(journal).mail.length,2);
+    assert.equal(f.select().version,hook === 'afterSelection' ? spare[1] : spare[0]);
+    assert.equal(existsSync(homePaths(f.home).lockDir),false);
+  }
+  const saved = json(journal).mail.find(item=>item.id===first.id);
+  f.upgrade();
+  assert.equal(existsSync(journal),false);
+  for (const {store} of f.chats) {
+    for (const name of ['store.git','.local']) assert.ok(statSync(path.join(store,name)).isFile());
+  }
+  const active = path.join(first.store,'.mail/state/participants/alice.json');
+  assert.deepEqual(readFileSync(active),original);
+  const prior = path.join(first.store,saved.folder,'l/state/participants/alice.json');
+  assert.deepEqual(readFileSync(prior),original);
+  const fresh = openChat(first.store);
+  assert.ok(snapshot(fresh).index.byId.has(id));
+  fresh.state.updateParticipant('alice',p=>({...p,note:'test'}));
+  assert.deepEqual(readFileSync(prior),original);
+  assert.throws(()=>f.rollback(),/isolated Editor conversations/);
+  assert.equal(existsSync(journal),false);
+  f.upgrade();
+  assert.equal(openChat(first.store).state.participant('alice').note,'test');
+});
+
+test('Editor mail blocks legacy init before retiring Git and never exposes a short marker', async t => {
+  const f = await mailUpgrade(t);
+  const original = fs.writeFileSync;
+  let markers = 0;
+  const fault = t.mock.method(fs,'writeFileSync',(file,bytes,...args) => {
+    if (bytes === ISOLATED_STORE && ++markers === 2) {
+      original(file,bytes.slice(0,4),...args);
+      throw Object.assign(new Error('synthetic disk full'),{code:'ENOSPC'});
+    }
+    return original(file,bytes,...args);
+  });
+  syncBuiltinESMExports();
+  try {
+    assert.throws(()=>f.upgrade(),{code:'ENOSPC'});
+  } finally {
+    fault.mock.restore();
+    syncBuiltinESMExports();
+  }
+  const {roots} = json(transitionPath(f.target)), root = roots[0].root;
+  assert.equal(readFileSync(path.join(root,'.local'),'utf8'),ISOLATED_STORE);
+  assert.ok(statSync(path.join(root,'store.git/HEAD')).isFile());
+  assert.equal(f.select().version,spare[0]);
+  assert.equal(f.upgrade().version,spare[1]);
+  assert.equal(readFileSync(path.join(root,'store.git'),'utf8'),ISOLATED_STORE);
+});
+
+test('Editor mail preflights every target and reuses the registered copy across failed attempts', async t => {
+  const f = await mailUpgrade(t), journal = transitionPath(f.target);
+  const [a,b] = f.chats.map(chat=>chat.store).sort();
+  const stages = root=>readdirSync(root).filter(name=>name.startsWith('.v1-'));
+  const obstruction = path.join(b,'.mail');
+  mkdirSync(obstruction);
+  for (let i=0;i<2;i++) {
+    assert.throws(()=>f.upgrade(),/destination is occupied/);
+    assert.deepEqual(stages(a),[]);
+  }
+  renameSync(obstruction,path.join(f.root,'held'));
+  const reserved = path.join(b,'.local/git');
+  mkdirSync(reserved);
+  assert.throws(()=>f.upgrade(),/Reserved conversation path/);
+  const records = json(journal).mailStage;
+  const copy = path.join(a,records[0].folder,'n/git/HEAD');
+  const inode = statSync(copy).ino;
+  assert.throws(()=>f.upgrade(),/Reserved conversation path/);
+  assert.deepEqual(json(journal).mailStage,records);
+  assert.equal(statSync(copy).ino,inode);
+  renameSync(reserved,path.join(f.root,'saved'));
+  f.upgrade();
+  for (const [i,root] of [a,b].entries()) assert.deepEqual(stages(root),[records[i].folder]);
+  assert.equal(statSync(path.join(a,'.mail/git/HEAD')).ino,inode);
+});
+
+test('Editor mail resumes a short registered copy only when its bytes match the source', async t => {
+  const f = await mailUpgrade(t), journal = transitionPath(f.target);
+  let partial, dest;
+  withMailFaults(t,{
+    openSync: original => (file,flags,...args) => {
+      const fd = original(file,flags,...args);
+      if (flags==='wx' && file.endsWith(path.sep+path.join('n','git','HEAD'))) {
+        partial = file;
+        dest = fd;
+      }
+      return fd;
+    },
+    writeSync: original => (fd,buffer,...args) => {
+      if (fd!==dest) return original(fd,buffer,...args);
+      dest = undefined;
+      original(fd,buffer,0,4);
+      throw Object.assign(new Error('synthetic disk full'),{code:'ENOSPC'});
+    },
+    unlinkSync: original => file => {
+      if (file===partial) throw Object.assign(new Error('synthetic cleanup busy'),{code:'EBUSY'});
+      return original(file);
+    }
+  },()=>assert.throws(()=>f.upgrade(),{code:'ENOSPC'}));
+  const {roots,mailStage} = json(journal), root = roots[0].root;
+  const source = readFileSync(path.join(root,'store.git/HEAD'));
+  assert.equal(partial,path.join(root,mailStage[0].folder,'n/git/HEAD'));
+  assert.deepEqual(readFileSync(partial),source.subarray(0,4));
+  const inode = statSync(partial).ino;
+  writeFileSync(partial,'oops');
+  assert.throws(()=>f.upgrade(),/Unexpected staged conversation file/);
+  assert.equal(readFileSync(partial,'utf8'),'oops');
+  assert.deepEqual(readFileSync(path.join(root,'store.git/HEAD')),source);
+  assert.deepEqual(json(journal).mailStage,mailStage);
+  writeFileSync(partial,source.subarray(0,4));
+  assert.equal(f.upgrade().version,spare[1]);
+  assert.equal(statSync(path.join(root,'.mail/git/HEAD')).ino,inode);
+  assert.deepEqual(readFileSync(path.join(root,'.mail/git/HEAD')),source);
+});
+
+test('Editor mail checks the whole prefix across buffer boundaries before extending a read-only object', t => {
+  const root = scratch('part'), roots = [{root,id:'chat'}];
+  t.after(()=>cleanup(root));
+  initChat(root);
+  const file = path.join(root,'store.git/objects/test-data');
+  const bytes = Buffer.alloc(300000,97), interrupted = 150001;
+  writeFileSync(file,bytes);
+  chmodSync(file,0o444);
+  const stages = reserveEditorMail(roots);
+  const object = path.join(root,stages[0].folder,'n/git/objects/test-data');
+  let dest;
+  withMailFaults(t,{
+    openSync: original => (name,...args) => {
+      const fd = original(name,...args);
+      if (name===object) dest = fd;
+      return fd;
+    },
+    writeSync: original => (fd,buffer,offset,length,...args) => {
+      if (fd!==dest) return original(fd,buffer,offset,length,...args);
+      const remaining = interrupted-fs.fstatSync(fd).size;
+      if (!remaining) throw new Error('short object');
+      return original(fd,buffer,offset,Math.min(remaining,length));
+    }
+  },()=>assert.throws(()=>prepareEditorMail(roots,stages),/short object/));
+  const short = readFileSync(object);
+  assert.equal(short.length,interrupted);
+  short[interrupted-1]++;
+  writeFileSync(object,short);
+  assert.throws(()=>prepareEditorMail(roots,stages),/Unexpected staged conversation file/);
+  assert.deepEqual(readFileSync(object),short);
+  writeFileSync(object,bytes.subarray(0,interrupted));
+  prepareEditorMail(roots,stages);
+  assert.deepEqual(readFileSync(object),bytes);
+  assert.equal(statSync(object).mode & 0o200,0);
+});
+
+test('Editor mail resumes only after the lock owner exits on either side of selection', async t => {
+  const f = await mailUpgrade(t);
+  const options = {target:f.target,node:f.node,package:path.join(f.root,'package-'+spare[1]),'data-scope':'editor'};
+  for (const [at,dir,name] of [[0,'.local','bridge-import.d'],[1,'.mail','lock.d']]) {
+    const lock = path.join(f.chats[0].store,dir,'state',name);
+    const attempt = await faultInstaller(t,f,'mail-'+at,{options,lock,paths:[lock],fault:'remove-owner'});
+    try {
+      assert.equal(attempt.result.ok,false);
+      assert.match(attempt.result.error,/injected owner unlink failure/);
+      assert.deepEqual(attempt.result.remaining,[lock]);
+      assert.equal(f.select().version,spare[at]);
+      const owners = readdirSync(lock);
+      assert.throws(()=>f.upgrade(),/Conversation lock is occupied/);
+      assert.deepEqual(readdirSync(lock),owners);
+    } finally { await attempt.finish(); }
+  }
+  assert.equal(f.upgrade().version,spare[1]);
+  assert.equal(existsSync(transitionPath(f.target)),false);
+});
+
+test('Editor mail retries interrupted time and permission updates after copying the last byte', t => {
+  const root = scratch('busy'), roots = [{root,id:'chat'}];
+  t.after(()=>cleanup(root));
+  initChat(root);
+  const name = path.join('adapters','b','busy'), source = path.join(root,'.local',name);
+  mkdirSync(path.dirname(source),{recursive:true});
+  writeFileSync(source,'busy');
+  const time = new Date(Date.now()-45*60000);
+  fs.utimesSync(source,time,time);
+  chmodSync(source,0o444);
+  const stages = reserveEditorMail(roots), file = path.join(root,stages[0].folder,'n',name);
+  const resume = ()=>prepareEditorMail(roots,stages);
+  withMailFaults(t,{
+    futimesSync: () => () => { throw new Error('busy time failed'); }
+  },()=>assert.throws(resume,/busy time failed/));
+  assert.equal(readFileSync(file,'utf8'),'busy');
+  const inode = statSync(file).ino;
+  withMailFaults(t,{
+    chmodSync: original => (target,mode) => {
+      if (target===file) throw new Error('permission update failed');
+      return original(target,mode);
+    }
+  },()=>assert.throws(resume,/permission update failed/));
+  assert.equal(Math.round(statSync(file).mtimeMs),time.getTime());
+  resume();
+  assert.equal(statSync(file).ino,inode);
+  assert.equal(statSync(file).mode & 0o200,0);
+  assert.equal(Math.round(statSync(file).mtimeMs),time.getTime());
+});
+
+test('Editor mail preserves the age of busy markers for idle and active guests', async t => {
+  const f = await mailUpgrade(t), root = f.chats[0].store, ctx = openChat(root);
+  for (const me of ['a','b','c']) join(ctx,{me,session:me});
+  const markers = [];
+  for (const [me,minutes] of [['b',45],['c',1]]) {
+    send(ctx,{me:'a',to:[me],type:'question',thread:'test',needsReply:true,body:me});
+    const name = path.join('adapters',me,'busy'), file = path.join(root,'.local',name);
+    mkdirSync(path.dirname(file),{recursive:true});
+    writeFileSync(file,'busy');
+    const time = new Date(Date.now()-minutes*60000);
+    fs.utimesSync(file,time,time);
+    markers.push({me,name,time});
+  }
+  f.upgrade();
+  const live = openChat(root);
+  for (const {me,name,time} of markers) {
+    const busyFile = path.join(root,'.mail',name);
+    assert.equal(Math.round(statSync(busyFile).mtimeMs),time.getTime());
+    const result = await waitForMail(live,{me,session:me,busyFile,timeoutMs:5,pollMs:5});
+    assert.equal(result.wake,me==='b');
+  }
+});
+
+test('Editor mail indexes only open legacy batches and rechecks the index before resuming', async t => {
+  const f = await mailUpgrade(t), root = f.chats[0].store;
+  const {state} = openChat(root);
+  const put = (participant,token,createdAt,status='offered') =>
+    state.writeJson(state.batchPath(participant,token),{participant,token,createdAt,state:status});
+  put('a','b1','2026-06-03');
+  put('a','b2','2026-06-01');
+  put('a','b3','2026-06-02','read');
+  put('b','b4','2026-06-02','expired');
+  put('c','b5','2026-06-01');
+  const original = '  [ "b5" ]\n';
+  writeFileSync(path.join(root,'.local/state/batches/c/.offered'),original);
+  assert.throws(()=>f.upgrade({afterSelection(){throw new Error('stop after selection');}}),/stop after selection/);
+  const index = id=>path.join(root,'.mail/state/batches',id,'.offered');
+  assert.deepEqual(json(index('a')),['b2','b1']);
+  assert.deepEqual(json(index('b')),[]);
+  assert.equal(readFileSync(index('c'),'utf8'),original);
+  const saved = readFileSync(index('a'));
+  writeFileSync(index('a'),'[]');
+  assert.throws(()=>f.upgrade(),/Unexpected conversation batch index/);
+  writeFileSync(index('a'),saved);
+  f.upgrade();
+  const live = openChat(root);
+  t.mock.method(live.state,'batches',()=>assert.fail('scanned historical batches'));
+  assert.deepEqual(live.state.activeBatches('a').map(item=>item.token),['b2','b1']);
+  assert.deepEqual(live.state.activeBatches('b'),[]);
+  assert.equal(live.state.batch('a','b3').state,'read');
+});
+
+test('Editor mail resumes a published index after its temporary name could not be removed', async t => {
+  const f = await mailUpgrade(t), {store:root,id} = f.chats[0];
+  const {state} = openChat(root);
+  state.writeJson(state.batchPath('b','b1'),{participant:'b',token:'b1',state:'offered',createdAt:'2026-06-01'});
+  let scratchFile;
+  withMailFaults(t,{
+    unlinkSync: original => file => {
+      if (file.startsWith(root+path.sep) && path.basename(file).startsWith('.offered.')) {
+        scratchFile = file;
+        throw Object.assign(new Error('synthetic cleanup busy'),{code:'EBUSY'});
+      }
+      return original(file);
+    }
+  },()=>assert.throws(()=>f.upgrade(),{code:'EBUSY'}));
+  const record = json(transitionPath(f.target)).mail.find(item=>item.id===id);
+  const backup = path.join(root,record.folder), index = path.join(backup,'n/state/batches/b/.offered');
+  assert.deepEqual(json(index),['b1']);
+  assert.equal(statSync(scratchFile).ino,statSync(index).ino);
+  assert.equal(path.dirname(scratchFile),backup);
+  const other = index+'.unknown.tmp';
+  writeFileSync(other,'keep',{flag:'wx'});
+  assert.throws(()=>f.upgrade(),/Conversation copy differs/);
+  assert.equal(readFileSync(other,'utf8'),'keep');
+  renameSync(other,path.join(f.root,'preserved'));
+  assert.equal(f.upgrade().version,spare[1]);
+  assert.equal(statSync(path.join(root,'.mail/state/batches/b/.offered')).nlink,1);
+  assert.deepEqual(openChat(root).state.activeBatches('b').map(item=>item.token),['b1']);
+});
+
+for (const published of [false,true]) {
+  test(`Editor mail rejects a hard link to the original in the ${published ? 'published' : 'staged'} copy`, t => {
+    const root = scratch('alias'), roots = [{root,id:'chat'}];
+    t.after(()=>cleanup(root));
+    initChat(root);
+    const records = prepareEditorMail(roots), backup = path.join(root,records[0].folder);
+    if (published) finishEditorMail(roots,records,{},false);
+    const source = path.join(published ? path.join(backup,'l') : path.join(root,'.local'),'config.json');
+    const target = path.join(published ? path.join(root,'.mail') : path.join(backup,'n'),'config.json');
+    const saved = path.join(backup,'saved-config'), bytes = readFileSync(source);
+    renameSync(target,saved);
+    fs.linkSync(source,target);
+    const resume = ()=>finishEditorMail(roots,records,{},true);
+    assert.throws(resume,error=>error.message.includes('independent') && error.message.includes(target));
+    assert.equal(existsSync(path.join(root,'.mail')),published);
+    assert.equal(statSync(path.join(root,'store.git')).isDirectory(),!published);
+    assert.deepEqual(readFileSync(source),bytes);
+    renameSync(target,path.join(backup,'preserved-link'));
+    renameSync(saved,target);
+    resume();
+    const active = path.join(root,'.mail/config.json');
+    assert.equal(statSync(active).nlink,1);
+    assert.deepEqual(readFileSync(active),bytes);
+    assert.deepEqual(readFileSync(path.join(backup,'l/config.json')),bytes);
+  });
+}
+
+test('Editor mail refuses a late change to the old data and preserves both versions for inspection', async t => {
+  const f = await mailUpgrade(t);
+  const root = f.chats[0].store, file = path.join(root,'.local/config.json');
+  const original = readFileSync(file);
+  const changed = Buffer.concat([original,Buffer.from(' ')]);
+  assert.throws(()=>f.upgrade({afterMailCopy:()=>writeFileSync(file,changed)}),/changed during transition/);
+  const record = json(transitionPath(f.target)).mail.find(item=>item.id===f.chats[0].id);
+  assert.deepEqual(readFileSync(path.join(root,record.folder,'l/config.json')),changed);
+  assert.deepEqual(readFileSync(path.join(root,record.folder,'n/config.json')),original);
+  assert.equal(existsSync(path.join(root,'.mail')),false);
+  assert.throws(()=>f.upgrade(),/changed during transition/);
+  assert.equal(f.select().version,spare[0]);
+});
+
+test('Editor mail rechecks the bundled runtime after copying and verifies the saved copy before retry', async t => {
+  const f = await mailUpgrade(t), journal = transitionPath(f.target);
+  let processUnderTest, exited;
+  try {
+    assert.throws(()=>f.upgrade({afterMailCopy() {
+      processUnderTest = spawn(f.node,['-e','process.stdin.resume()'],{windowsHide:true,stdio:['pipe','ignore','inherit']});
+      exited = new Promise(resolve=>processUnderTest.once('close',resolve));
+    }}),error=>error.code==='ACHAT_RUNTIME_BUSY' && error.pids.includes(processUnderTest.pid) && !error.cleanDeferral);
+  } finally {
+    processUnderTest?.stdin.end();
+    assert.equal(await exited,0);
+  }
+  assert.equal(f.select().version,spare[0]);
+  const {roots,mail} = json(journal);
+  const copy = path.join(roots[0].root,mail[0].folder,'n/config.json'), saved = readFileSync(copy);
+  writeFileSync(copy,Buffer.concat([saved,Buffer.from(' ')]));
+  assert.throws(()=>f.upgrade(),/copy differs/);
+  assert.ok(roots.every(({root})=>existsSync(path.join(root,'store.git/HEAD'))));
+  writeFileSync(copy,saved);
+  f.upgrade();
+  assert.equal(f.select().version,spare[1]);
+});
+
 function offered(root) {
   const ctx = openChat(root);
   join(ctx, { me: 'alice', session: 'sender' }); join(ctx, { me: 'bob', session: 'receiver' });
@@ -392,6 +1017,135 @@ test('failure to remove install.lock produces a diagnostic with a published sele
   assert.deepEqual(result.remaining, [lock]);
   assert.equal(f.select().version, spare[1]);
   assert.throws(() => install(options), /Inspect before removing this lock/);
+});
+
+test('an active bundled runtime defers an upgrade without changing the selected version or a pending plan', async t => {
+  const f = fixture(t), other = fixture(t);
+  const first = packageFixture(f, spare[0]), second = packageFixture(f, spare[1]);
+  f.doInstall(first);
+  const before = readFileSync(selectionPath(f.target));
+  const journal = transitionPath(f.target);
+  async function holding(node, check) {
+    const child = spawn(node, ['-e', "process.stdin.resume(); process.stdout.write('ready')"],
+      { windowsHide:true, stdio:['pipe','pipe','inherit'] });
+    const exited = new Promise(resolve => child.once('close',resolve));
+    try {
+      await new Promise((resolve,reject) => {
+        child.once('error',reject);
+        child.once('close',()=>reject(new Error('Runtime stopped before readiness')));
+        child.stdout.once('data',resolve);
+      });
+      check(child.pid);
+    } finally {
+      child.stdin.end();
+      assert.equal(await exited,0);
+    }
+  }
+  const alias = path.join(f.root,'alias');
+  symlinkSync(f.target,alias,process.platform==='win32'?'junction':'dir');
+  const aliasNode = path.join(alias,path.relative(f.target,f.node));
+  const throughAlias = () => install({target:alias, node:aliasNode, package:second});
+  const external = path.join(f.target, 'external');
+  symlinkSync(other.target,external,process.platform==='win32'?'junction':'dir');
+  assert.throws(()=>install({target:alias,node:path.join(alias,'external',path.relative(other.target,other.node)),package:second}),
+    /Invalid package path|Path escapes installation/);
+  assert.deepEqual(readFileSync(selectionPath(f.target)),before);
+  for (const node of [f.node,aliasNode]) await holding(node,pid=>{
+    assert.throws(node===f.node ? throughAlias : ()=>f.doInstall(second),error=>error.code==='ACHAT_RUNTIME_BUSY'
+      && error.pids.includes(pid) && error.cleanDeferral===true);
+    assert.deepEqual(readFileSync(selectionPath(f.target)),before);
+    assert.equal(existsSync(journal),false);
+    assert.equal(existsSync(path.join(f.target,'.local','install.lock')),false);
+  });
+  // Enter the resumable path with an interruption after writing the selection.
+  assert.throws(()=>f.doInstall(second,{afterSelection(){throw Error('interrupted');}}),/interrupted/);
+  const pending=readFileSync(journal);
+  await holding(f.node,pid=>{
+    assert.throws(()=>f.doInstall(second),error=>error.code==='ACHAT_RUNTIME_BUSY'
+      && error.pids.includes(pid) && !error.cleanDeferral);
+    assert.deepEqual(readFileSync(journal),pending);
+  });
+  await holding(other.node,()=>{
+    assert.equal(throughAlias().version,spare[1]);
+    assert.equal(f.select().node, JSON.parse(before).node);
+    assert.equal(existsSync(journal),false);
+  });
+});
+
+test('an internal runtime alias remains usable across consecutive updates and rollback', t => {
+  const f = fixture(t);
+  const [first, second, third] = [...spare,'0.93.0'].map(v => packageFixture(f,v));
+  f.doInstall(first);
+  const selected = f.select().node;
+  const runtime = path.dirname(f.node), moved = runtime + ' actual';
+  renameSync(runtime,moved);
+  symlinkSync(moved,runtime,process.platform === 'win32' ? 'junction' : 'dir');
+  const alias = path.join(f.root,'alias');
+  symlinkSync(f.target,alias,process.platform === 'win32' ? 'junction' : 'dir');
+  const node = path.join(alias,selected);
+  assert.equal(install({target:alias,node,package:second}).version,spare[1]);
+  assert.equal(f.select().node,selected);
+  assert.equal(f.doInstall(third).version,'0.93.0');
+  assert.equal(f.select().node,selected);
+  assert.equal(f.rollback().version,spare[1]);
+  assert.equal(f.select().node,selected);
+});
+
+test('an alias with two dots keeps a runtime name accepted by both launchers', t => {
+  const f = fixture(t);
+  const [first,second] = spare.map(v => packageFixture(f,v,{probe:true}));
+  f.doInstall(first);
+  const original = f.select().node;
+  const alias = path.join(f.target,'.local','runtime..alias');
+  symlinkSync(path.dirname(f.node),alias,process.platform === 'win32' ? 'junction' : 'dir');
+  const node = path.join(alias,path.basename(f.node));
+  assert.equal(install({target:f.target,node,package:second}).version,spare[1]);
+  assert.equal(JSON.parse(command(f.target,'chat',['probe'])).version,spare[1]);
+  if (process.platform === 'win32' && process.env.ACHAT_TEST_GIT_BASH) {
+    const result = run(process.env.ACHAT_TEST_GIT_BASH,['--noprofile','--norc',path.join(f.target,'chat.sh'),'probe']);
+    assert.equal(JSON.parse(result).version,spare[1]);
+  }
+  assert.equal(f.select().node,original);
+});
+
+test('rollback refuses a previous runtime redirected to an identical copy in another installation', t => {
+  const f = fixture(t), other = fixture(t);
+  const [first,second] = spare.map(v => packageFixture(f,v,{probe:true}));
+  const old = path.join(f.target,'.local','older'), moved = old + ' runtime';
+  const link = process.platform === 'win32' ? 'junction' : 'dir';
+  mkdirSync(moved);
+  const name = path.basename(f.node);
+  cpSync(f.node,path.join(moved,name));
+  symlinkSync(moved,old,link);
+  install({target:f.target,node:path.join(old,name),package:first});
+  f.doInstall(second);
+  const before = readFileSync(selectionPath(f.target));
+  assert.equal(f.select().previous.nodeSha256,sha(other.node));
+  const saved = old + '-saved';
+  renameSync(old,saved);
+  symlinkSync(path.dirname(other.node),old,link);
+  assert.throws(()=>f.rollback(),/Invalid package path|Path escapes installation/);
+  assert.deepEqual(readFileSync(selectionPath(f.target)),before);
+  assert.equal(existsSync(transitionPath(f.target)),false);
+  assert.equal(existsSync(path.join(f.target,'.local','install.lock')),false);
+  assert.equal(JSON.parse(command(f.target,'chat',['probe'])).version,spare[1]);
+  renameSync(old,old+'-redirected');
+  renameSync(saved,old);
+  assert.equal(f.rollback().version,spare[0]);
+  assert.equal(JSON.parse(command(f.target,'chat',['probe'])).version,spare[0]);
+});
+
+test('a runtime name unsupported by the launcher fails before publishing a selection', t => {
+  const f = fixture(t), first = packageFixture(f,spare[0]);
+  let runtime = path.dirname(f.node);
+  for (const moved of [runtime + ' actual',runtime + '..actual']) {
+    renameSync(runtime,moved);
+    runtime = moved;
+    assert.throws(()=>install({target:f.target,node:path.join(moved,path.basename(f.node)),package:first}),
+      /Invalid relative installation path/);
+  }
+  for (const file of [selectionPath(f.target),transitionPath(f.target),path.join(f.target,'.local','install.lock'),
+    path.join(f.target,'app','releases',spare[0])]) assert.equal(existsSync(file),false);
 });
 
 test('scope ambiguity, a different rootId, a live Manager and a watcher marker block version selection', async t => {

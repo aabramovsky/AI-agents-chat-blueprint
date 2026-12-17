@@ -52,8 +52,24 @@ test("Markdown: incomplete streaming, fences and literal code never activate mar
   assert.equal(all(doc, "link").length, 0);
 });
 
-test("Markdown: HTML, images, unsupported URIs and escaped delimiters remain text", () => {
-  const raw = '<script>alert(1)</script> <img src="https://example.org/x"> ![x](https://example.org/x) [x](javascript:alert(1))';
+test("Markdown: images preserve paths and alt text, with no active raw image markup", () => {
+  const target = "P:/Temp/model-trigger/sand.png", example = `![Новый вид кнопки](${target})`;
+  assert.deepEqual(all(render(example), "link").map(node => node.attrs), [
+    { type: "link", image: true, label: "Новый вид кнопки", kind: "file", target },
+  ]);
+  const doc = render('![](<снимки/тест (1).jpg> "title") ![x](https://example.org/x) [файл](a.png)');
+  assert.deepEqual(all(doc, "link").map(node => [node.attrs.kind, node.attrs.image, text(node)]),
+    [["file", true, "снимки/тест (1).jpg"], ["web", true, "x"], ["file", undefined, "файл"]]);
+  assert.equal(all(doc, "img").length, 0);
+  assert.equal(all(render("![alt](images/a%20b.png)"), "link")[0].attrs.target, "images/a b.png");
+  assert.equal(all(render("![alt](file:///P:/a%20b.png)"), "link")[0].attrs.target, "file:///P:/a%20b.png");
+  for (const source of [example.slice(0, -1), "`" + example + "`", "~~~\n" + example + "\n~~~"]) {
+    assert.equal(all(render(source), "link").length, 0);
+  }
+});
+
+test("Markdown: HTML, unsupported URIs and escaped delimiters remain text", () => {
+  const raw = '<script>alert(1)</script> <img src="https://example.org/x"> ![x](data:text/html,hi) [x](javascript:alert(1))';
   const doc = render(raw + "\n\\*звёзды\\* snake_case_file");
   assert.equal(text(doc), raw + "\n*звёзды* snake_case_file");
   for (const tag of ["link", "img", "script", "em"]) assert.equal(all(doc, tag).length, 0);

@@ -1,5 +1,19 @@
 # Validation and supported environments
 
+## 0.14.0
+
+[Package and SHA-256](releases/0.14.0/artifact.json) · [Upgrade notes](releases/0.14.0/README.md)
+
+The Windows upgrade check used the published 0.13.0 package and the 0.14.0
+archive in an isolated folder. One running chat resumed its previous session
+with a Codex simulator, a stopped chat stayed stopped, and all four guest
+listeners returned. Checks covered settings, Git history, journal prefixes,
+session bindings and the data copy. This exercise used local processes
+and simulated agent sessions. It did not test live providers or Telegram.
+
+The standard package keeps the existing receipt format. Tests of the optional
+SQLite migration used separate experimental packages.
+
 ## 0.13.0
 
 [Package and SHA-256](releases/0.13.0/artifact.json) · [Upgrade notes](releases/0.13.0/README.md)

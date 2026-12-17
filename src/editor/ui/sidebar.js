@@ -2,6 +2,192 @@ export const SIDEBAR_MIN = 160;
 export const SIDEBAR_MAX = 480;
 const MAIN_MIN = 320;
 const STEP = 10;
+
+// Retired IDs drop out and new entries follow the saved list in catalog order.
+export function orderedById(rows, order) {
+  if (!Array.isArray(order)) return rows;
+  const rank = new Map(order.map((id, i) => [id, i]));
+  const position = row => rank.get(row.id) ?? order.length;
+  return [...rows].sort((a, b) => position(a) - position(b));
+}
+
+export function orderedProjectChats(project, chats) {
+  return orderedById(chats.filter(chat => chat.projectId === project.id), project.chatOrder);
+}
+
+/** Reorder whole project groups, or only the chat lines of one group. */
+export function createSidebarReorder(list, save, redraw, label) {
+  const doc = list.ownerDocument, win = doc.defaultView;
+  let drag, frame, saving = false, suppressClick = false;
+
+  function place() {
+    if (!drag?.ghost) return;
+    const { rows, marker, y } = drag;
+    // A remote collapse can arrive before release, even before the resize callback.
+    if (!list.clientHeight || !rows[0].offsetHeight) { void finish(false); return; }
+    const index = rows.findIndex(row => {
+      const rect = row.getBoundingClientRect();
+      return y < rect.top + rect.height / 2;
+    });
+    drag.index = index < 0 ? rows.length : index;
+    marker.classList.toggle('at-end', index < 0);
+    const target = index < 0 ? rows.at(-1) : rows[index];
+    if (marker.parentElement !== target) target.append(marker);
+
+    const bounds = list.getBoundingClientRect();
+    const { ghost, hint } = drag;
+    if (hint) {
+      // A tall group may fill the whole viewport. Name the neighbour on
+      // the pointer's side of the gap, even when another group follows it.
+      const line = marker.getBoundingClientRect();
+      let text = '';
+      if (line.top < bounds.top || line.bottom > bounds.bottom) {
+        const after = index < 0 || (index > 0 && line.bottom > bounds.bottom);
+        const neighbour = after ? rows[drag.index - 1] : target;
+        const name = neighbour.querySelector('.project-row > span').textContent;
+        text = label(after ? 'ui.sidebar.dropAfter' : 'ui.sidebar.dropBefore', { name });
+      }
+      if (hint.textContent !== text) hint.textContent = text;
+    }
+    // Keep the entire copy in view as scrolling adds or removes the hint.
+    const left = bounds.right + 8;
+    ghost.style.maxWidth = Math.max(100, win.innerWidth - left - 8) + 'px';
+    const x = Math.min(left, win.innerWidth - ghost.offsetWidth - 8);
+    const top = Math.min(win.innerHeight - ghost.offsetHeight, Math.max(0, y - drag.offsetY));
+    ghost.style.transform = `translate(${x}px, ${top}px)`;
+  }
+
+  // Row centres also move under a stationary pointer when the user turns the wheel.
+  list.addEventListener('scroll', place);
+  const resize = new win.ResizeObserver(place);
+
+  function autoScroll() {
+    frame = null;
+    const { rows, y } = drag;
+    const bounds = list.getBoundingClientRect();
+    const up = Math.min(bounds.top + 8 - rows[0].getBoundingClientRect().top, bounds.top + 28 - y);
+    const down = Math.min(rows.at(-1).getBoundingClientRect().bottom - bounds.bottom + 8, y - bounds.bottom + 28);
+    const previous = list.scrollTop;
+    if (up > 0) list.scrollTop -= Math.min(12, Math.ceil(up));
+    else if (down > 0) list.scrollTop += Math.min(12, Math.ceil(down));
+    if (previous !== list.scrollTop) {
+      place();
+      if (drag) frame = win.requestAnimationFrame(autoScroll);
+    }
+  }
+
+  list.addEventListener('pointerdown', event => {
+    suppressClick = false;
+    if (drag || saving || event.button !== 0 || !event.isPrimary || event.pointerType !== 'mouse') return;
+    const row = event.target.closest('.project-row[data-project-id], .chat-row[data-chat-id]');
+    if (!row) return;
+    const group = row.closest('.project-group');
+    if (group.classList.contains('control-project')) return;
+    const project = row.classList.contains('project-row');
+    // Each group's box includes its visible chat list and the optional New chat button.
+    const rows = project ? [...list.querySelectorAll(':scope > .project-group:not(.control-project)')]
+      : [...group.querySelectorAll('.chat-line')];
+    if (rows.length < 2) return;
+    const previous = rows.map(item => project ? item.querySelector('.project-row').dataset.projectId
+      : item.querySelector('.chat-row').dataset.chatId);
+    if (previous.some(id => !id)) return;
+    drag = { pointer: event.pointerId, y: event.clientY, row, line: project ? group : row.parentElement,
+      projectId: project ? null : group.querySelector('.project-row').dataset.projectId,
+      id: project ? row.dataset.projectId : row.dataset.chatId, project, group, rows, previous };
+  });
+  doc.addEventListener('pointermove', event => {
+    if (event.pointerId !== drag?.pointer) return;
+    const d = drag;
+    if (!(event.buttons & 1)) { void finish(false); return; }
+    if (!d.ghost) {
+      if (!d.row.offsetHeight || !list.clientHeight) { void finish(false); return; }
+      if (Math.abs(event.clientY - d.y) < 5) return;
+      list.setPointerCapture(d.pointer);
+      suppressClick = true;
+      const rect = d.row.getBoundingClientRect();
+      d.offsetY = rect.height / 2;
+      d.ghost = d.row.cloneNode(true);
+      delete d.ghost.dataset.chatId;
+      delete d.ghost.dataset.projectId;
+      d.ghost.removeAttribute('aria-expanded');
+      d.ghost.removeAttribute('title');
+      d.ghost.inert = true;
+      d.ghost.className = (d.project ? 'project-row' : 'chat-row') + ' chat-drag-ghost';
+      d.ghost.style.width = Math.min(300, Math.max(210, rect.width)) + 'px';
+      d.ghost.style.fontSize = win.getComputedStyle(d.row).fontSize;
+      if (d.project) {
+        d.hint = doc.createElement('small');
+        d.hint.className = 'project-drop-hint';
+        d.ghost.append(d.hint);
+      }
+      doc.body.append(d.ghost);
+      d.marker = doc.createElement('div');
+      d.marker.className = d.project ? 'chat-insertion project-insertion' : 'chat-insertion';
+      d.rows = d.rows.filter(line => line !== d.line);
+      doc.documentElement.classList.add('chat-dragging');
+      d.line.classList.add('chat-drag-source');
+      resize.observe(list);
+      if (d.project) for (const group of d.rows) resize.observe(group);
+      else resize.observe(d.group);
+    }
+    d.y = event.clientY;
+    place();
+    if (drag && !frame) frame = win.requestAnimationFrame(autoScroll);
+  });
+
+  async function finish(drop) {
+    const d = drag;
+    drag = null;
+    if (!d?.ghost) {
+      // Keep the original button alive through the click that follows pointerup.
+      if (d?.deferred) win.setTimeout(redraw, 0);
+      return;
+    }
+    resize.disconnect();
+    win.cancelAnimationFrame(frame);
+    frame = null;
+    if (list.hasPointerCapture(d.pointer)) list.releasePointerCapture(d.pointer);
+    doc.documentElement.classList.remove('chat-dragging');
+    d.ghost.remove();
+    d.marker.remove();
+    d.line.classList.remove('chat-drag-source');
+    const id = d.id;
+    if (!drop || d.previous.indexOf(id) === d.index) { redraw(); return; }
+    const order = d.previous.filter(item => item !== id);
+    order.splice(d.index, 0, id);
+    if (d.index === d.rows.length) d.rows.at(-1).after(d.line);
+    else d.rows[d.index].before(d.line);
+    (d.project ? d.row : d.line).scrollIntoView({ block: 'nearest', inline: 'nearest' });
+    saving = true;
+    try { await save(d.projectId, d.previous, order); }
+    finally { saving = false; redraw(); }
+  }
+  doc.addEventListener('pointerup', event => {
+    if (event.pointerId !== drag?.pointer) return;
+    if (drag.ghost) { drag.y = event.clientY; place(); }
+    void finish(event.button === 0);
+  });
+  for (const type of ['pointercancel', 'lostpointercapture']) list.addEventListener(type, event => {
+    if (event.pointerId === drag?.pointer) void finish(false);
+  });
+  win.addEventListener('blur', () => finish(false));
+  doc.addEventListener('keydown', event => {
+    if (event.key === 'Escape' && drag?.ghost) {
+      event.preventDefault();
+      event.stopPropagation();
+      void finish(false);
+    }
+  }, true);
+  list.addEventListener('click', event => {
+    if (suppressClick && event.detail) { event.preventDefault(); event.stopPropagation(); }
+  }, true);
+  function deferRedraw() {
+    if (drag) drag.deferred = true;
+    return Boolean(drag || saving);
+  }
+  return { deferRedraw };
+}
+
 const validWidth = width => width === null || (Number.isInteger(width) && width >= SIDEBAR_MIN && width <= SIDEBAR_MAX);
 
 export function sidebarProblem(changes) {

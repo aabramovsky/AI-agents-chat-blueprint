@@ -6,7 +6,12 @@ import { metricsFor, totals } from './selection-totals.mjs';
 import { ids, verify, inspect, LIFE } from './turn-view.mjs';
 import { acceptances, command, conflict, fields, invalid, latest, lineage, summary, uuid } from './task-commands.mjs';
 
-function scopes(data) {
+// A revision is published as a new immutable data object. Reuse the tree
+// and directory aggregates for subsequent pages without retaining old reports.
+const directories = new WeakMap();
+function directory(data) {
+  const cached = directories.get(data);
+  if (cached?.revision === data.revision) return cached;
   const members = new Map();
   for (const [key, l] of Object.entries(data.links)) {
     for (const id of lineage(data.tasks, l.main.taskId)) {
@@ -14,7 +19,9 @@ function scopes(data) {
       members.get(id).push(key);
     }
   }
-  return members;
+  const value = {revision:data.revision,tree:members};
+  directories.set(data,value);
+  return value;
 }
 
 function breakdown(data, keys) {
@@ -194,7 +201,7 @@ export class Tasks {
     if (options.messageId !== undefined) {
       const message = data.team?.messages[options.messageId];
       if (!message || !message.sha || !revision || offset || previewId || taskId) conflict();
-      return this.message(chat, data, message);
+      return {revision:data.revision,id:message.id,sha:message.sha};
     }
     if (previewId !== undefined) return changesPage(this.plan(owner, data, previewId), offset);
     const result = { revision: data.revision, undo: latest(data) };
@@ -202,10 +209,12 @@ export class Tasks {
       if (taskId !== undefined && (!uuid(taskId) || !data.tasks[taskId])) conflict();
       return { ...result, ...teamPage(this.manager, chat, data, taskId, section, offset) };
     }
-    const tree = scopes(data);
+    const view = directory(data), tree = view.tree;
     if (taskId === undefined) {
-      const tasks = Object.values(data.tasks), accepted = acceptances(data);
-      return { ...result, summary: summary(data, Object.keys(data.links)),
+      const tasks = view.tasks ??= Object.values(data.tasks);
+      const accepted = view.accepted ??= acceptances(data);
+      view.summary ??= summary(data, Object.keys(data.links));
+      return { ...result, summary: view.summary,
         ...(offset === 0 && { unassigned: unassigned(this.manager, chat, data) }),
         ...page(tasks, offset, task => ({ ...task, acceptance:accepted.get(task.id), summary: summary(data, tree.get(task.id) ?? []) })) };
     }
@@ -226,11 +235,25 @@ export class Tasks {
         available: available(key) })) };
   }
 
-  async message(chat, data, message) {
+  async message(chat, options) {
     const m = this.manager, rt = m.chatRuntime(chat.id);
-    const link = rt.link ??= await m.openLink(chat);
-    const result = await link.call('teamBody', { id: message.id, sha: message.sha });
-    if (m.chat(chat.id) !== chat || m.tasks.read(m.project(chat.projectId), chat).data.revision !== data.revision) conflict();
+    const key = chat.projectId+'/'+chat.id, teamRevision = chat.teamRevision;
+    const version = m.tasks.version(chat);
+    const check = () => {
+      if (m.closed || m.closing || m.chat(chat.id) !== chat || m.chatRuntime(chat.id) !== rt ||
+          rt.removing || rt.membershipTask || chat.teamRevision !== teamRevision || m.tasks.pending.has(key) ||
+          m.tasks.version(chat) !== version || String(m.tasks.cached(chat)?.revision) !== options.revision) conflict();
+      m.storage.inspectChat(m.project(chat.projectId),chat);
+    };
+    // The report already verified this ID and digest. Only a direct cold
+    // request needs the background reader to prepare the source first.
+    const data = m.tasks.cached(chat), ready = rt.readyReport;
+    const message = data && ready && ready.teamRevision === teamRevision &&
+      ready.revision === data.revision && ready.version === version
+      ? this.get(chat,data,options) : await m.accounting.page(chat,options);
+    check();
+    const result = await m.readTeamBody(chat,message);
+    check();
     return result;
   }
 

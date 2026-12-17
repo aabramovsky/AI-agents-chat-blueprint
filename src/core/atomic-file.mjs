@@ -4,8 +4,11 @@ import { fchmodSync, openSync, writeFileSync, fsyncSync, closeSync, renameSync, 
 import { randomBytes } from 'node:crypto';
 import path from 'node:path';
 
-export function writeAtomic(file, bytes, { rename = renameSync, durable = true, mode } = {}) {
-  const temporary = `${file}.${process.pid}.${randomBytes(8).toString('hex')}.tmp`;
+export function writeAtomic(file, bytes, { rename = renameSync, durable = true, mode, temporaryDirectory } = {}) {
+  // A caller verifying a whole tree can keep scratch names outside it on
+  // the same filesystem. Flush the published file's directory either way.
+  const base = temporaryDirectory === undefined ? file : path.join(temporaryDirectory,path.basename(file));
+  const temporary = `${base}.${process.pid}.${randomBytes(8).toString('hex')}.tmp`;
   let owned = false;
   try {
     const fd = openSync(temporary, 'wx', mode);

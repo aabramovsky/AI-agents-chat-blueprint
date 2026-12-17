@@ -115,6 +115,8 @@ for (const path of ['late-start','accepted','rejected']) test('task marker order
   assert.match(JSON.stringify(wire[late ? 1 : 2].params), /second/);
   if (path !== 'accepted') assert.match(JSON.stringify(wire.at(-1).params), /third/);
   assert.equal(f.log().filter(e => e.type === 'input' && e.data.inputId === c.inputId).length, 1);
+  await until(()=>Object.keys(f.manager.tasks.cached(f.chat)?.links ?? {}).length === (path === 'accepted' ? 1 : 2),
+    'independent calculation after final completion');
   const data = f.manager.tasks.read(f.manager.project(f.chat.projectId), f.chat).data;
   assert.equal(Object.keys(data.links).length, path === 'accepted' ? 1 : 2);
 });
@@ -146,18 +148,21 @@ for (const fault of ['none', 'write', 'write + read']) test(
   f.release('result');
   await until(() => !f.live.turn, 'A completed');
   const { publish, read } = m.tasks;
-  const inherited = m.taskInputs.inheritedTask;
-  let faults = 0;
+  const inherited = m.taskInputs.inheritedTask, known = m.taskInputs.known;
+  let faults = 0, writes = 0;
   if (failRead) m.taskInputs.inheritedTask = function (...args) {
-    m.tasks.read = () => { faults++; throw new Error('missing snapshot at retry'); };
+    const selection = f.live.selection;
+    f.live.selection = null;
+    m.taskInputs.known = () => { faults++; return undefined; };
+    m.tasks.read = () => assert.fail('the input path must not consult a report on disk');
     try { return inherited.call(this, ...args); }
-    finally { m.tasks.read = read; }
+    finally { m.tasks.read = read; m.taskInputs.known = known; f.live.selection = selection; }
   };
-  if (failWrite) m.tasks.publish = () => { throw new Error('write temporarily unavailable'); };
+  if (failWrite) m.tasks.publish = () => { writes++; throw new Error('write temporarily unavailable'); };
   try {
     f.release('new');
     await until(() => f.inputs().length === 5 && f.session.startFlight?.completed, 'C before ACK');
-    assert.equal(m.progress.failures.has(chatId), failWrite);
+    assert.equal(writes, 0, 'no synchronous report publication during input');
   } finally {
     m.tasks.publish = publish;
     m.taskInputs.inheritedTask = inherited;
@@ -224,6 +229,51 @@ test('idle batch waits for its late start ACK, can receipt before turn end, and 
   const entry = journal.dialogue.state.inputs[0];
   assert.deepEqual(entry.history.map(e => e.status), ['sent', 'unknown', 'accepted']);
   assert.equal(journal.dialogue.select(journal.dialogue.state.rows[0]).get(entry.seq).link, 'confirmed');
+});
+
+test('the final handoff checks the receiving run after tracing and holds the participant lock only for enqueue',async t=>{
+  const f = await fixture(t);
+  const note = f.post('old run');
+  const handoff = f.link.handoff.bind(f.link);
+  f.link.handoff = (id,batch,send) => {
+    core.join(f.chat.store,{id,chatId:f.chatId,role:'renewed',harness:'editor:fake'});
+    return handoff(id,batch,send);
+  };
+  await f.check();
+  assert.equal(f.inputs().length,0);
+  assert.equal(f.readmark(note),undefined);
+  const ctx = openChat(f.chat.store);
+  const session = ctx.state.participant(f.agentId).session;
+  const ready = {...f.live.heldDelivery.note,head:ctx.store.head(),recipientRun:session.run,bindingRevision:null};
+  handoff(f.agentId,ready,()=>{
+    assert.throws(()=>ctx.state.acquireLock('lock.d',{waitMs:0}),{kind:'busy'});
+  });
+  ctx.state.acquireLock('lock.d',{waitMs:0}).release();
+});
+
+test('retry from another window cannot repeat an already replaced refusal',async t=>{
+  const f = await fixture(t);
+  const note = f.post('gated-start reject-start');
+  const task = f.check();
+  await until(()=>f.session.inputBlock(),'start timeout');
+  f.release('start');
+  await task;
+  const status = async () => (await f.manager.delivery(f.chatId)).messages.find(m=>m.id===note.id).recipients[0].retry;
+  const k1 = await status();
+  assert.ok(k1.key);
+  f.manager.retryDelivery(f.chatId,k1);
+  assert.throws(()=>f.manager.retryDelivery(f.chatId,k1));
+  await until(()=>f.live.heldDelivery?.retryBlocked && f.inputs().length === 2,'second refusal');
+  const k2 = await status();
+  assert.notEqual(k2.key,k1.key);
+  assert.throws(()=>f.manager.retryDelivery(f.chatId,k1));
+  assert.deepEqual(await status(),k2);
+  const {read} = await import('../../src/core/delivery.mjs');
+  read(openChat(f.chat.store),{me:f.agentId,ref:note.id}).commit();
+  assert.throws(()=>f.manager.retryDelivery(f.chatId,k2));
+  await f.live.deliveryTask;
+  assert.equal(f.live.heldDelivery,null);
+  assert.equal(f.inputs().length,2);
 });
 
 test('definite start refusal preserves one token/input ID and requires a new decision', async t => {

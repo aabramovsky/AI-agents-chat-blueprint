@@ -293,11 +293,11 @@ class CodexSession {
     this.submitInput({ text, attachments, trace, returnToQueue });
   }
 
-  sendTracked(text, attachments, { inputId, trace }) {
+  sendTracked(text, attachments, { inputId, trace, handoff }) {
     if (this.stoppingInput) return Promise.resolve({ status: 'cancelled' });
     if (!this.canSendInline()) return Promise.resolve({ status: 'rejected', retryable: true, error: 'Codex input is held' });
     return new Promise(resolve => {
-      const entry = { text, attachments, inputId, trace, receipt: resolve };
+      const entry = { text, attachments, inputId, trace, handoff, receipt: resolve };
       try { this.submitInput(entry); }
       catch (error) { this.settleReceipt(entry, { status: 'rejected', error: error.message, errorI18n: error.i18n }); }
     });
@@ -322,9 +322,20 @@ class CodexSession {
     this.turnPermission = this.configuredPermission;
     const reply = (result, error) => this.startReply(flight, result, error);
     flight.measurement = new Measurement('codex', Date.now());
-    const response = this.rpc.call('turn/start', {
-      threadId: this.threadId, input, ...(this.options.effort ? { effort: this.options.effort } : {}),
-    }, undefined, (result, error) => this.guard(() => reply(result, error)));
+    let response;
+    try {
+      const send = () => this.rpc.call('turn/start', {
+        threadId: this.threadId, input, ...(this.options.effort ? { effort: this.options.effort } : {}),
+      }, undefined, (result, error) => this.guard(() => reply(result, error)));
+      response = entry.handoff ? entry.handoff(send) : send();
+    } catch (error) {
+      this.startFlight = null;
+      this.turnPermission = null;
+      if (!entry.receipt) throw error;
+      flight.observation?.report('rejected');
+      this.settleReceipt(entry,{status:'rejected',error:error.message,errorI18n:error.i18n});
+      return;
+    }
     flight.requestId = response.requestId;
     this.startPromise = response.then(result => reply(result), error => reply(null, error));
   }
@@ -432,8 +443,17 @@ class CodexSession {
     const input = codexInput(entry.text, entry.attachments);
     const attempt = { entry, expectedTurnId, observation: entry.trace?.attempt('steer'), tracked: Boolean(entry.receipt), status: 'pending', uncertain: null };
     const reply = (result, error) => this.steerReply(attempt, result, error);
-    const response = this.rpc.call('turn/steer', { threadId: this.threadId, expectedTurnId, input },
-      undefined, (result, error) => this.guard(() => reply(result, error)));
+    let response;
+    try {
+      const send = () => this.rpc.call('turn/steer', { threadId: this.threadId, expectedTurnId, input },
+        undefined, (result, error) => this.guard(() => reply(result, error)));
+      response = entry.handoff ? entry.handoff(send) : send();
+    } catch (error) {
+      if (!entry.receipt) throw error;
+      attempt.observation?.report('rejected');
+      this.settleReceipt(entry,{status:'rejected',error:error.message,errorI18n:error.i18n});
+      return;
+    }
     attempt.requestId = response.requestId;
     this.steers.add(attempt);
     response.then(result => reply(result), error => reply(null, error));

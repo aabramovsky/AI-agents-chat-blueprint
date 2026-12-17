@@ -4,6 +4,7 @@ import { lstatSync, readdirSync, readFileSync, unlinkSync } from 'node:fs';
 import { hostname } from 'node:os';
 import { isDeepStrictEqual } from 'node:util';
 import { randomUUID } from 'node:crypto';
+import { conversationFiles } from '../core/conversation-files.mjs';
 import path from 'node:path';
 import { withVerifiedRef } from '../core/git.mjs';
 import { BRANCH } from '../core/store.mjs';
@@ -11,7 +12,8 @@ import { chatPaths, projectPaths, editorError, readJsonFile, renderStored } from
 import { samePath } from './session-binding.mjs';
 import { verifyMemberHistory } from './member-history.mjs';
 import { observeTeam, teamProofs, retirement, withBridge } from './retained-cutover.mjs';
-import { members, seal } from './retained-files.mjs';
+import { Observation, members, seal, unseal, hash } from './retained-files.mjs';
+import { inspectJournal } from './retained-journal.mjs';
 import { writeJsonFile } from './layout.mjs';
 import { journalInventory } from './journal-parts.mjs';
 
@@ -21,12 +23,12 @@ const checked = (entry, chat) => entry?.id === chat.id && entry.name === chat.na
 
 // A corrupt or newly added chat can exist on disk without appearing in the
 // catalogue. Never hide it inside a retired project without checking it.
-export function projectTasks(manager, project, chats) {
+export function projectTasks(manager, project, chats, { structureOnly = false } = {}) {
   const result = new Map();
   function add(chat, retired) {
     if (result.has(chat.id)) conflict();
-    const { stamp } = manager.tasks.read(project, chat);
-    result.set(chat.id, { dir: chat.dir, retired, stamp });
+    const source = structureOnly ? null : manager.tasks.primary(project,chat);
+    result.set(chat.id, { dir: chat.dir, retired, source, stamp:source?.stamp });
   }
   const { chatsDir } = projectPaths(project.dir);
   if (!lstatSync(project.dir).isDirectory() || !lstatSync(chatsDir).isDirectory()) conflict();
@@ -47,13 +49,14 @@ export function projectTasks(manager, project, chats) {
 
 export function verifyProjectTasks(manager, project, expected) {
   const live = manager.catalog.chats.filter(c => c.projectId === project.id);
-  // Another chat can finish while the first is draining. Its old file may
-  // still match the snapshot even though its final task write failed.
-  for (const chat of live) {
-    manager.health(chat.id).require();
-    manager.progress.ensure(chat);
+  for (const chat of live) manager.health(chat.id).require();
+  const actual = projectTasks(manager,project,live,{structureOnly:true});
+  if (actual.size !== expected.size) conflict();
+  for (const [id,{dir,retired}] of actual) {
+    const old = expected.get(id);
+    if (!old || old.dir !== dir || old.retired !== retired ||
+        manager.tasks.version({dir}) !== old.source.version) conflict();
   }
-  if (!isDeepStrictEqual(expected, projectTasks(manager, project, live))) conflict();
 }
 
 function inventory(storage, chat) {
@@ -176,7 +179,7 @@ async function waitForTurns(manager, chat, runtime, signal) {
 // Keep external sends and sync from advancing the verified head until the
 // directory has left the live catalogue. The worker check alone leaves a gap.
 async function retireAtHead(storage, chat, head, ctx, retained, validate, onMoved) {
-  const gitDir = path.join(chat.store, 'store.git');
+  const gitDir = conversationFiles(chat.store).gitDir;
   const relative = path.relative(chat.dir, gitDir);
   if (path.isAbsolute(relative) || relative.startsWith('..' + path.sep)) conflict();
   // Git can also lock the symbolic HEAD when verifying its target.
@@ -220,39 +223,67 @@ async function retireAtHead(storage, chat, head, ctx, retained, validate, onMove
   return { folder:removed.path, cleanupFailed };
 }
 
-async function removeOne(manager, project, chat, result, signal, tasks) {
-  const runtime = manager.chatRuntime(chat.id), storage = manager.storage;
-  Object.assign(result, { stage: 'waiting', chatName: chat.name, chatId: chat.id });
+async function stopForRemoval(manager, chat, result, signal) {
+  const runtime = manager.chatRuntime(chat.id);
+  Object.assign(result,{stage:'waiting',chatName:chat.name,chatId:chat.id});
   manager.changed(chat.id);
   await waitForTurns(manager, chat, runtime, signal);
   signal.throwIfAborted();
   result.stage = 'saving';
   manager.changed(chat.id);
-  // Preserve the cancellable wait on the first chat. Before retiring it
-  // also flush evidence for siblings, including stopped chats. Each will
-  // verify its own final head again under the normal cutover protocol.
-  if (result.project && !result.removed.length) {
-    for (const other of manager.catalog.chats.filter(c => c.projectId === project.id && c.id !== chat.id)) {
-      const sibling = manager.chatRuntime(other.id);
-      sibling.link ??= await manager.openLink(other);
-      await manager.teamLinks.refresh(other, { final: true });
-      manager.progress.ensure(other);
-    }
-    verifyProjectTasks(manager, project, tasks);
-  }
   await manager.stopChat(chat.id);
-  manager.progress.ensure(chat);
+}
+
+// A project removal cannot start cleaning its first member before the
+// retained journals of the other chats have been checked as well.
+async function archivedJournals(manager, project, tasks, signal) {
+  const obs = new Observation(manager.storage);
+  for (const [id,{dir,retired}] of tasks) {
+    if (!retired) continue;
+    signal.throwIfAborted();
+    const bytes = obs.bytes(chatPaths(dir).file);
+    const chat = {...JSON.parse(bytes),dir,projectId:project.id};
+    if (chat.id !== id) conflict();
+    const note = obs.json(path.join(dir,'removed.json'),true);
+    const team = members(chat), saved = new Map();
+    if (note && Object.hasOwn(note,'retained')) {
+      const proof = unseal(note.retained);
+      if (proof.projectId !== project.id || proof.chatId !== id || proof.descriptor !== hash(bytes)) conflict();
+      for (const {id:agentId,journal} of proof.journals) {
+        if (saved.has(agentId)) conflict();
+        saved.set(agentId,journal);
+        if (!team.has(agentId)) team.set(agentId,{id:agentId,generation:null});
+      }
+    }
+    const facts = tasks.get(id).source.data.facts;
+    const floors = new Map(Object.entries(chat.journalThrough ?? {}));
+    for (const {ref} of Object.values(facts))
+      floors.set(ref.agentId,Math.max(floors.get(ref.agentId) ?? 0,ref.endSeq));
+    for (const agentId of floors.keys()) if (!team.has(agentId)) conflict();
+    for (const agent of team.values()) {
+      const proof = saved.get(agent.id) ?? (agent.retained && unseal(agent.retained).journal);
+      if (note?.retained && !saved.has(agent.id)) conflict();
+      const view = await inspectJournal(obs,chat,agent,proof,signal);
+      if (!['ok','empty'].includes(view.status) || view.last < (floors.get(agent.id) ?? 0)) conflict();
+    }
+  }
+  return obs;
+}
+
+async function removeOne(manager,project,chat,result,signal,tasks,proofsBeforeMove) {
+  signal.throwIfAborted();
+  const runtime = manager.chatRuntime(chat.id), storage = manager.storage;
+  Object.assign(result,{stage:'saving',chatId:chat.id,chatName:chat.name});
   manager.health(chat.id).require();
   if (runtime.state !== 'stopped' || [...runtime.agents.values()].some(a => a.session || a.stopUnconfirmed)) conflict();
   const before = inventory(storage, chat);
   const ctx = observeTeam(storage,chat);
   const team = members(chat);
   for (const [id,a] of before.members) if (!team.has(id)) team.set(id,{id, name:id, generation:a.generation ?? null});
-  const proofs = await teamProofs(ctx,chat,team.values(),manager.tasks.read(project,chat));
+  const proofs = await teamProofs(ctx,chat,team.values(),tasks.get(chat.id).source);
   const link = runtime.link ??= await manager.openLink(chat);
   const { head } = await link.call('archive', { verifyOnly: true });
-  const checkedHead = await manager.teamLinks.refresh(chat, { final: true });
-  if (ctx.point.head !== head || (checkedHead && checkedHead !== head)) conflict();
+  if (ctx.point.head !== head) conflict();
   for (const agent of before.members.values()) await verifyMemberHistory(storage, chat, agent);
   if (!(await link.call('archive', { checkHead: head })).matches) conflict();
   let plan;
@@ -262,8 +293,11 @@ async function removeOne(manager, project, chat, result, signal, tasks) {
     if (!isDeepStrictEqual(inventory(storage, chat), before) || runtime.state !== 'stopped') conflict();
     plan = nativePlan(manager, project, chat, before.members);
     // Last synchronous check under the Git lock before the first irreversible step.
-    if (result.project && !result.removed.length) verifyProjectTasks(manager, project, tasks);
-    if (manager.tasks.read(project, chat).stamp !== tasks.get(chat.id).stamp) conflict();
+    if (result.project && !result.removed.length) {
+      verifyProjectTasks(manager, project, tasks);
+      for (const obs of proofsBeforeMove) obs.guard();
+    }
+    if (manager.tasks.version(chat) !== tasks.get(chat.id).source.version) conflict();
   }, moved => {
     result.removed.push(chat.id);
     result.folder = moved;
@@ -274,7 +308,7 @@ async function removeOne(manager, project, chat, result, signal, tasks) {
   try {
     manager.changed(chat.id);
     if (cleanupFailed) throw editorError('conflict','errors.removal.locks');
-    if (manager.tasks.read(project, { ...chat, dir: folder }).stamp !== record.stamp) conflict();
+    if (manager.tasks.version({dir:folder}) !== record.source.version) conflict();
   } catch (error) {
     for (const { agent, binding } of plan)
       result.unconfirmed.push({chat:chat.name,agent,provider:binding.provider ?? '?'});
@@ -286,13 +320,41 @@ async function removeOne(manager, project, chat, result, signal, tasks) {
 
 async function run(manager, project, chats, result, signal) {
   try {
+    // Stop the entire scope before consulting any accounting files. A bad
+    // archive cut leaves every original folder and native session intact.
+    for (const chat of chats) await stopForRemoval(manager,chat,result,signal);
+    signal.throwIfAborted();
     const tasks = result.project ? projectTasks(manager, project, chats)
-      : new Map(chats.map(c => [c.id, { stamp: manager.tasks.read(project, c).stamp }]));
-    for (const chat of chats) manager.chatRuntime(chat.id).taskSnapshot = tasks.get(chat.id);
-    for (const chat of chats) await removeOne(manager, project, chat, result, signal, tasks);
+      : new Map(chats.map(c => {
+        const source = manager.tasks.primary(project,c);
+        return [c.id,{source,stamp:source.stamp}];
+      }));
+    const proofsBeforeMove = [];
+    // Preserve source journals and the persisted decisions as they stand.
+    // No account worker, report publication or final projection is needed.
+    for (const chat of chats) {
+      const runtime = manager.chatRuntime(chat.id);
+      manager.health(chat.id).require();
+      if (runtime.state !== 'stopped' || runtime.floorPending) conflict();
+      runtime.link ??= await manager.openLink(chat);
+      if (result.project) {
+        const ctx = observeTeam(manager.storage,chat);
+        const team = members(chat);
+        for (const [id,a] of inventory(manager.storage,chat).members)
+          if (!team.has(id)) team.set(id,{id,generation:a.generation ?? null});
+        await teamProofs(ctx,chat,team.values(),tasks.get(chat.id).source);
+        proofsBeforeMove.push(ctx.obs);
+      }
+    }
+    if (result.project) {
+      proofsBeforeMove.push(await archivedJournals(manager,project,tasks,signal));
+      verifyProjectTasks(manager,project,tasks);
+    }
+    for (const chat of chats) await removeOne(manager, project, chat, result, signal, tasks,proofsBeforeMove);
     if (result.project) {
       if (!manager.storage.checkProject(project.id).ok) conflict();
       verifyProjectTasks(manager, project, tasks);
+      if (!chats.length) for (const obs of proofsBeforeMove) obs.guard();
       const removed = manager.storage.removeProject(project.id);
       if (!removed.retained) conflict();
       result.folder = removed.path;
@@ -326,8 +388,7 @@ export function removeConfirmed(manager, kind, id, expected) {
       target.name !== expected?.name || !Array.isArray(expected?.chats) || expected.chats.length !== chats.length ||
       chats.some(c => c.control || manager.chatRuntime(c.id).unsettled || manager.chatRuntime(c.id).membershipTask ||
         !expected.chats.some(item => checked(item, c)))) conflict();
-  for (const chat of chats) manager.progress.ensure(chat);
-  if (whole) projectTasks(manager, project, chats);
+  if (whole) projectTasks(manager,project,chats,{structureOnly:true});
   const result = { id: randomUUID(), project: whole, name: target.name, total: chats.length,
     removed: [], unconfirmed: [], sessions: 0, folder: null, stage: 'saving' };
   const controller = new AbortController();

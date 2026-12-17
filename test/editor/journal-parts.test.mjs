@@ -84,6 +84,12 @@ test('first part stays unchanged, tail and old pages read only intersecting part
   reads.length = 0;
   assert.deepEqual(again.read({ after: 0, through: 2, limit: 100 }), one.read({ after: 0, through: 2, limit: 100 }));
   assert.deepEqual(reads.map(([file]) => path.basename(file)), ['a.ndjson', '00000001.ndjson']);
+  reads.length = 0;
+  assert.deepEqual(again.read({only:[1,3]}).events.map(e=>e.seq),[1,3]);
+  assert.deepEqual(reads.map(([file]) => path.basename(file)), ['a.ndjson', '00000002.ndjson']);
+  reads.length = 0;
+  assert.deepEqual(again.read({after:0,through:8,only:[1,8]}).events.map(e=>e.seq),[1,8]);
+  assert.deepEqual(reads.map(([file]) => path.basename(file)), ['a.ndjson']);
   assert.deepEqual(again.tokens.snapshot(), one.tokens.snapshot());
   assert.equal(again.tokens.contextWindow, null);
   assert.deepEqual(again.tokens.page().costs, [{ amount: 0.2, measured: 1, unit: 'USD' }]);

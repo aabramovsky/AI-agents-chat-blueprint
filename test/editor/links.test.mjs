@@ -4,7 +4,7 @@ import { mkdirSync, writeFileSync, symlinkSync } from "node:fs";
 import path from "node:path";
 import { pathToFileURL } from "node:url";
 import { parseLinks, classifyLink } from "../../src/editor/ui/links.js";
-import { fileTarget, resolveLink, linkContext } from "../../src/editor/links.mjs";
+import { fileTarget, resolveLink, linkContext, markdownImage } from "../../src/editor/links.mjs";
 import { scratch, cleanup } from "../core/helpers.mjs";
 
 const links = text => parseLinks(text).filter(p => p.type === "link");
@@ -29,7 +29,7 @@ test("links: owner's Markdown example, bare addresses, balanced punctuation and 
   assert.equal(links("[note: см. https://example.org и дальше").length, 1);
 });
 
-test("links: inert schemes, image syntax, commands and fenced code stay text", () => {
+test("links: plain text leaves image syntax, inert schemes, commands and fenced code alone", () => {
   for (const text of [
     "[x](javascript:alert(1))", "[x](data:text/html,hello)", "[x](shell:AppsFolder)",
     "[x](ms-settings:privacy)", "[x](mailto:user@example.org)", "[x](#section)",
@@ -41,6 +41,35 @@ test("links: inert schemes, image syntax, commands and fenced code stay text", (
   ]) assert.equal(links(text).length, 0, text);
   for (const value of [null, {}, "", "https://example.org/\r\nanything", "javascript:alert(1)"])
     assert.equal(classifyLink(value, { explicit: true }), null);
+});
+
+test("Markdown images: local roots, portable Codex Temp, directory links and size limits", async t => {
+  const root = scratch("md-image");
+  t.after(() => cleanup(root));
+  const cwd = path.join(root, "work"), outside = path.join(root, "work-extra");
+  const temp = path.join(root, "cache"), codexHome = path.join(root, "portable", "Home");
+  const scratchDir = path.join(root, "portable", "Temp");
+  const context = { cwd, project: { paths: [cwd] }, agent: { provider: "codex" } };
+  const preview = file => markdownImage(file, context, { temp, codexHome });
+  const bytes = Buffer.from("iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8DwHwAFgAI/OU127gAAAABJRU5ErkJggg==", "base64");
+  for (const dir of [cwd, outside, temp, scratchDir]) {
+    mkdirSync(dir, { recursive: true });
+    writeFileSync(path.join(dir, "тест (1).png"), bytes);
+  }
+  assert.deepEqual((await preview("тест (1).png")).bytes, bytes);
+  assert.equal((await preview(pathToFileURL(path.join(temp, "тест (1).png")).href)).mime, "image/png");
+  assert.equal((await preview(path.join(scratchDir, "тест (1).png"))).mime, "image/png");
+  context.agent.provider = "claude";
+  assert.equal(await preview(path.join(scratchDir, "тест (1).png")), null);
+  symlinkSync(outside, path.join(cwd, "alias"), process.platform === "win32" ? "junction" : "dir");
+  writeFileSync(path.join(cwd, "wrong.png"), "<svg></svg>");
+  writeFileSync(path.join(cwd, "large.png"), Buffer.concat([bytes, Buffer.alloc(4 * 1024 * 1024)]));
+  const wide = Buffer.from(bytes); wide.writeUInt32BE(10000, 16);
+  writeFileSync(path.join(cwd, "wide.png"), wide);
+  for (const file of ["../work-extra/тест (1).png", "alias/тест (1).png", "large.png", "wide.png", "wrong.png",
+    "//example.invalid/share/test.png", "file://example.invalid/share/test.png", "file.svg"]) {
+    assert.equal(await preview(file), null, file);
+  }
 });
 
 test("links: Windows file paths, file URLs, line suffixes, UNC and agent cwd", () => {

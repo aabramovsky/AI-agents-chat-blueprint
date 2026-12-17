@@ -1,3 +1,4 @@
+import { resolveMessages } from './team-links.mjs';
 // Private Editor metadata. Only the Manager holding the home lock publishes;
 // a command and its receipt have exactly one atomic publication point.
 import { closeSync, fsyncSync, lstatSync, mkdtempSync, openSync, readFileSync, rmdirSync, unlinkSync } from 'node:fs';
@@ -28,6 +29,54 @@ export class TaskStore {
     this.storage = storage;
     this.known = new Map();
     this.pending = new Map();
+    this.derived = new Map();
+    this.resolutions = new WeakMap();
+  }
+
+  resolved(data) {
+    if (!this.resolutions.has(data)) this.resolutions.set(data,resolveMessages(data));
+    return this.resolutions.get(data);
+  }
+
+  cached(chat) {
+    const key = chat.projectId+'/'+chat.id;
+    return this.derived.get(key)?.data ?? this.known.get(key)?.data;
+  }
+
+  offer(chat, result) {
+    const key = chat.projectId+'/'+chat.id, current = this.known.get(key);
+    if (this.pending.has(key) || current && current.stamp !== result.stamp ||
+        (this.cached(chat)?.revision ?? -1) >= result.data.revision) return false;
+    this.derived.set(key,{key,stamp:result.stamp,data:result.data});
+    return true;
+  }
+
+  projected(state) {
+    const next = this.derived.get(state.key);
+    if (!next) return state;
+    if (!this.pending.has(state.key) && next.stamp === state.stamp && next.data.revision > state.data.revision) return next;
+    this.derived.delete(state.key);
+    return state;
+  }
+
+  // Existing files are the durable baseline for manual decisions. A derived
+  // in-memory report has no authority to accept or prevent a roster change.
+  primary(project,chat) {
+    const version = this.version(chat);
+    const {key} = this.read(project,chat);
+    const saved = this.known.get(key);
+    if (!saved || this.pending.has(key) || version !== this.version(chat)) damaged();
+    return {...saved,version};
+  }
+
+  version(chat) {
+    const at = chatPaths(chat.dir);
+    const dir = stat(at.tasksDir);
+    if (!dir) return null;
+    if (!dir.isDirectory()) damaged();
+    const file = lstatSync(at.tasksFile,{bigint:true,throwIfNoEntry:false});
+    if (!file?.isFile() || file.nlink !== 1n) damaged();
+    return [file.dev,file.ino,file.size,file.ctimeNs,file.mtimeNs].join('/');
   }
 
   read(project, chat) {
@@ -40,7 +89,7 @@ export class TaskStore {
       if (known && stamp !== known.stamp && stamp !== pending) damaged();
       if (known && known.stamp === stamp) {
         this.pending.delete(key);
-        return known;
+        return this.projected(known);
       }
       let data;
       if (bytes) {
@@ -53,7 +102,7 @@ export class TaskStore {
       const result = { key, stamp, data };
       this.known.set(key, result);
       this.pending.delete(key);
-      return result;
+      return this.projected(result);
     } catch { damaged(); }
   }
 

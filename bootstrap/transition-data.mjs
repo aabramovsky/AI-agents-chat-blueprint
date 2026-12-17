@@ -3,6 +3,7 @@ import { lstatSync } from 'node:fs';
 import path from 'node:path';
 import { directoryEntries, lockLegacyState, refuseWatchers } from '../src/core/prepare-legacy-state.mjs';
 import { Store } from '../src/core/store.mjs';
+import { conversationFiles } from '../src/core/conversation-files.mjs';
 import { acquireLock, chatPaths, classifyHome, homePaths, journalRollbackError, occupyHome, projectPaths } from '../src/editor/layout.mjs';
 import { canonicalPath, sameInstallationPath } from '../src/editor/installation-context.mjs';
 import { readLanguage } from '../src/i18n/language.mjs';
@@ -59,7 +60,7 @@ function liveFolders(dir, kind) {
   });
 }
 
-function editorRoots(home) {
+function editorRoots(home, descriptorsOnly = false) {
   const projects = new Set(), chats = new Set();
   const found = [];
   for (const folder of liveFolders(homePaths(home).projectsDir, 'project')) {
@@ -74,9 +75,11 @@ function editorRoots(home) {
       chats.add(chat.id);
       const root = chatPaths(dir, chat.conversation.path).conversationDir;
       directoryEntries(root);
-      const store = path.join(root, 'store.git');
-      directoryEntries(store);
-      if (new Store(store).chatInfo()?.chat_id !== chat.id) throw new Error(`Store does not belong to the described chat: ${root}`);
+      if (!descriptorsOnly) {
+        const {gitDir} = conversationFiles(root);
+        directoryEntries(gitDir);
+        if (new Store(gitDir).chatInfo()?.chat_id !== chat.id) throw new Error(`Store does not belong to the described chat: ${root}`);
+      }
       found.push({ root, id: chat.id });
     }
   }
@@ -126,7 +129,7 @@ function confirmReleased(locks) {
   if (failures.length) throw new AggregateError(failures, failures.map(error => error.message).join('\n'), { cause: failures[0] });
 }
 
-export function holdTransitionData(target, scope, { rollback = false } = {}) {
+export function holdTransitionData(target, scope, { rollback = false, resumeMail } = {}) {
   const editor = scope.dataScope === 'editor';
   if (editor && scope.editorStatus === 'pending') {
     const verify = () => {
@@ -145,14 +148,25 @@ export function holdTransitionData(target, scope, { rollback = false } = {}) {
       held.push(acquireLock(homePaths(scope.editorHome).lockDir, { waitMs: 0 }));
       const found = assertIdentity(scope);
       if (rollback && found.layout >= 2) throw journalRollbackError(readLanguage(scope.editorHome));
+      if (resumeMail) resumeMail(editorRoots(scope.editorHome,true));
     }
     const roots = editor ? editorRoots(scope.editorHome) : [{ root: target }];
-    const states = roots.map(({ root }) => {
+    const outer = held.length;
+    const lockStates = () => roots.map(({ root }) => {
       refuseWatchers(root);
       return lockLegacyState(root, { optional: !editor, hold: lock => held.push(lock) });
     });
+    let states = lockStates();
     return {
       roots, release,
+      switchMail(operation) {
+        if (!editor) throw new Error('Expected an Editor installation');
+        // Keep the outer Editor lock. The old state locks must be released
+        // at the old paths before their parent directories are retired.
+        confirmReleased(held.splice(outer));
+        operation();
+        states = lockStates();
+      },
       prepare() { for (const state of states) state.prepare(); },
       verify() {
         if (editor) {

@@ -1,5 +1,6 @@
 import { existsSync, readFileSync, readdirSync, mkdirSync, writeFileSync } from 'node:fs';
 import { join, resolve, relative, isAbsolute, dirname } from 'node:path';
+import { conversationFiles } from '../core/conversation-files.mjs';
 import { createHash } from 'node:crypto';
 import { load, local, save } from './common.mjs';
 import { launcherOf } from '../core/delivery.mjs';
@@ -19,7 +20,7 @@ export function currentSession(harness, env = process.env) {
 }
 
 export function bindings(root) {
-  const base = join(resolve(root), '.local/adapters');
+  const base = join(conversationFiles(root).localDir, 'adapters');
   if (!existsSync(base)) return [];
   return readdirSync(base, { withFileTypes: true }).filter(entry => entry.isDirectory()).flatMap(entry => {
     const binding = load(join(base, entry.name, 'binding.json'));
@@ -27,8 +28,8 @@ export function bindings(root) {
   }).sort((a, b) => a.id.localeCompare(b.id));
 }
 
-export function launchCommand(root) {
-  return launcherOf({ root: resolve(root), config: { launcher: join(resolve(root), process.platform === 'win32' ? 'chat.ps1' : 'chat.sh'), ...load(join(root, '.local/config.json'), {}) } });
+export function launchCommand(root, localDir = conversationFiles(root).localDir) {
+  return launcherOf({ root: resolve(root), config: { launcher: join(resolve(root), process.platform === 'win32' ? 'chat.ps1' : 'chat.sh'), ...load(join(localDir, 'config.json'), {}) } });
 }
 
 // One entry per installed chat, shared by its participants. It describes how to
@@ -65,6 +66,7 @@ export function installProjectInstructions(root, id, project) {
 }
 
 export function waitCommand(root, id, session) {
-  const binding = load(join(local(root, id), 'binding.json'));
-  return `${launchCommand(root)} wait --as ${id} --session ${quote(session)} --inline-chars 3000 --sync-interval 15 --busy-file ${quote(join(resolve(root), '.local/adapters', id, 'busy'))}${binding?.inform ? ' --inform' : ''}`;
+  const files = conversationFiles(root);
+  const dir = local(root, id, files), binding = load(join(dir, 'binding.json'));
+  return `${launchCommand(root, files.localDir)} wait --as ${id} --session ${quote(session)} --inline-chars 3000 --sync-interval 15 --busy-file ${quote(join(dir, 'busy'))}${binding?.inform ? ' --inform' : ''}`;
 }

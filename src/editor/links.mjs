@@ -1,8 +1,12 @@
 import path from "node:path";
-import { stat, realpath } from "node:fs/promises";
+import { lstat, open, stat, realpath } from "node:fs/promises";
+import { constants } from "node:fs";
+import { tmpdir } from "node:os";
 import { fileURLToPath } from "node:url";
 import { classifyLink } from "./ui/links.js";
 import { editorError, programField } from "./layout.mjs";
+import { previewableImage } from "./image-info.mjs";
+import { IMAGE_LIMIT } from "./attachments.mjs";
 
 /** A rejected link for a person: canonical Russian message, catalog descriptor, code `invalid`. */
 const invalid = (key) => editorError("invalid", key);
@@ -62,5 +66,49 @@ export function linkContext(snapshot, { chatId, agentId } = {}) {
   const chat = snapshot.chats.find(c => c.id === chatId);
   const project = snapshot.projects.find(p => p.id === chat?.projectId);
   const agent = chat?.agents.find(a => a.id === agentId);
-  return { cwd: agent?.session?.cwd || project?.paths?.[0] };
+  return { cwd: agent?.session?.cwd || project?.paths?.[0], project, agent };
+}
+
+// Unlike the explicit file dialog, rendering Markdown must never follow a
+// network path or a directory link. Check the lexical scope before any I/O.
+export async function markdownImage(target, { cwd, project, agent },
+  { temp = tmpdir(), codexHome = process.env.CODEX_HOME } = {}) {
+  if (!project || !agent || typeof target !== "string" || /^[\\/]{2}/.test(target)) return null;
+  if (/^file:/i.test(target) && new URL(target).hostname) return null;
+  const { path: file, location } = fileTarget(target, { cwd });
+  if (location || /^[\\/]{2}/.test(file) || !/\.(?:png|jpe?g|gif|webp)$/i.test(file)) return null;
+  const roots = [...project.paths, ...(agent.paths ?? []), cwd, temp];
+  // A portable Codex installation can keep Home and Temp side by side.
+  if (agent.provider === "codex" && codexHome && path.isAbsolute(codexHome) &&
+      path.basename(codexHome).toLowerCase() === "home")
+    roots.push(path.join(path.dirname(codexHome), "Temp"));
+  if (!roots.some(root => {
+    if (!root || !path.isAbsolute(root) || /^[\\/]{2}/.test(root)) return false;
+    const relative = path.relative(root, file);
+    return relative && !path.isAbsolute(relative) && !relative.startsWith(".." + path.sep) && relative !== "..";
+  })) return null;
+
+  let current = path.parse(file).root;
+  let info;
+  for (const name of file.slice(current.length).split(path.sep)) {
+    if (process.platform === "win32" && /^(?:con|prn|aux|nul|com\d|lpt\d)(?:\.|$)|[. ]$/i.test(name)) return null;
+    current = path.join(current, name);
+    info = await lstat(current);
+    if (info.isSymbolicLink() || (current !== file && !info.isDirectory())) return null;
+  }
+  if (!info?.isFile() || !info.size || info.size > IMAGE_LIMIT) return null;
+  const handle = await open(file, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
+  try {
+    const opened = await handle.stat();
+    if (!opened.isFile() || opened.dev !== info.dev || opened.ino !== info.ino || opened.size !== info.size) return null;
+    const bytes = Buffer.alloc(opened.size);
+    let offset = 0;
+    while (offset < bytes.length) {
+      const { bytesRead } = await handle.read(bytes, offset, bytes.length - offset, offset);
+      if (!bytesRead) return null;
+      offset += bytesRead;
+    }
+    const image = previewableImage(bytes);
+    return image && { mime: image.mime, bytes };
+  } finally { await handle.close(); }
 }

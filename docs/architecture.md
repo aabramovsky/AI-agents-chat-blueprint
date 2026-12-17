@@ -164,8 +164,11 @@ Only a primary assignment contributes that turn's usage to task totals.
 
 The editor can compare costs using saved measurements and a rate table.
 File-based grouping suggestions require confirmation before changing tasks.
-An authenticated local channel can supply task context for CLI messages.
-The message store still works independently when live context is unavailable.
+The CLI writes explicit task links to the message store with `--task new`,
+`reply` or `--task-from`. It can send messages independently of the editor.
+Background workers compute task reports. Git remains authoritative for
+message history. The local SQLite index of message headers can be rebuilt.
+The standard upgrade preserves the existing format of local read receipts.
 Removing a chat retains its history and attachments for read-only inspection.
 
 ## Membership and workspaces

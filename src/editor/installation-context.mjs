@@ -1,18 +1,22 @@
 import { lstatSync, readFileSync, realpathSync } from 'node:fs';
+import { conversationFiles } from '../core/conversation-files.mjs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { classifyHome, homePaths } from './layout.mjs';
 import { Store } from '../core/store.mjs';
+import { State } from '../core/state.mjs';
 
 export const selectionPath = application => path.join(application, '.local', 'installation.json');
 export const transitionPath = application => path.join(application, '.local', 'installation-transition.json');
 const release = fileURLToPath(new URL('../..', import.meta.url));
 
+export function validInstallationEntry(relative) {
+  return typeof relative === 'string' && /^[A-Za-z0-9._/-]+$/.test(relative)
+    && !relative.split('/').some(part => !part || part === '.' || part === '..');
+}
+
 export function installationEntry(application, relative) {
-  if (typeof relative !== 'string' || !/^[A-Za-z0-9._/-]+$/.test(relative)
-      || relative.split('/').some(part => !part || part === '.' || part === '..')) {
-    throw new Error('Invalid relative installation path');
-  }
+  if (!validInstallationEntry(relative)) throw new Error('Invalid relative installation path');
   return path.join(application, relative);
 }
 
@@ -64,7 +68,8 @@ export function editorInstallation(application, home) {
   const active = currentInstallation(application);
   if (active.selection.dataScope !== 'editor') throw new Error('The selected installation is standalone');
   recheckEditor(active.selection, home);
-  return { application: active.application, home: active.selection.editorHome, rootId: active.selection.editorRootId };
+  return { application: active.application, home: active.selection.editorHome, rootId: active.selection.editorRootId,
+    ...([2,3].includes(active.selection.editorMailLayout) ? {editorMailLayout:active.selection.editorMailLayout} : {}) };
 }
 
 /** An explicit adapter entry is either verified or refused before applying its role. */
@@ -91,7 +96,7 @@ export function adapterInstallation(application, root) {
       || chat.conversation?.kind !== 'managed' || chat.conversation?.path !== parts[3]) {
     throw new Error('Descriptors do not confirm the conversation in the selected Editor');
   }
-  const store = path.join(conversation, 'store.git');
+  const store = conversationFiles(conversation).gitDir;
   if (!lstatSync(store).isDirectory() || new Store(store).chatInfo()?.chat_id !== chat.id) {
     throw new Error('Conversation store does not match the selected Editor descriptor');
   }
@@ -106,6 +111,6 @@ function readDescriptor(file) {
 /** The in-chat flag remains a guest restriction for source and older callers. */
 export function adapterIsEditorGuest(root, installation) {
   if (installation?.dataScope === 'editor') return true;
-  try { return JSON.parse(readFileSync(path.join(root, '.local', 'config.json'), 'utf8'))?.editorManaged === true; }
-  catch (error) { if (error.code === 'ENOENT') return false; throw error; }
+  const files = conversationFiles(root);
+  return new State(files.localDir, files).config().editorManaged === true;
 }

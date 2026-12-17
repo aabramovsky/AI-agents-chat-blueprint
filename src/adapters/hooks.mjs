@@ -1,6 +1,7 @@
 import { existsSync, readFileSync, writeFileSync, mkdirSync, rmSync, readdirSync } from 'node:fs';
 import { join, resolve, dirname } from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { conversationFiles } from '../core/conversation-files.mjs';
 import { isDeepStrictEqual } from 'node:util';
 import { local, load, save, log } from './common.mjs';
 import { openChat, join as joinChat, leave } from '../core/chat.mjs';
@@ -25,7 +26,7 @@ export function chatPermissions(root, platform = process.platform) {
 }
 
 function otherPermissions(root, id, configFile) {
-  const base = join(resolve(root), '.local', 'adapters');
+  const base = join(conversationFiles(root).localDir, 'adapters');
   return new Set(readdirSync(base, { withFileTypes: true }).filter(e => e.isDirectory() && e.name !== id).flatMap(e => {
     const record = load(join(base, e.name, 'hooks-installation.json'));
     return record?.configFile === configFile ? record.permissions ?? [] : [];

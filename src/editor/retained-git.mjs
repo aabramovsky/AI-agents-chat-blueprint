@@ -1,3 +1,4 @@
+import { conversationFiles } from '../core/conversation-files.mjs';
 import path from 'node:path';
 import { readdirSync, lstatSync } from 'node:fs';
 import { spawnSync } from 'node:child_process';
@@ -16,8 +17,8 @@ const oid = s => typeof s === 'string' && /^(?:[a-f0-9]{40}|[a-f0-9]{64})$/.test
 // Reject redirects before even asking Git to resolve a commit. Check only
 // Git's object/ref namespace, never descend into a user's working folder.
 export function localRepository(obs,root) {
-  const dir = path.join(root,'store.git');
-  obs.file(path.join(root,'.local','bridge.json'),true);
+  const {gitDir:dir, localDir} = conversationFiles(root);
+  obs.file(path.join(localDir,'bridge.json'),true);
   obs.directory(dir);
   const at = file => path.join(dir,file);
   for (const name of ['commondir','config.worktree','info/grafts','objects/info/alternates',
@@ -61,7 +62,7 @@ export function readOnly(obs,root) {
     check(result.status === 0 && !result.error);
     return {status:0,stdout:options.raw ? result.stdout : result.stdout.toString('utf8')};
   };
-  return new Store(path.join(root,'store.git'),{readGit});
+  return new Store(conversationFiles(root).gitDir,{readGit});
 }
 
 function readTree(obs,{root,id,point,targets,file}) {
@@ -88,7 +89,7 @@ function readTree(obs,{root,id,point,targets,file}) {
       if (p.valid) originals.push({id,fields:p.fields,valid:true,sha:hash(bytes),body:p.body});
     }
   }
-  const b = readBinding(root);
+  const b = readBinding(store);
   if (b) check(oid(b.boundaryCommit));
   const mapped = normalizeSnapshot({root,store,boundaryCache:new Map()},head,originals,b);
   const index = buildIndex(mapped), messages = [];

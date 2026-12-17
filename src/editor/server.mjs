@@ -17,7 +17,7 @@ import {
 import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { execFile } from "node:child_process";
-import { resolveLink, linkContext } from "./links.mjs";
+import { resolveLink, linkContext, markdownImage } from "./links.mjs";
 import { openSystemLink } from "./native/desktop.mjs";
 import { COPY_LIMIT } from "./attachments.mjs";
 import { homePaths, editorError } from "./layout.mjs";
@@ -439,7 +439,14 @@ export async function startServer({
         const payload = taskPath[2] ? await body(req) : null;
         try {
           const chatId = decodeURIComponent(taskPath[1]);
-          if (!payload && !url.searchParams.size) await manager.teamLinks.onOpen(manager.chat(chatId));
+          if (!taskPath[2] && (!url.searchParams.has('previewId') || url.searchParams.has('messageId'))) {
+            const options = Object.fromEntries(url.searchParams);
+            if (Object.keys(options).length !== url.searchParams.size) throw failKey('errors.tasks.invalid');
+            const chat = manager.chat(chatId);
+            if (options.messageId !== undefined) return json(res,200,await tasks.message(chat,options));
+            const result = url.searchParams.size ? manager.accounting.page(chat,options) : manager.teamLinks.onOpen(chat);
+            return json(res,200,await result);
+          }
           return json(res, 200, await tasks.request(cookie(req), chatId, taskPath[2], url.searchParams, payload));
         } catch (error) {
           if (error.i18n) throw error;
@@ -487,11 +494,13 @@ export async function startServer({
       const deliveryPath = url.pathname.match(/^\/api\/chats\/([^/]+)\/delivery$/);
       if (deliveryPath && req.method === "GET")
         return json(res, 200, await manager.delivery(decodeURIComponent(deliveryPath[1]), { limit: 100 }));
+      if (deliveryPath && req.method === "POST")
+        return json(res,202,manager.retryDelivery(decodeURIComponent(deliveryPath[1]),await body(req)));
       if (url.pathname === "/api/events" && req.method === "GET") {
         // One connection per window leaves HTTP/1.1 slots free for user input.
         const chatId = url.searchParams.get("chat");
         const chat = chatId
-          ? manager.snapshot().chats.find((item) => item.id === chatId)
+          ? manager.chat(chatId)
           : null;
         if (chatId && !chat) throw fail("Unknown chat", "not-found");
         const cursors = Object.fromEntries(
@@ -586,6 +595,8 @@ export async function startServer({
         }
         return;
       }
+      if (url.pathname === "/api/projects" && req.method === "PATCH")
+        return json(res, 200, manager.reorderProjects(await body(req)));
       if (url.pathname === "/api/projects" && req.method === "POST")
         return json(res, 200, {
           project: await manager.saveProject(await body(req)),
@@ -616,6 +627,8 @@ export async function startServer({
       const projectChats = url.pathname.match(
         /^\/api\/projects\/([^/]+)\/chats$/,
       );
+      if (projectChats && req.method === "PATCH")
+        return json(res, 200, manager.reorderChats(decodeURIComponent(projectChats[1]), await body(req)));
       if (projectChats && req.method === "POST")
         return json(res, 200, {
           chat: await manager.createChat({
@@ -632,7 +645,8 @@ export async function startServer({
         const [, rawChat, operation, rawGuest] = membershipPath, id = decodeURIComponent(rawChat);
         if (operation === 'agents' && !rawGuest && req.method === 'POST')
           return json(res, 200, { chat: await manager.addAgent(id, await body(req)) });
-        if (operation === 'external' && !rawGuest && req.method === 'GET') return json(res, 200, await manager.guests(id));
+        if (operation === 'external' && !rawGuest && req.method === 'GET')
+          return json(res, 200, await manager.guests(id, { unread: url.searchParams.get('unread') !== '0' }));
         if (operation === 'invitation' && !rawGuest && req.method === 'POST') {
           return json(res, 200, await manager.inviteGuest(id, await body(req)));
         }
@@ -678,14 +692,16 @@ export async function startServer({
 
       }
       const participant = url.pathname.match(
-        /^\/api\/chats\/([^/]+)\/(?:participants|agents)\/([^/]+)\/(task-context(?:\/cancel)?|input|interrupt|start|recover|permissions|model-settings|decision|approvals\/([^/]+))$/,
+        /^\/api\/chats\/([^/]+)\/(?:participants|agents)\/([^/]+)\/(task-context(?:\/cancel)?|input-status|input|interrupt|start|recover|permissions|model-settings|decision|approvals\/([^/]+))$/,
       );
       if (participant) {
         const [, rawChat, rawAgent, operation, approvalId] = participant;
         const chatId = decodeURIComponent(rawChat),
           agentId = decodeURIComponent(rawAgent);
+        if (operation === 'input-status' && req.method === 'GET')
+          return json(res,200,await manager.taskInputs.result(chatId,agentId,url.searchParams.get('inputId')));
         if (operation === 'task-context' && req.method === 'GET')
-          return json(res, 200, manager.taskInputs.context(chatId, agentId, url.searchParams.get('inputId')));
+          return json(res, 200, manager.taskInputs.context(chatId, agentId, url.searchParams.get('inputId'), url.searchParams.get('cached') === '1',url.searchParams.get('choices') === '1'));
         if (req.method === "POST") {
           const data = await body(req);
           if (operation === 'task-context/cancel') return json(res, 200, manager.taskInputs.cancel(chatId, agentId, data));
@@ -718,9 +734,20 @@ export async function startServer({
           }
         }
       }
+      if (url.pathname === "/api/links/image" && req.method === "POST") {
+        if (req.headers["x-attachment-key"] !== sessions.get(cookie(req)))
+          throw failKey("errors.attachments.pathNeedsLauncher", "forbidden");
+        const data = await body(req);
+        const context = linkContext(manager.catalog ?? manager.snapshot(), data);
+        const preview = await markdownImage(data.target, context).catch(() => null);
+        if (!preview) return json(res, 404, null);
+        res.writeHead(200, { "Content-Type": preview.mime, "Content-Length": preview.bytes.length,
+          "Cache-Control": "no-store", "Content-Security-Policy": "default-src 'none'" });
+        return res.end(preview.bytes);
+      }
       if (["/api/links/resolve", "/api/links/open"].includes(url.pathname) && req.method === "POST") {
         const data = await body(req);
-        const link = await resolveLink(data.target, { ...linkContext(manager.snapshot(), data), checkNetwork: data.checkNetwork === true });
+        const link = await resolveLink(data.target, { ...linkContext(manager.catalog ?? manager.snapshot(), data), checkNetwork: data.checkNetwork === true });
         if (url.pathname === "/api/links/open") {
           if ((link.kind === "web" && data.action !== "browser") || (link.kind === "file" && data.action !== "reveal"))
             throw failKey("errors.links.wrongAction");

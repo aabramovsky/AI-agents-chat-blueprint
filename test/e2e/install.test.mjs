@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { mkdtempSync, mkdirSync, readFileSync, writeFileSync, copyFileSync, cpSync, existsSync } from 'node:fs';
+import { mkdtempSync, mkdirSync, readdirSync, readFileSync, writeFileSync, copyFileSync, cpSync, existsSync, symlinkSync } from 'node:fs';
 import { join, resolve, dirname } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { createHash } from 'node:crypto';
@@ -14,7 +14,7 @@ const sha = data => createHash('sha256').update(data).digest('hex');
 
 function fixture(root, version, marker, { editor = false } = {}) {
   const pkg = join(root, `package-${version}`); mkdirSync(pkg, { recursive: true });
-  const paths = ['install.ps1', 'install-editor.ps1', 'runtime-lock.json', 'bootstrap/install.mjs', 'bootstrap/transition-data.mjs', 'bootstrap/route-transition.mjs', 'bootstrap/chat.ps1', 'bootstrap/chat.cmd', 'bootstrap/chat.sh'];
+  const paths = ['install.ps1', 'install-editor.ps1', 'runtime-lock.json', 'bootstrap/install.mjs', 'bootstrap/runtime-processes.mjs', 'bootstrap/transition-data.mjs', 'bootstrap/route-transition.mjs', 'bootstrap/chat.ps1', 'bootstrap/chat.cmd', 'bootstrap/chat.sh'];
   if (editor) paths.push('bootstrap/editor.cmd', 'bootstrap/editor.sh');
   for (const file of paths) { mkdirSync(dirname(join(pkg, file)), { recursive: true }); copyFileSync(join(source, file), join(pkg, file)); }
   cpSync(join(source, 'src'), join(pkg, 'src'), { recursive: true });
@@ -31,14 +31,36 @@ function ps(args, options = {}) {
   });
 }
 
-test('offline Windows bootstrap: spaces/Unicode, polluted Node env, update/rollback, checksum rejection', {
-  skip: process.platform !== 'win32' || !existsSync(archive) ? 'Requires Windows and the pinned offline archive' : false,
-}, () => {
+function temporaryRoot(prefix) {
   mkdirSync(scratch, { recursive: true });
-  const root = mkdtempSync(join(scratch, 'achat-install-'));
+  return mkdtempSync(join(scratch, prefix));
+}
+
+async function withActiveRuntime(target, check) {
+  const selection = JSON.parse(readFileSync(join(target, '.local', 'installation.json')));
+  const child = spawn(join(target, selection.node), ['-e', "process.stdin.resume(); process.stdout.write('ready')"],
+    { windowsHide: true, stdio: ['pipe', 'pipe', 'inherit'] });
+  const closed = new Promise(resolve => child.once('close', resolve));
+  try {
+    await new Promise((resolve, reject) => {
+      child.once('error', reject);
+      child.once('close', () => reject(new Error('Runtime exited before readiness')));
+      child.stdout.once('data', resolve);
+    });
+    check(child.pid);
+  } finally {
+    child.stdin.end();
+    assert.equal(await closed, 0);
+  }
+}
+
+test('offline Windows bootstrap: spaces/Unicode, polluted Node env, deferral, update/rollback, checksum rejection', {
+  skip: process.platform !== 'win32' || !existsSync(archive) ? 'Requires Windows and the pinned offline archive' : false,
+}, async () => {
+  const root = temporaryRoot('achat-install-');
   const target = join(root, 'project space кириллица', 'chat');
   const p1 = fixture(root, '0.1.0', 'one');
-  const setup = pkg => ps(['-File', join(pkg, 'install.ps1'), '-Target', target, '-RuntimeArchive', archive]);
+  const setup = (pkg, destination = target) => ps(['-File', join(pkg, 'install.ps1'), '-Target', destination, '-RuntimeArchive', archive]);
   let result = setup(p1); assert.equal(result.status, 0, result.stderr + result.stdout);
   const launch = () => ps(['-File', join(target, 'chat.ps1'), 'probe', '--literal', 'value with spaces']);
   result = launch(); assert.equal(result.status, 0, result.stderr);
@@ -47,7 +69,30 @@ test('offline Windows bootstrap: spaces/Unicode, polluted Node env, update/rollb
   assert.ok(value.args.includes('value with spaces')); assert.ok(value.args.includes(target));
   writeFileSync(join(target, '.local', 'receipt-kept.txt'), 'keep');
   const p2 = fixture(root, '0.1.1', 'two', { editor: true });
-  result = setup(p2); assert.equal(result.status, 0, result.stderr + result.stdout);
+  const local = join(target,'.local'), marker = join(local,'installation.json');
+  const old = readFileSync(marker);
+  const alias = join(root, 'ссылка на чат');
+  symlinkSync(target, alias, 'junction');
+  const stages = () => readdirSync(local).filter(name => name.startsWith('bootstrap-'));
+  const foreign = join(local,'bootstrap-other');
+  mkdirSync(foreign);
+  writeFileSync(join(foreign,'LICENSE'),'keep');
+  await withActiveRuntime(target, pid => {
+    for (const destination of [target, alias]) {
+      const blocked=setup(p2,destination);
+      assert.equal(blocked.status,75,blocked.stderr);
+      assert.ok(blocked.stderr.includes('PID '+pid));
+      assert.deepEqual(stages(),['bootstrap-other']);
+      assert.deepEqual(readFileSync(marker),old);
+      assert.equal(existsSync(join(local,'installation-transition.json')),false);
+      assert.equal(existsSync(join(local,'install.lock')),false);
+      assert.equal(JSON.parse(launch().stdout).fixture,'one');
+    }
+  });
+  result = setup(p2,alias); assert.equal(result.status, 0, result.stderr + result.stdout);
+  assert.equal(JSON.parse(readFileSync(marker)).node, JSON.parse(old).node);
+  assert.deepEqual(stages(),['bootstrap-other']);
+  assert.equal(readFileSync(join(foreign,'LICENSE'),'utf8'),'keep');
   assert.equal(JSON.parse(launch().stdout).fixture, 'two');
   assert.ok(existsSync(join(target, 'editor.cmd')));
   assert.ok(existsSync(join(target, 'editor.sh')));
@@ -63,13 +108,14 @@ test('offline Windows bootstrap: spaces/Unicode, polluted Node env, update/rollb
   const before = readFileSync(join(target, '.local', 'installation.json'), 'utf8');
   writeFileSync(join(p2, 'src/cli/achat.mjs'), 'tampered');
   result = setup(p2); assert.notEqual(result.status, 0); assert.match(result.stderr, /checksum/i);
+  assert.equal(stages().length,2,'an actual failure retains its diagnostic stage');
   assert.equal(readFileSync(join(target, '.local', 'installation.json'), 'utf8'), before);
 });
 
 test('desktop installer stores everything below explicit Unicode root, keeps preferences and protects unknown launchers', {
   skip: process.platform !== 'win32' || !existsSync(archive) ? 'Requires Windows and the pinned offline archive' : false,
-}, () => {
-  const root = mkdtempSync(join(scratch, 'desktop-install-'));
+}, async () => {
+  const root = temporaryRoot('desktop-install-');
   const target = join(root, 'тест'), pkg = fixture(root, '0.1.0', 'desktop', { editor: true });
   const install = args => ps(['-File', join(pkg, 'install-editor.ps1'), '-Root', target, '-RuntimeArchive', archive, ...args]);
   let result = install(['-DesktopShortcut', 'no', '-StartShortcut', 'no', '-Telegram', 'bot', '-TelegramAccess', 'personal', '-Voice', 'no']);
@@ -78,6 +124,17 @@ test('desktop installer stores everything below explicit Unicode root, keeps pre
   const preferences = join(target, 'Editor', 'config', 'installation.json');
   assert.equal(JSON.parse(readFileSync(preferences)).telegram, 'bot');
   assert.equal(JSON.parse(readFileSync(join(target, 'Editor', 'config', 'telegram-control.json'))).accessScope, 'personal');
+  const app = join(target, 'Application'), local = join(app, '.local');
+  const update = fixture(root, '0.1.1', 'update', { editor: true });
+  const before = readFileSync(preferences);
+  await withActiveRuntime(app, pid => {
+    const blocked = ps(['-File', join(update, 'install-editor.ps1'), '-Root', target, '-RuntimeArchive', archive, '-Telegram', 'none']);
+    assert.equal(blocked.status, 75, blocked.stderr);
+    assert.ok(blocked.stderr.includes('PID ' + pid));
+    assert.deepEqual(readFileSync(preferences), before);
+    assert.equal(JSON.parse(readFileSync(join(local, 'installation.json'))).version, '0.1.0');
+    assert.deepEqual(readdirSync(local).filter(name => name.startsWith('bootstrap-')), []);
+  });
   result = install([]); assert.equal(result.status, 0, result.stderr + result.stdout);
   assert.equal(JSON.parse(readFileSync(preferences)).telegramAccess, 'personal');
   const launcher = join(target, 'Start Editor.ps1');
@@ -90,7 +147,7 @@ test('desktop installer stores everything below explicit Unicode root, keeps pre
 });
 
 test('desktop installer refuses a live Manager before changing settings or runtime', { skip: process.platform !== 'win32' }, async t => {
-  const root = mkdtempSync(join(scratch, 'desktop-live-'));
+  const root = temporaryRoot('desktop-live-');
   const target = join(root, 'installed'), pkg = fixture(root, '0.1.0', 'desktop', { editor: true });
   const server = spawn(process.execPath, ['--input-type=module', '-e', `
     import http from 'node:http'; import {mkdirSync,writeFileSync} from 'node:fs'; import {join} from 'node:path';

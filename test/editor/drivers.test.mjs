@@ -58,6 +58,25 @@ test('usage: one Codex turn includes every call once, excluding old and foreign 
   assert.equal((await s.turns(2))[1].usage, undefined);
 });
 
+test('Claude confirms only the exact top-level replay and settles an unanswered input on Stop',async t=>{
+  const s = start(t,claudeDriver(),CLAUDE).session;
+  await s.ready;
+  const events = [], reports = [];
+  const trace = {current:()=> 'k',attempt:()=>({report:status=>reports.push(status)})};
+  s.write = e=>events.push(e);
+  const ack = s.sendTracked('test',[],{trace});
+  const replay = {...events[0],isReplay:true};
+  for (const patch of [{session_id:'other'},{uuid:'other'},{parent_tool_use_id:'child'}])
+    s.onUser({...replay,...patch});
+  assert.deepEqual(reports,[]);
+  s.onUser(replay);
+  assert.equal((await ack).status,'accepted');
+  const next = s.sendTracked('next',[],{trace});
+  s.stopInput();
+  assert.equal((await next).status,'unknown');
+  assert.deepEqual(reports,['accepted','unknown']);
+});
+
 test('usage: Claude result includes cache reads and writes exactly once in the input', async t => {
   const s = start(t, claudeDriver(), CLAUDE);
   await s.session.ready;

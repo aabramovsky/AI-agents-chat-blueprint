@@ -48,7 +48,8 @@ test('storage: a project and a chat give the agreed tree, and a restart reads th
   assert.deepEqual(list(path.join(chatDir, 'sessions')), ['bindings.json', 'journal']);
   assert.deepEqual(json(path.join(projectDir, 'project.json')), { schema: 1, id: project.id, name: 'Новый продукт', paths: project.paths, createdAt: project.createdAt, updatedAt: project.updatedAt });
   const written = json(path.join(chatDir, 'chat.json'));
-  assert.deepEqual(Object.keys(written), ['schema', 'id', 'name', 'conversation', 'agents', 'createdAt', 'updatedAt'], 'nothing derived is written');
+  assert.deepEqual(Object.keys(written), ['schema', 'id', 'name', 'conversation', 'agents', 'journalThrough', 'createdAt', 'updatedAt'], 'nothing derived is written');
+  assert.deepEqual(written.journalThrough, { lead: 0, worker: 0 }, 'each participant starts at an explicit empty journal boundary');
   assert.deepEqual(written.conversation, { kind: 'managed', path: 'conversation' });
   assert.deepEqual(written.agents.map(a => [a.id, a.generation, 'session' in a]), [['lead', 'g-lead-1', false], ['worker', 'g-worker-1', false]]);
   assert.deepEqual(json(path.join(chatDir, 'sessions', 'bindings.json')), { schema: 1, chatId: chat.id, agents: {} }, 'a valid empty file from the start');

@@ -84,6 +84,7 @@ try {
     if ($RuntimeArchive) { $installArgs += @('-RuntimeArchive',[IO.Path]::GetFullPath($RuntimeArchive)) }
     if ($Language) { $installArgs += @('-EditorLanguage',$Language) }
     $prepared = & powershell.exe @installArgs
+    if ($LASTEXITCODE -eq 75) { exit 75 }
     if ($LASTEXITCODE -ne 0) { throw 'Program installation or Editor binding could not be confirmed. Inspect the installation before restarting.' }
     $preparedLine = $prepared | Where-Object { -not [String]::IsNullOrWhiteSpace([string]$_) } | Select-Object -Last 1
     $preparedInfo = $preparedLine | ConvertFrom-Json

@@ -1,12 +1,18 @@
 import { mkdirSync, readFileSync, writeFileSync, renameSync, appendFileSync, existsSync, openSync, closeSync, unlinkSync } from 'node:fs';
 import { join, resolve, dirname } from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { conversationFiles } from '../core/conversation-files.mjs';
 import { randomUUID } from 'node:crypto';
 import { spawnSync, spawn } from 'node:child_process';
 
 export const CLI = resolve(dirname(fileURLToPath(import.meta.url)), '../cli/achat.mjs');
 export function agentId(value) { if (!/^[a-z0-9][a-z0-9-]{0,31}$/.test(value ?? '')) throw new Error('A valid --as participant is required'); return value; }
-export function local(root, id) { agentId(id); const dir = join(resolve(root), '.local', 'adapters', id); mkdirSync(dir, { recursive: true }); return dir; }
+export function local(root, id, files = conversationFiles(root)) {
+  agentId(id);
+  const dir = join(files.localDir, 'adapters', id);
+  mkdirSync(dir, { recursive: true });
+  return dir;
+}
 export function load(file, fallback = null) { return existsSync(file) ? JSON.parse(readFileSync(file, 'utf8')) : fallback; }
 export function save(file, value) { mkdirSync(dirname(file), { recursive: true }); const tmp = `${file}.${randomUUID()}.tmp`; writeFileSync(tmp, JSON.stringify(value, null, 2) + '\n', { flag: 'wx', mode: 0o600 }); renameSync(tmp, file); }
 export function cleanEnv() { const env = { ...process.env }; delete env.NODE_OPTIONS; delete env.NODE_PATH; return env; }

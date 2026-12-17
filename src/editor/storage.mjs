@@ -12,6 +12,7 @@
 // The data directory is outside the package and holds no credentials.
 import { existsSync, readFileSync, readdirSync, openSync, closeSync, rmSync, mkdirSync, lstatSync } from 'node:fs';
 import { randomBytes } from 'node:crypto';
+import { conversationFiles } from '../core/conversation-files.mjs';
 import path from 'node:path';
 import { editorError, EditorError, programField, programText, LAYOUT, homePaths, projectPaths, chatPaths, classifyHome, occupyHome, protectJournalLayout, repairJournalLayout, readJsonFile, writeJsonFile, renameBusy, makeDir,
   freeName, projectRoom, chatRoom, removedChatRoom, removedProjectRoom, removedName, noteRemoved, forgetRemoved } from './layout.mjs';
@@ -258,7 +259,7 @@ export class Storage {
   #at(chat) { return chatPaths(chat.dir, chat.conversation.path); }
 
   chatDir(chatId) { return this.#chat(chatId).dir; }
-  /** Root of the agents-chat data of this chat: `store.git`, `.local` and the launchers live here. */
+  /** Stable root of the conversation and its launchers. */
   chatStore(chatId) { return this.#chat(chatId).store; }
   journalFile(chatId, agentId) { return this.#at(this.#chat(chatId)).journalFile(participant(agentId)); }
   /** Folders of the owner's attachments of this chat. Asking creates nothing: see `ensureChatDir`. */
@@ -282,14 +283,17 @@ export class Storage {
       failWith('storage-unavailable', described('The saved sidebar setting could not be confirmed.', 'settings.sidebar.unconfirmed'),
         { sidebarStatus: 'unknown' });
     const previous = normalizeSidebar(this.catalog.settings.sidebar);
-    const { sidebar } = found.value;
+    const { sidebar, projectOrder } = found.value;
+    const orderChanged = JSON.stringify(this.catalog.settings.projectOrder) !== JSON.stringify(projectOrder);
+    if (projectOrder === undefined) delete this.catalog.settings.projectOrder;
+    else this.catalog.settings.projectOrder = projectOrder;
     if (sidebar === undefined) delete this.catalog.settings.sidebar;
     else this.catalog.settings.sidebar = sidebar;
     const actual = normalizeSidebar(sidebar);
     // Resolving an already exposed unknown also changes what other windows can observe.
     const changed = this.sidebarUnknown || actual.width !== previous.width || actual.collapsed !== previous.collapsed;
     this.sidebarUnknown = false;
-    if (changed) this.onSidebarChanged?.();
+    if (changed || orderChanged) this.onSidebarChanged?.(orderChanged);
   }
 
   saveSettings() {
@@ -404,6 +408,20 @@ export class Storage {
     writeJsonFile(projectPaths(project.dir).file, persistProject(project));
   }
 
+  saveChatOrder(projectId, order) {
+    const project = this.#project(projectId);
+    this.#guardProject(project);
+    const file = projectPaths(project.dir).file;
+    const next = { ...persistProject(project), chatOrder: [...order] };
+    try { writeJsonFile(file, next); }
+    catch (error) {
+      // An error syncing the directory may follow a successful rename.
+      const actual = readJsonFile(file);
+      if (actual.status !== 'ok' || JSON.stringify(actual.value) !== JSON.stringify(next)) throw error;
+    }
+    project.chatOrder = next.chatOrder;
+  }
+
   /**
    * Take a project out of the list. Its folder stays on disk under `.removed-<id>-<name>`; the name is not
    * given to a new project. Refused while the list holds chats of the project.
@@ -459,13 +477,15 @@ export class Storage {
     let dir;
     const at = now();
     const descriptor = { schema: DESCRIPTOR, id, name: name.trim(), conversation: { kind: 'managed', path: 'conversation' },
-      agents: agents.map(persistAgent), ...(control ? { control: clone(control) } : {}),
+      agents: agents.map(persistAgent), journalThrough: Object.fromEntries(agents.map(a=>[a.id,0])), ...(control ? { control: clone(control) } : {}),
       ...(creationOperation ? { creationOperation: clone(creationOperation) } : {}), createdAt: at, updatedAt: at };
     try {
       writeJsonFile(stage.operationFile, { schema: DESCRIPTOR, kind: 'create-chat', chatId: id, pid: process.pid, startedAt: at });
       makeDir(stage.conversationDir);
       await createStore(stage.conversationDir, id);
-      if (!existsSync(stage.storeHead)) fail('invalid', 'createStore did not make a message store');
+      if (!existsSync(stage.storeHead) && !conversationFiles(stage.conversationDir).isolated) {
+        fail('invalid', 'createStore did not make a message store');
+      }
       makeDir(stage.sessionsDir);
       makeDir(stage.journalDir);
       writeJsonFile(stage.bindingsFile, { schema: DESCRIPTOR, chatId: id, agents: {} });
@@ -604,7 +624,20 @@ export class Storage {
     const found = this.#lookChat(chat);
     if (found) return found;
     // Without Git: an agent that keeps working must not write its journal for minutes next to a store that is gone.
-    if (!existsSync(this.#at(chat).storeHead)) return { ok: false, kind: 'missing', definite: true, ...detailOf(described('the message store is missing', 'errors.storage.look.storeMissing')) };
+    if (!existsSync(this.#at(chat).storeHead)) {
+      // Preserve the single existence check on the standard layout. An
+      // isolated conversation must also have a valid, complete selection.
+      try {
+        if (conversationFiles(chat.store).isolated) return { ok: true };
+      } catch (error) {
+        // A partial isolated store still belongs to this chat. Even ENOENT
+        // during selection must not authorize automatic replacement.
+        return { ok: false, kind: 'unreadable', definite: false,
+          ...detailOf(described(error.message, 'errors.storage.look.unreadable',
+            {file:'store.git',what:chat.id,detail:error.message})) };
+      }
+      return { ok: false, kind: 'missing', definite: true, ...detailOf(described('the message store is missing', 'errors.storage.look.storeMissing')) };
+    }
     return { ok: true };
   }
 

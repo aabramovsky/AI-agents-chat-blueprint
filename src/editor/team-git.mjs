@@ -1,42 +1,28 @@
 // This module runs only in the chat worker. Never use the UI preview or
 // the persisted header cache to authorize a task or attest a publication.
-import { realpathSync } from 'node:fs';
+import path from 'node:path';
 import { buildIndex, recipientsOf } from '../core/views.mjs';
-import { snapshot } from '../core/chat.mjs';
-import { normalizeSnapshot, readBinding, wireId, participantIdentity } from '../core/identity.mjs';
-import { parseId, isReadableId, isValidNewId } from '../core/ids.mjs';
-import { parseMessage, validateNew, isAssignment } from '../core/format.mjs';
+import { normalizeSnapshot, readBinding, participantIdentity } from '../core/identity.mjs';
+import { parseId, isValidNewId } from '../core/ids.mjs';
+import { parseMessage } from '../core/format.mjs';
 import { sha256 } from '../core/store.mjs';
-import { signature } from '../core/message-intent.mjs';
-
-const exact = (value, names) => value && typeof value === 'object' && !Array.isArray(value) &&
-  Object.keys(value).every(k => names.includes(k));
-const proof = (value, file = false) => exact(value, file ? ['sha','size','name'] : ['sha','size']) &&
-  Number.isSafeInteger(value.size) && value.size >= 0 && typeof value.sha === 'string' && /^[a-f0-9]{64}$/.test(value.sha);
-
-function validRequest(q, f) {
-  return typeof q.all === 'boolean' && proof(q.body) && Array.isArray(q.files) && q.files.every(a => proof(a, true)) &&
-    exact(f, ['createdAt','from','to','thread','type','needsReply','urgent','status','inReplyTo','closes',
-      'supersedes','participant','attachments','taskStage']) &&
-    typeof f.createdAt === 'string' && Number.isFinite(Date.parse(f.createdAt)) &&
-    typeof f.thread === 'string' && typeof f.urgent === 'boolean' && typeof f.needsReply === 'boolean' &&
-    Array.isArray(f.to) && Array.isArray(f.closes) && f.closes.every(v => typeof v === 'string' && isReadableId(v)) &&
-    f.inReplyTo === null && f.supersedes === null && f.participant === null &&
-    Array.isArray(f.attachments) && f.attachments.every(a => exact(a, ['name','sha256']) && typeof a.name === 'string');
-}
-
-export function checkSender(ctx, { root, me, message: q }) {
-  const snap = snapshot(ctx), binding = snap.binding, f = q.fields;
-  const wire = wireId(binding, me);
-  if (!validRequest(q, f) || root !== realpathSync(ctx.root) || ctx.config.machine !== q.machine ||
-      (binding?.revision ?? null) !== q.bridgeRevision || participantIdentity(binding, wire).localAgentId !== me ||
-      !isValidNewId(q.id) || parseId(q.id).from !== wire || f.from !== wire || f.type === 'participant' ||
-      f.taskId || f.taskFrom || f.inReplyTo || f.supersedes || f.displayName ||
-      !(q.mode === 'new' || q.mode === 'auto' && isAssignment(f)) ||
-      !snap.index.rosterIds.includes(wire) || validateNew(f, '', { roster: snap.index.rosterIds }).length ||
-      snap.index.byId.has(q.id) || f.attachments.length !== q.files.length ||
-      f.attachments.some((a,i) => a.name !== q.files[i].name || a.sha256 !== q.files[i].sha)) return false;
-  return ctx.state.participant(me)?.session?.sid === 'editor';
+import { signature, validReceipt } from '../core/message-intent.mjs';
+let lastPage;
+// Verify local origin using the immutable intent and the actual publication.
+// During the short interval before receipt cleanup the same proof is in the draft.
+function localCreation(ctx, raw, id, files) {
+  if (!isValidNewId(id)) return false;
+  const missing = Symbol();
+  let proof = ctx.state.readJson(ctx.state.sentPath(id), missing);
+  if (proof === missing) {
+    // ENOENT between the two reads can be the winner cleaning its draft.
+    // Do not read an attachment a second time. Transient I/O must leave
+    // the page cursor unchanged so that its next scan can finish the link.
+    const meta = ctx.state.readJson(path.join(ctx.state.outgoingDir(id),'identity.json'));
+    proof = meta?.intent ?? ctx.state.readJson(ctx.state.sentPath(id));
+  }
+  return validReceipt(proof,id) && proof.v === 2 && proof.taskId === raw.fields.taskId &&
+    proof.message === raw.sha && proof.files === sha256(JSON.stringify(files.map(a => JSON.stringify(a)).sort()));
 }
 
 const known = new Map();
@@ -73,18 +59,25 @@ function rosterAt(ctx, head, binding, tree) {
 }
 
 export function messagePage(ctx, { head, after = 0, since, revision, broadcasts = [] }, lookup) {
-  const { store } = ctx, binding = readBinding(ctx.root);
+  const { store } = ctx, binding = readBinding(store);
   const bridge = binding?.revision ?? null;
   head ??= store.head();
   if (!head || after && bridge !== revision) throw Error('chat changed');
   if (since === head && revision === bridge) return { head, revision: bridge, rows: [], next: null };
-  const previous = since && bridge === revision && store.isAncestor(since, head)
-    ? new Map(store.listMessages(since).map(x => [x.id, x.blob])) : new Map();
-  // A legacy broadcast's effective audience can grow without changing its
-  // blob. Revisit these IDs on a new head, including roster-only changes.
-  const wide = new Set(broadcasts);
-  const tree = store.listMessages(head);
-  const entries = tree.filter(x => lookup ? lookup.has(x.id) : previous.get(x.id) !== x.blob || wide.has(x.id));
+  // Pinned pages share one tree. For ordinary appends ask Git only for
+  // changed entries. A merge or a legacy broadcast requires a full roster.
+  const key = JSON.stringify([ctx.root,head,since,revision,bridge,broadcasts]);
+  if (!lookup && lastPage?.key !== key) {
+    const delta = since && revision === bridge && !broadcasts.length && store.additions(since,head,0);
+    const tree = delta && !delta.some(m=>m.fields.toAll) ? delta : store.listMessages(head);
+    const previous = !delta && since && bridge===revision && store.isAncestor(since,head)
+      ? new Map(store.listMessages(since).map(x=>[x.id,x.blob])) : new Map();
+    const wide = new Set(broadcasts);
+    const entries = tree.filter(x=>previous.get(x.id)!==x.blob || wide.has(x.id));
+    lastPage = {key,tree,entries};
+  }
+  const tree = lookup ? store.listMessages(head) : lastPage.tree;
+  const entries = lookup ? tree.filter(x=>lookup.has(x.id)) : lastPage.entries;
   const slice = entries.slice(after, after + 64);
   const originals = headers(store, slice).filter(m => m.valid && m.fields.type !== 'participant');
   const rows = [];
@@ -111,6 +104,7 @@ export function messagePage(ctx, { head, after = 0, since, revision, broadcasts 
         files.push({ name: a.name, ...signature(bytes) });
       }
       row.claim = { taskId: f.taskId, header: raw.header, body: raw.body, files };
+      if (!row.bad && localCreation(ctx,raw,id,files)) row.createdHere = true;
     }
     rows.push(row);
   }

@@ -207,6 +207,24 @@ test("HTTP: one-use window key, HttpOnly cookie, cross-origin and host boundary"
   );
 });
 
+test("HTTP: Markdown images require a window key and a known chat member, return only raster bytes", async t => {
+  const x = await setup(t), url = "/api/links/image";
+  const file = { chatId: "chat-one", agentId: "a", target: "preview.gif" };
+  const bytes = Buffer.from("R0lGODlhAQABAIAAAAAAAP///ywAAAAAAQABAAACAUwAOw==", "base64");
+  writeFileSync(join(x.home, file.target), bytes);
+  assert.equal((await x.request(url, "POST", file)).status, 401);
+  assert.equal((await x.request(url, "POST", file, { cookie: x.cookie })).status, 403);
+  const shown = await x.api(url, "POST", file);
+  assert.equal(shown.status, 200);
+  assert.equal(shown.headers.get("content-type"), "image/gif");
+  assert.equal(shown.headers.get("cache-control"), "no-store");
+  assert.deepEqual(Buffer.from(await shown.arrayBuffer()), bytes);
+  for (const change of [{ agentId: "unknown" }, { chatId: "missing" }, { target: "absent.png" },
+    { target: "https://example.org/test.png" }, { target: "//example.invalid/share/test.png", checkNetwork: true }])
+    assert.equal((await x.api(url, "POST", { ...file, ...change })).status, 404);
+  assert.deepEqual(x.manager.calls, []);
+});
+
 test("HTTP: links require local authentication, resolve against the chat, and reveal without executing files", async (t) => {
   const opened = [];
   const x = await setup(t, { linkOpener: async link => opened.push(link) });

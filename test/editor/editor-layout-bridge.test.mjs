@@ -8,6 +8,7 @@ import { spawnSync } from 'node:child_process';
 import { core, ChatLink, ChatWorker } from '../../src/editor/chat-bridge.mjs';
 import { Storage } from '../../src/editor/storage.mjs';
 import { Store } from '../../src/core/store.mjs';
+import { openChat, send } from '../../src/core/chat.mjs';
 import { git, identity } from '../../src/core/git.mjs';
 import { scratch, cleanup } from '../core/helpers.mjs';
 
@@ -23,6 +24,49 @@ function root(t, name = 'conversation') {
   return dir;
 }
 const chatIdOf = dir => new Store(path.join(dir, 'store.git')).chatInfo().chat_id;
+
+test('bridge: blocked state writer leaves a slot for a neighbour and checks share a head per wave', async t=>{
+  const a = root(t), b = root(t), w = new ChatWorker();
+  try {
+    for (const [dir,chatId] of [[a,ID_A],[b,ID_B]]) {
+      core.create(dir,{chatId});
+      core.join(dir,{chatId,id:'a',role:'owner',harness:'editor:fake'});
+    }
+    core.join(b,{chatId:ID_B,id:'b',role:'peer',harness:'editor:fake'});
+    const ctx = openChat(b);
+    send(ctx,{me:'a',to:['b'],thread:'test',body:'second-chat'});
+    const lock = openChat(a).state.acquireLock();
+    let finished=false;
+    const first = w.call('leave',a,{chatId:ID_A,id:'a'}).then(()=>{finished=true;});
+    try {
+      const [quiet,recipient] = await Promise.all(['a','b'].map(id=>w.call('pending',b,
+        {chatId:ID_B,id,boundary:'idle',context:true})));
+      assert.equal(quiet.note,null);
+      assert.match(recipient.note.text,/second-chat/);
+      assert.equal(w.pool.length,2);
+      assert.equal(finished,false);
+    } finally { lock.release(); await first; }
+    const held = w.call('delivery',b,{chatId:ID_B});
+    assert.ok(w.reader);
+    await held;
+    const helper = w.reader.pool[0];
+    let release;
+    helper.call = () => new Promise(resolve=>{release=resolve;});
+    const blocked = w.call('teamPage',a,{chatId:ID_A});
+    try {
+      assert.equal(await w.call('pending',b,{chatId:ID_B,id:'a',boundary:'idle'}),null);
+      assert.equal(typeof release,'function');
+    } finally { release?.(); await blocked; }
+    const head = Store.prototype.head;
+    let calls = 0;
+    Store.prototype.head = function(...args){ calls++; return head.apply(this,args); };
+    try {
+      const wave = core.pendingMany(b,{items:['a','b'].map(id=>({chatId:ID_B,id,boundary:'tool',context:true}))});
+      assert.ok(wave.every(x=>!x.error), JSON.stringify(wave));
+      assert.equal(calls,1);
+    } finally { Store.prototype.head = head; }
+  } finally { await w.close(); }
+});
 
 test('bridge: managed launchers route adapter commands with spaces and Cyrillic in both program and chat roots', t => {
   const dir = root(t);

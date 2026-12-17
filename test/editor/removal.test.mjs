@@ -41,6 +41,48 @@ async function setup(t) {
   return { root, fake, m: manager, project, make, begin };
 }
 
+test('legacy chat without a journal floor cannot prove absence, new empty slot can',async t=>{
+  const {m,make,begin}=await setup(t);
+  const chat=await make('Legacy','a');
+  delete chat.journalThrough;
+  m.storage.saveChat(chat.id);
+  const job=begin(chat);
+  await job.done;
+  assert.equal(job.result.stage,'failed');
+  assert.deepEqual(job.result.removed,[]);
+  assert.equal(m.chat(chat.id),chat);
+  const empty=await make('Empty','a');
+  const ok=begin(empty);
+  await ok.done;
+  assert.equal(ok.result.stage,'done',JSON.stringify(ok.result));
+});
+
+test('retiring a member does not depend on a live report and the old choice remains recoverable',async t=>{
+  const {m,make}=await setup(t);
+  const chat=await make('Offline','a','b');
+  await m.startChat(chat.id);
+  const ctx=m.taskInputs.context(chat.id,'b');
+  const {member:slot,runId,boundary}=ctx;
+  m.accounting.close();
+  await m.sendInput(chat.id,'b',{text:'one',taskIntent:{version:1,id:randomUUID(),
+    member:slot,runId,boundary,mode:'new',title:'B',source:'button'}});
+  const live=m.agentRuntime(chat.id,'b');
+  for(let i=0;i<200 && !live.session.isIdle();i++) await delay(10);
+  assert.ok(live.session.isIdle());
+  await m.stopChat(chat.id);
+  const ensure=m.progress.ensure;
+  m.progress.ensure=m.teamLinks.refresh=()=>assert.fail('report called during retirement');
+  await m.updateChat(chat.id,{agents:[member('a')]});
+  assert.equal(chat.agents.length,1);
+  m.progress.ensure=ensure;
+  // Evict the writer cached by verification during retirement, as on a cold open.
+  m.storage.journals.delete(chat.id+'/b');
+  await m.progress.retained(chat);
+  assert.equal(m.storage.journals.has(chat.id+'/b'),false);
+  const facts=m.tasks.read(m.project(chat.projectId),chat).data.facts;
+  assert.equal(Object.values(facts)[0].member,slot);
+});
+
 test('removal waits for final events, retains the original journals, attachments and Git history without exporting', { timeout: 30000 }, async t => {
   const { m, make, begin, root, fake } = await setup(t);
   const chat = await make('Длинный ответ', 'a', 'b');
@@ -206,6 +248,37 @@ test('a pending Git publication leaves its own lock intact and the chat availabl
   assert.equal(readFileSync(lock, 'utf8'), 'external');
 });
 
+test('a pending chat removal allows project ordering and still protects the chat list', { timeout: 30000 }, async t => {
+  const { m, project, root, make, begin } = await setup(t);
+  const [a,b] = ['A','B'].map(name => m.saveProject({ name, paths: [root] }).id);
+  const ids = () => m.snapshot().projects.map(p => p.id);
+  const chat = await make('Pending', 'a');
+  await m.startChat(chat.id);
+  const live = m.agentRuntime(chat.id, 'a'), session = live.session;
+  m.sendInput(chat.id, 'a', { text: '/ask' });
+  while (!live.approvals.size) await delay(10);
+  const job = begin(chat);
+  const previous = ids(), order = [project.id,b,a];
+  m.reorderProjects({ previous, order });
+  assert.equal(job.result.stage, 'waiting');
+  assert.deepEqual(ids(), order);
+  assert.throws(() => m.reorderProjects({ previous, order }), { code: 'conflict' });
+  assert.throws(() => m.reorderChats(project.id, { previous: [chat.id], order: [chat.id] }), { code: 'conflict' });
+  await m.removalAction(job.result.id, 'cancel');
+  assert.equal(job.result.stage, 'cancelled');
+  assert.equal(live.session, session);
+  assert.equal(m.chat(chat.id).projectId, project.id);
+  assert.deepEqual(JSON.parse(readFileSync(m.storage.paths.settingsFile)).projectOrder, order);
+
+  const whole = begin(project, [chat]);
+  m.reorderProjects({ previous: order, order: [b,a,project.id] });
+  m.resolveApproval(chat.id, 'a', [...live.approvals.keys()][0], { decision: 'allow' });
+  await whole.done;
+  assert.equal(whole.result.stage, 'done', JSON.stringify(whole.result));
+  assert.deepEqual(ids(), [b,a]);
+  assert.throws(() => m.reorderProjects({ previous: [b,a,project.id], order }), { code: 'conflict' });
+});
+
 test('cancel while waiting for approval leaves the session live and allows the owner to approve', { timeout: 20000 }, async t => {
   const { m, make, begin } = await setup(t);
   const chat = await make('Approval', 'a');
@@ -237,11 +310,37 @@ test('project removal checks the confirmation, includes former agents, and stops
   const job = begin(project,[a,b,c]);
   await job.done;
   assert.equal(job.result.stage,'failed');
-  assert.deepEqual(job.result.removed,[a.id], JSON.stringify(job.result));
-  assert.equal(job.result.sessions,2);
-  assert.deepEqual(m.catalog.chats.map(row => row.id), [b.id,c.id]);
+  assert.deepEqual(job.result.removed,[], JSON.stringify(job.result));
+  assert.equal(job.result.sessions,0);
+  assert.deepEqual(m.catalog.chats.map(row => row.id), [a.id,b.id,c.id]);
   assert.equal(m.project(project.id).id,project.id);
   assert.ok(existsSync(root));
+});
+
+for (const archived of [false,true]) test('project preflight includes missing former journal, archived='+archived, async t=>{
+  const {m,make,project,begin} = await setup(t);
+  const first = await make('First','a');
+  let second = await make('Second','a','b');
+  m.record(second.id,'b','text',{text:'retain'});
+  let file = m.storage.journalFile(second.id,'b');
+  await m.updateChat(second.id,{agents:[member('a')],teamRevision:second.teamRevision ?? 0});
+  second = m.chat(second.id);
+  if (archived) {
+    const removed = begin(second);
+    await removed.done;
+    assert.equal(removed.result.stage,'done',JSON.stringify(removed.result));
+    file = path.join(removed.result.folder,path.relative(second.dir,file));
+  }
+  renameSync(file,file+'.away');
+  const job = begin(project,archived ? [first] : [first,second]);
+  await job.done;
+  assert.equal(job.result.stage,'failed');
+  assert.deepEqual(job.result.removed,[]);
+  assert.equal(m.chat(first.id),first);
+  renameSync(file+'.away',file);
+  const retry = begin(project,archived ? [first] : [first,second]);
+  await retry.done;
+  assert.equal(retry.result.stage,'done',JSON.stringify(retry.result));
 });
 
 test('split former member history is exported once on request and retained through failed and retried removal', async t => {

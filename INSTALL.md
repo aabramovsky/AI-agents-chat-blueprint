@@ -80,6 +80,11 @@ normally before replacing active components. Closing its window does not stop
 it. If teams are busy and a restart was not authorized, finish preparation and
 arrange the restart time; never stop an unrelated process.
 
+Pause guest listeners and finish any CLI commands that use this installation.
+If the installer reports an active process, let it finish before retrying.
+After updating, verify the same history, settings and session bindings, then
+resume the guest listeners. See the [0.14.0 upgrade notes](docs/releases/0.14.0/README.md).
+
 Back up Editor after stopping the writers. Once a journal is split, the entire
 Editor root requires a compatible release. The installer blocks rollback.
 For an existing installation with a working personal connector, update the
@@ -206,7 +211,7 @@ $Project = '<target project root>'
 $Target = '<exact CLI chat destination supplied by the owner>'
 $PackageDir = Join-Path $Blueprint 'package'
 
-$Receipt = Get-Content (Join-Path $Blueprint 'docs\releases\0.13.0\artifact.json') -Raw | ConvertFrom-Json
+$Receipt = Get-Content (Join-Path $Blueprint 'docs\releases\0.14.0\artifact.json') -Raw | ConvertFrom-Json
 $Archive = Join-Path $Blueprint $Receipt.archive
 if ((Get-FileHash $Archive -Algorithm SHA256).Hash.ToLowerInvariant() -ne $Receipt.sha256) {
     throw 'Package checksum mismatch'
@@ -224,8 +229,8 @@ Choose another extraction folder if `package` already contains work. For offline
 Linux/macOS, from the repository folder (compare the printed SHA-256 with `artifact.json` before extracting):
 
 ```sh
-sha256sum docs/releases/0.13.0/agents-chat-0.13.0.zip  # macOS: shasum -a 256 <archive>
-unzip docs/releases/0.13.0/agents-chat-0.13.0.zip -d package
+sha256sum docs/releases/0.14.0/agents-chat-0.14.0.zip  # macOS: shasum -a 256 <archive>
+unzip docs/releases/0.14.0/agents-chat-0.14.0.zip -d package
 sh package/install.sh --target '<owner-supplied-CLI-chat-path>'
 '<owner-supplied-CLI-chat-path>/chat.sh' init
 ```

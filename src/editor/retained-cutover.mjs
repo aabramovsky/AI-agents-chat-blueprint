@@ -1,3 +1,4 @@
+import { conversationFiles } from '../core/conversation-files.mjs';
 import path from 'node:path';
 import { isDeepStrictEqual } from 'node:util';
 import { lstatSync, readdirSync, rmdirSync, unlinkSync } from 'node:fs';
@@ -17,6 +18,7 @@ export function observeTeam(storage,chat) {
   const saved = JSON.parse(old);
   check(saved.id === chat.id && saved.name === chat.name && (saved.teamRevision ?? 0) === (chat.teamRevision ?? 0)
     && isDeepStrictEqual(saved.formerAgents,chat.formerAgents) &&
+    isDeepStrictEqual(saved.journalThrough,chat.journalThrough) &&
     isDeepStrictEqual(saved.agents,persistChat(chat).agents) && isDeepStrictEqual(saved.conversation,chat.conversation));
   members(saved);
   const point = {head:readOnly(obs,chat.store).head(),...bindingStamp(chat.store)};
@@ -32,8 +34,12 @@ export async function teamProofs(ctx,chat,agents,tasks) {
   }
   for (const agent of agents) {
     const proof = await preserve(ctx.obs,chat,agent);
-    // A task remembers a durable completion even after losing all journal files.
-    check(proof.data.last >= (last.get(agent.id) ?? 0));
+    // Absence in a legacy directory proves nothing about previously recorded
+    // turns. Accept only a known unused slot or an independently sealed cutoff.
+    if (!proof.data.exists && !agent.retained)
+      check(chat.journalThrough?.[agent.id] === 0 && !agent.session);
+    const floor = chat.journalThrough?.[agent.id] ?? 0;
+    check(Number.isSafeInteger(floor) && floor >= 0 && proof.data.last >= Math.max(floor,last.get(agent.id) ?? 0));
     result.push([agent,proof]);
   }
   return result;
@@ -57,7 +63,7 @@ export function retirement(ctx,chat,proofs,taskStamp) {
 // Called synchronously under the verified ref. The state lock also travels
 // with a chat rename. Remove only our original, uniquely named marker.
 export function withBridge(ctx,chat,action) {
-  const dir = path.join(chat.store,'.local','state','lock.d');
+  const dir = path.join(conversationFiles(chat.store).localDir,'state','lock.d');
   ctx.obs.directory(path.dirname(dir));
   const held = acquireOwnedLock(dir,{waitMs:0,busy:()=>editorError('conflict','errors.removal.changed')});
   let moved;
@@ -84,7 +90,7 @@ export function withBridge(ctx,chat,action) {
 
 export async function commitTeam(ctx,chat,action) {
   let value;
-  const ok = await withVerifiedRef(path.join(chat.store,'store.git'),BRANCH,ctx.point.head,()=>{
+  const ok = await withVerifiedRef(conversationFiles(chat.store).gitDir,BRANCH,ctx.point.head,()=>{
     value = withBridge(ctx,chat,action);
   });
   check(ok);

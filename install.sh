@@ -57,14 +57,25 @@ for entry in bin/node LICENSE; do
   else cp "$stage/$prefix/$entry" "$runtime/$entry"; fi
 done
 chmod 755 "$runtime/bin/node"
-receipt=$("$runtime/bin/node" "$source_root/bootstrap/install.mjs" --target "$target" --package "$source_root" --node "$runtime/bin/node" "$@")
+clear_bootstrap_stage() {
+  rm "$archive"
+  rm "$node"
+  rm "$stage/$prefix/LICENSE"
+  rmdir "$stage/$prefix/bin"
+  rmdir "$stage/$prefix"
+  rmdir "$stage"
+}
+receipt=$("$runtime/bin/node" "$source_root/bootstrap/install.mjs" --target "$target" --package "$source_root" --node "$runtime/bin/node" "$@") || {
+  code=$?
+  # Only a confirmed deferral before activation can share success cleanup.
+  if [ "$code" = 75 ]; then clear_bootstrap_stage; fi
+  exit "$code"
+}
 operation=$("$runtime/bin/node" -e 'const r=JSON.parse(process.argv[1]); if(r.editorStatus === "pending") console.log(r.editorOperation)' "$receipt")
 if [ -n "$operation" ]; then
   [ -n "$editor_home" ] || { echo 'Pass the expected --editor-home to finalize the pending installation.' >&2; exit 1; }
   selected_version=$("$runtime/bin/node" -e 'console.log(JSON.parse(process.argv[1]).version)' "$receipt")
   receipt=$("$runtime/bin/node" "$source_root/bootstrap/install.mjs" --target "$target" --finalize-editor --expected-version "$selected_version" --operation "$operation" "$@")
 fi
-# Only known files in this unique stage are removed, never recursive deletion.
-rm "$archive" "$stage/$prefix/bin/node" "$stage/$prefix/LICENSE"
-rmdir "$stage/$prefix/bin" "$stage/$prefix" "$stage"
+clear_bootstrap_stage
 printf '%s\n' "$receipt"

@@ -1,6 +1,7 @@
 import { lstatSync, readdirSync } from 'node:fs';
 import { join } from 'node:path';
 import { State } from './state.mjs';
+import { conversationFiles } from './conversation-files.mjs';
 import { inspectParticipant, repairParticipant } from './participant-checkpoint.mjs';
 
 const PARTICIPANT = /^([a-z0-9][a-z0-9-]{0,31})\.json(?:\.checkpoint)?$/;
@@ -15,8 +16,7 @@ export function directoryEntries(dir, { optional = false } = {}) {
   return readdirSync(dir, { withFileTypes: true }).sort((a, b) => a.name < b.name ? -1 : Number(a.name !== b.name));
 }
 
-export function adapterFolders(root) {
-  const local = join(root, '.local');
+export function adapterFolders(root, local = conversationFiles(root).localDir) {
   if (!directoryEntries(local, { optional: true })) return [];
   const base = join(local, 'adapters');
   return (directoryEntries(base, { optional: true }) ?? []).map(entry => {
@@ -25,8 +25,8 @@ export function adapterFolders(root) {
   });
 }
 
-export function refuseWatchers(root) {
-  for (const folder of adapterFolders(root)) {
+export function refuseWatchers(root, local) {
+  for (const folder of adapterFolders(root,local)) {
     const marker = join(folder, 'watcher.lock');
     try {
       lstatSync(marker);
@@ -51,7 +51,7 @@ function unusedStandalone(root) {
 
 /** Acquire both locks without manufacturing a state directory for an unused standalone target. */
 export function lockLegacyState(root, { optional = false, hold }) {
-  const local = join(root, '.local');
+  const {localDir:local} = conversationFiles(root);
   directoryEntries(local);
   const state = new State(local);
   const canBeEmpty = optional && unusedStandalone(root);

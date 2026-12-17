@@ -1,9 +1,5 @@
-// The cutover of a chat to a shared conversation against a real concurrent writer in another process.
-// The writer read its parent and passed the publication guard before the binding intent existed; it is
-// held there (only inside its own process, by wrapping node:fs) while this process activates the binding.
-// Won CAS: the writer moves the branch before the marker, so its message lies inside the boundary and its
-// participants are in legacyMap. Lost CAS: the marker moves the branch first; the writer's retry reads the
-// binding and is refused, and nothing of it enters the store, the boundary or the registry.
+// The binding intent and the branch update share a short guard.
+// Exercise each order, including a second writer ignoring the advisory queue.
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import path from 'node:path';
@@ -80,22 +76,14 @@ function chat(dir) {
 }
 const plan = () => ({ conversationId: randomUUID(), installationId: randomUUID(), address: 'win', peers: [{ installationId: randomUUID(), address: 'mac' }] });
 
-test('a writer that read its parent before the intent and won its CAS before the marker lies inside the boundary', { timeout: 90000 }, async () => {
+test('a writer that committed before the intent lies inside the boundary', { timeout: 90000 }, () => {
   const dir = scratch('bridge-race-won');
   try {
     const ctx = chat(dir);
     const before = ctx.store.head();
     const draft = message({ from: 'ghost', to: ['reader'], thread: 'late', body: 'written before the cutover' });
-    const writer = runWriter(dir, ctx, 'intent', draft);
-    await writer.isPaused();                                   // parent read and guard passed: no binding yet
-    assert.equal(readBinding(ctx.root), null);
-    // The writer holds the publication queue; the marker waits for it and lands on top of the writer.
+    const outcome = ctx.store.publish({ id:draft.id, bytes:draft.bytes, author:'ghost' });
     const binding = activateBinding(ctx, plan());
-    const result = await writer.done;
-    const outcome = JSON.parse(result.out || '{}');
-    assert.equal(result.code, 0, result.err);
-    assert.equal(outcome.held, true);
-    assert.ok(outcome.commit, JSON.stringify(outcome));
 
     assert.equal(binding.state, 'active');
     assert.equal(binding.boundaryCommit, outcome.commit, 'the boundary is the actual parent of the marker: the writer');
@@ -115,7 +103,25 @@ test('a writer that read its parent before the intent and won its CAS before the
   } finally { cleanup(dir); }
 });
 
-test('a writer that lost its CAS to the marker is refused on its retry and nothing of it is mixed in', { timeout: 90000 }, async () => {
+test('activation before the ref update invalidates an already prepared publication', async () => {
+  const dir = scratch('bridge-race-intent');
+  try {
+    const ctx = chat(dir), before = ctx.store.head();
+    const draft = message({ from:'ghost', to:['reader'], thread:'late', body:'unpublished' });
+    const writer = runWriter(dir, ctx, 'intent', draft);
+    await writer.isPaused();
+    const binding = activateBinding(ctx, plan());
+    const result = await writer.done;
+    assert.equal(result.code,0,result.err);
+    const outcome = JSON.parse(result.out);
+    assert.ok(outcome.held);
+    assert.equal(outcome.kind,'busy');
+    assert.equal(binding.boundaryCommit,before);
+    assert.equal(ctx.store.readMessageBytes(draft.id),null);
+  } finally { cleanup(dir); }
+});
+
+test('a writer that lost its CAS to the marker is refused and nothing of it is mixed in', { timeout: 90000 }, async () => {
   const dir = scratch('bridge-race-lost');
   try {
     const ctx = chat(dir);

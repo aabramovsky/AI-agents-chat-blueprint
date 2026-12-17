@@ -34,7 +34,7 @@ export function slugify(text) {
 }
 
 /** New identifier in UTC; never reuses a hex suffix already present in `existingIds`. */
-export function makeId({ from, slug, now = new Date(), existingIds = [] }) {
+export function makeId({ from, slug, now = new Date(), existingIds = [], suffix = null }) {
   if (!PARTICIPANT_RE.test(from)) throw new Error(`invalid participant id: ${from}`);
   if (!SLUG_RE.test(slug)) throw new Error(`invalid slug: ${slug}`);
   const taken = new Set();
@@ -42,7 +42,7 @@ export function makeId({ from, slug, now = new Date(), existingIds = [] }) {
   const iso = now.toISOString(); // 2026-11-28T14:30:00.000Z
   const stamp = `${iso.slice(0, 4)}${iso.slice(5, 7)}${iso.slice(8, 10)}-${iso.slice(11, 13)}${iso.slice(14, 16)}${iso.slice(17, 19)}`;
   for (let attempt = 0; attempt < 50; attempt++) {
-    const hex = randomBytes(6).toString('hex');
+    const hex = !attempt && /^[0-9a-f]{12}$/.test(suffix) ? suffix : randomBytes(6).toString('hex');
     if (!taken.has(hex)) return `${stamp}_${from}_${slug}_${hex}.md`;
   }
   throw new Error('could not generate a free identifier suffix');

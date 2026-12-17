@@ -90,16 +90,22 @@ try {
     $runtimeExe=Join-Path $runtimeDir 'node.exe'
     $receipt = & $runtimeExe (Join-Path $sourceRoot 'bootstrap/install.mjs') --target $targetRoot --package $sourceRoot --node $runtimeExe @scopeArgs
     $achatExit=$LASTEXITCODE
-    if ($achatExit -ne 0) { throw "Installation failed ($achatExit); inspect the selection and any transition journal before restarting" }
-    $prepared = $receipt | ConvertFrom-Json
-    if ($prepared.editorStatus -eq 'pending') {
-        if (-not $EditorHome) { throw 'Pass the expected EditorHome to finalize the pending installation.' }
-        $receipt = & $runtimeExe (Join-Path $sourceRoot 'bootstrap/install.mjs') --target $targetRoot --finalize-editor --expected-version $prepared.version --operation $prepared.editorOperation @scopeArgs
-        if ($LASTEXITCODE -ne 0) { throw 'Program installed, but Editor identity was not confirmed. Diagnose the pending operation before starting.' }
+    if ($achatExit -eq 0) {
+        $prepared = $receipt | ConvertFrom-Json
+        if ($prepared.editorStatus -eq 'pending') {
+            if (-not $EditorHome) { throw 'Pass the expected EditorHome to finalize the pending installation.' }
+            $receipt = & $runtimeExe (Join-Path $sourceRoot 'bootstrap/install.mjs') --target $targetRoot --finalize-editor --expected-version $prepared.version --operation $prepared.editorOperation @scopeArgs
+            if ($LASTEXITCODE -ne 0) { throw 'Program installed, but Editor identity was not confirmed. Diagnose the pending operation before starting.' }
+        }
+    } elseif ($achatExit -ne 75) {
+        throw "Installation failed ($achatExit); inspect the selection and any transition journal before restarting"
     }
-    # Staging is retained on failure for diagnosis, and cleaned only after success.
-    foreach ($entryName in @($platform.archive,'node.exe','LICENSE')) { Remove-Item -LiteralPath (Join-Path $stage $entryName) }
-    Remove-Item -LiteralPath $stage
+    # Success or confirmed deferral before activation. Preserve other failures.
+    [IO.File]::Delete($archive)
+    [IO.File]::Delete($candidate)
+    [IO.File]::Delete((Join-Path $stage 'LICENSE'))
+    [IO.Directory]::Delete($stage, $false)
+    if ($achatExit -eq 75) { exit 75 }
     $receipt
     exit 0
 } catch { [Console]::Error.WriteLine($_.Exception.Message); exit 1 }

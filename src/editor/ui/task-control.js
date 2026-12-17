@@ -17,11 +17,12 @@ export function taskControl({ el, button, api, toast, agent, chatId, key, input,
   const gate = agent.taskGate;
   const state = states.get(key) ?? { epoch: 0 };
   states.set(key, state);
-  const bar = el('div', { class: 'task-control' });
+  const bar = el('div', { class: 'task-control', role: 'group', 'aria-label': t('ui.marker.choose') });
+  const feedback = el('div', { class: 'task-feedback' });
   const small = (label, fn) => button(label, fn, 'small quiet');
   const error = () => toast(t('errors.tasks.changed'), true);
   const defaultName = () => t('ui.tasks.task') + ' ' + formatDateTime(Date.now());
-  const control = { bar, load, chatId, changed, keydown, prepare, posted, failed };
+  const control = { bar, feedback, load, chatId, changed, keydown, prepare, posted, failed };
   const previous = active;
   active = control;
 
@@ -44,20 +45,20 @@ export function taskControl({ el, button, api, toast, agent, chatId, key, input,
     });
   }
 
-  function boundary(ctx) {
-    const { runId, member, current, currentVersion, revision } = ctx;
-    return { runId, member, current, currentVersion, revision, boundary: gate?.boundary ?? ctx.boundary };
+  function boundary() {
+    const { runId, member, boundary } = gate;
+    return { runId, member, boundary };
   }
   function available() {
-    return enabled && gate?.immediate && state.ctx?.runId === gate.runId && !state.uncertain;
+    return enabled && gate?.immediate && !state.uncertain;
   }
   async function load() {
     const epoch = ++state.epoch;
     const id = state.own?.id;
     try {
-      const ctx = await api(url + '/task-context' + (id ? '?inputId=' + id : ''));
+      const ctx = await api(url + '/task-context?cached=1' + (id ? '&inputId=' + id : ''));
       if (epoch !== state.epoch) return;
-      state.ctx = ctx;
+      state.ctx = ctx.unavailable ? null : ctx;
       if (id && id === state.own?.id && ctx.result?.status !== 'queued') {
         if (!ctx.result || ['cancelled','refused'].includes(ctx.result.status)) toast(t('ui.marker.cancelled'), true);
         delete state.own;
@@ -70,7 +71,7 @@ export function taskControl({ el, button, api, toast, agent, chatId, key, input,
   }
   function mark() {
     if (!available()) { toast(t('ui.marker.wait')); return; }
-    state.choice = { mode: 'new', title: state.title || defaultName(), source: 'button', ...boundary(state.ctx) };
+    state.choice = { mode: 'new', title: state.title || defaultName(), source: 'button', ...boundary() };
     paint();
     input().focus();
   }
@@ -82,22 +83,25 @@ export function taskControl({ el, button, api, toast, agent, chatId, key, input,
   }
   async function choose() {
     if (!available()) return;
-    const initial = boundary(state.ctx);
+    const initial = boundary();
     const select = el('select', { 'aria-label': t('ui.marker.choose') },
       el('option', { value: '' }, t('ui.tasks.none')));
-    try {
-      let offset = 0;
-      do {
-        const page = await api('/api/chats/' + chatId + '/tasks?offset=' + offset + '&revision=' + initial.revision);
-        for (const task of page.rows) if (!task.closed)
-          select.append(el('option', { value: task.id, selected: initial.current === task.id }, task.title));
-        offset = page.next;
-      } while (offset !== null && input().isConnected);
-      if (!input().isConnected || !await modal(t('ui.marker.choose'), select, t('ui.marker.select'))) return;
-      state.choice = select.value ? { mode: 'use', taskId: select.value,
-        label: select.selectedOptions[0].textContent, ...initial } : { mode: 'none', ...initial };
-      active.paint();
-    } catch (e) { toast(e.message, true); }
+    // Always offer the explicit empty choice. Keep selection when the
+    // optional list arrives, including when a page request fails.
+    const dialog = modal(t('ui.marker.choose'), select, t('ui.marker.select'));
+    let context;
+    void (async () => {
+      context = await api(url+'/task-context?cached=1&choices=1');
+      if (!select.isConnected || context.runId !== initial.runId || context.boundary !== initial.boundary) return;
+      if (!context.choices) { toast(t('ui.marker.unavailable'),true); return; }
+      for (const task of context.choices)
+        select.append(el('option', { value:task.id },task.title));
+    })().catch(() => { if (select.isConnected) toast(t('ui.marker.unavailable'),true); });
+    if (!await dialog || !input().isConnected || active?.key !== key) return;
+    state.choice = select.value ? { mode:'use', taskId:select.value, ...initial, revision:context.revision,
+      current:context.current, currentVersion:context.currentVersion, label:select.selectedOptions[0].textContent }
+      : { mode:'none', ...initial };
+    active.paint();
   }
   async function rename() {
     const name = el('input', { value: state.choice?.title || state.title, maxlength: 160, required: '', 'aria-label': t('ui.tasks.name') });
@@ -125,36 +129,38 @@ export function taskControl({ el, button, api, toast, agent, chatId, key, input,
     const marker = taskMarker(input().value);
     const literal = state.literal === input().value;
     if (marker && !state.title) state.title = defaultName();
-    const current = small(state.ctx?.title || (state.ctx === null ? t('ui.marker.unavailable') : t('ui.tasks.none')), choose);
-    current.classList.add('task-current');
-    const add = small('+ ' + t('ui.marker.new'), mark);
-    add.classList.add('task-new');
+    const current = button(state.ctx?.title || (state.ctx === null ? t('ui.marker.unavailable') : t('ui.tasks.none')), choose, 'small task-current');
+    const add = button('+ ' + t('ui.marker.new'), mark, 'small task-new');
     add.setAttribute('aria-keyshortcuts', 'Alt+N');
     current.disabled = add.disabled = !available();
-    if (state.ctx === null) {
-      current.disabled = false;
-      current.onclick = load;
-    }
-    current.title = state.ctx === null ? t('ui.tasks.refresh') : t('ui.marker.choose');
-    add.title = available() ? t('ui.marker.new') + ' (Alt+N)' : t('ui.marker.wait');
-    bar.replaceChildren(current, add);
-    const note = text => bar.append(el('span', { role: 'status' }, text));
+    current.setAttribute('aria-label', t('ui.marker.choose') + ' · ' + current.textContent);
+    current.setAttribute('aria-describedby', 'task-help');
+    add.setAttribute('aria-describedby', 'task-help');
+    const help = el('div', { id: 'task-help', role: 'tooltip' },
+      el('strong', {}, state.ctx?.title || t('ui.marker.helpTitle')),
+      el('p', {}, t('ui.marker.helpPurpose')),
+      el('p', {}, t('ui.marker.helpChoose')),
+      el('p', {}, t('ui.marker.helpNew')),
+      state.ctx === null ? el('p', {}, t('ui.marker.unavailable')) :
+        enabled && !gate?.immediate ? el('p', {}, t('ui.marker.wait')) : null);
+    bar.replaceChildren(current, add, help);
+    feedback.replaceChildren();
+    const note = text => feedback.append(el('span', { role: 'status' }, text));
+    if (state.ctx?.selectionPending) note(t('ui.marker.selectionPending', {at:formatDateTime(state.ctx.selectedAt)}));
     if (gate?.pending) {
       note(gate.phase === 'queued' ? t('ui.marker.pending') : t('ui.marker.confirming'));
       if (gate.behind) note(t('ui.marker.behind'));
-      if (gate.pending === state.own?.id && gate.phase === 'queued') bar.append(small(t('ui.marker.cancel'),cancel));
-    } else if (enabled && !gate?.immediate) {
-      bar.append(el('span', { tabindex: 0, class: 'task-wait' }, t('ui.marker.wait')));
+      if (gate.pending === state.own?.id && gate.phase === 'queued') feedback.append(small(t('ui.marker.cancel'),cancel));
     }
     if (choice?.mode === 'new' || marker && !literal) {
       note(t('ui.marker.next'));
-      bar.append(small(choice?.title || state.title, rename));
+      feedback.append(small(choice?.title || state.title, rename));
     }
     if (choice) {
       if (choice.mode !== 'new') note(t('ui.marker.switch', { name: choice.label || t('ui.tasks.none') }));
-      bar.append(small(t('ui.marker.clear'), () => { delete state.choice; paint(); }));
+      feedback.append(small(t('ui.marker.clear'), () => { delete state.choice; paint(); }));
     }
-    if (marker) bar.append(small(t(literal ? 'ui.marker.literalOn' : 'ui.marker.literal'), () => {
+    if (marker) feedback.append(small(t(literal ? 'ui.marker.literalOn' : 'ui.marker.literal'), () => {
       if (literal) delete state.literal;
       else { state.literal = input().value; delete state.choice; }
       paint();
@@ -164,7 +170,7 @@ export function taskControl({ el, button, api, toast, agent, chatId, key, input,
   async function prepare(text, attachments) {
     const prior = state.uncertain;
     if (prior) {
-      const ctx = await api(url + '/task-context?inputId=' + prior.taskIntent.id);
+      const ctx = await api(url + '/input-status?inputId=' + prior.taskIntent.id);
       if (ctx.result && ['queued','accepted'].includes(ctx.result.status)) {
         posted(prior);
         return { recovered: true, prior };
@@ -177,7 +183,7 @@ export function taskControl({ el, button, api, toast, agent, chatId, key, input,
       active.paint();
       return;
     }
-    if (!state.ctx || !gate) {
+    if (!gate) {
       if (state.choice || taskMarker(text)) { error(); return; }
       return { text: text.trim(), attachments };
     }
@@ -187,7 +193,7 @@ export function taskControl({ el, button, api, toast, agent, chatId, key, input,
     const choice = state.choice;
     if (choice && marker && choice.mode !== 'new') { toast(t('ui.marker.conflict'),true); return; }
     if (choice && !available()) { error(); return; }
-    const intent = { version: 1, id: crypto.randomUUID(), ...boundary(state.ctx), mode: 'continue', literal };
+    const intent = { version: 1, id: crypto.randomUUID(), ...boundary(), mode: 'continue', literal };
     if (choice) {
       const { label, ...values } = choice;
       Object.assign(intent, values);

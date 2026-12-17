@@ -1,3 +1,4 @@
+import { conversationFiles } from '../core/conversation-files.mjs';
 import path from 'node:path';
 import { lstatSync } from 'node:fs';
 import { setImmediate as pause } from 'node:timers/promises';
@@ -286,8 +287,9 @@ export async function capture(m,chat,data,job,picks,options,file = null,analysis
       if (fresh.proof !== git.proof) conflict();
       check();
       let value;
-      const ok = await withVerifiedRef(path.join(chat.store,'store.git'),BRANCH,fresh.head,() => {
-        const dir = path.join(chat.store,'.local','state');
+      const {gitDir, localDir} = conversationFiles(chat.store);
+      const ok = await withVerifiedRef(gitDir,BRANCH,fresh.head,() => {
+        const dir = path.join(localDir,'state');
         if (!lstatSync(dir).isDirectory() || bindingStamp(chat.store).stamp !== fresh.stamp) conflict();
         const lock = acquireOwnedLock(path.join(dir,'lock.d'),{ waitMs:0,busy:() => editorError('conflict','errors.tasks.changed') });
         try {

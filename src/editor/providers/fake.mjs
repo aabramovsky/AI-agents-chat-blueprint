@@ -51,10 +51,11 @@ class FakeSession {
     this.ready.catch(() => {});
   }
 
-  send(text, attachments = [], { trace } = {}) {
+  send(text, attachments = [], { trace, handoff } = {}) {
     text = attachmentText(text, attachments);
     if (this.closed) return;
     const observation = trace?.attempt(this.turn ? 'steer' : 'turn');
+    handoff?.(()=>{});
     if (this.turn) { this.turn.extra.push(text); this.release(); }
     else this.run(text);
     observation?.report('accepted', trace.current());
@@ -62,7 +63,8 @@ class FakeSession {
 
   async sendTracked(text, attachments, options) {
     if (this.closed) return { status: 'cancelled' };
-    this.send(text, attachments, options);
+    try { this.send(text, attachments, options); }
+    catch (error) { return {status:'rejected',error:error.message}; }
     return { status: 'accepted', threadId: this.id, turnId: this.turn?.id };
   }
 

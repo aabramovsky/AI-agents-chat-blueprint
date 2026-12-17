@@ -24,10 +24,10 @@ import { opencodeDriver } from './providers/opencode.mjs';
 import { Limits } from './limits.mjs';
 import { exportMemberHistory, verifyMemberHistory } from './member-history.mjs';
 import { projectTasks, verifyProjectTasks, removeConfirmed, removalAction } from './removal.mjs';
-import { resolveMessages } from './team-links.mjs';
-import { TeamService, revoke } from './team-service.mjs';
+import { TeamService } from './team-service.mjs';
 import { TaskProgress } from './task-progress.mjs';
-import { TaskInputs } from './task-input.mjs';
+import { Accounting } from './accounting.mjs';
+import { TaskInputs, pendingHandoff } from './task-input.mjs';
 import { TaskStore } from './task-store.mjs';
 import { openCodeCost } from './turn-cost.mjs';
 import { fakeDriver } from './providers/fake.mjs';
@@ -37,7 +37,7 @@ import { usagePage } from './turn-view.mjs';
 import { inputTrace, sessionFingerprint, rememberOpenCodeInputs } from './input-trace.mjs';
 import { agentFolders, folderListProblem } from './agent-folders.mjs';
 import { normalizeAppearance, appearanceProblem } from './ui/appearance.js';
-import { normalizeSidebar, sidebarProblem } from './ui/sidebar.js';
+import { normalizeSidebar, orderedById, orderedProjectChats, sidebarProblem } from './ui/sidebar.js';
 import { editorInstallation } from './installation-context.mjs';
 import { normalizeLanguage } from '../i18n/runtime.mjs';
 import { renderFields, describeError } from '../i18n/node.mjs';
@@ -104,7 +104,8 @@ class Manager {
     this.teamLinks = new TeamService(this);
     this.progress = new TaskProgress(this);
     this.taskInputs = new TaskInputs(this);
-    this.storage.onSidebarChanged = () => this.sidebarChanged();
+    this.accounting = new Accounting(this);
+    this.storage.onSidebarChanged = orderChanged => orderChanged ? this.changed() : this.sidebarChanged();
     this.runtime = new Map();                // chatId -> { state, link, timer, pending, agents }
     this.removing = new Set();
     this.removalJobs = new Map();
@@ -126,6 +127,13 @@ class Manager {
 
   get catalog() { return this.storage.catalog; }
   get language() { return normalizeLanguage(this.catalog.settings.language); }
+
+  readTeamBody(chat,{id,sha}) {
+    const health = this.health(chat.id);
+    if (health.fault) throw health.error();
+    this.worker ??= new ChatWorker(this.installation);
+    return this.worker.call('teamBody',chat.store,{chatId:chat.id,id,sha});
+  }
 
   openLink(chat) {
     const runtime = this.chatRuntime(chat.id);
@@ -163,7 +171,7 @@ class Manager {
       let rosterContext = null;
       agents.set(agentId, { get rosterContext() { return rosterContext; },
         set rosterContext(needed) { rosterContext = needed ? Symbol('roster context') : null; }, state: 'stopped', session: null, turn: null, approvals: new Map(), tools: new Map(), queue: [], inChat: false, error: null,
-        closing: false, deliveryTask: null, heldDelivery: null, acceptedDelivery: null, recheck: false, modelChange: null, modelStatus: null, permissionState: null, permissionTask: null, startTask: null });
+        closing: false, deliveryTask: null, heldDelivery: null, acceptedDelivery: null, disputes:new Map(), recheck: false, modelChange: null, modelStatus: null, permissionState: null, permissionTask: null, startTask: null });
     }
     return agents.get(agentId);
   }
@@ -171,7 +179,12 @@ class Manager {
   health(chatId) {
     const runtime = this.chatRuntime(chatId);
     return runtime.health ??= new StorageHealth({
-      check: () => {
+      check: recordFor => {
+        // A cached Journal checks the live folder in append(), immediately
+        // before writing. Cold construction can itself rebuild an index, so
+        // keep the extra check before opening a writer for the first time.
+        if (recordFor && this.storage.journals.has(`${chatId}/${recordFor}`))
+          return runtime.coreFault ?? {ok:true};
         const found = this.storage.checkChat(chatId);
         return found.ok ? runtime.coreFault ?? found : found;
       },
@@ -218,7 +231,8 @@ class Manager {
       append: (agentId, type, data, at) => {
         const stored = this.storage.journal(chatId, agentId).append(type, data, at);
         const event = { ...stored, chatId, agentId };
-        this.progress.observe(chatId, agentId, stored);
+        try { this.accounting.append(chatId,agentId,stored); }
+        catch { this.progress.failures.add(chatId); }
         // Neither derived accounting nor a notification may retry a durable append.
         try { this.taskInputs.observed(chatId, agentId, stored); }
         catch { this.progress.failures.add(chatId); }
@@ -232,7 +246,7 @@ class Manager {
       resumed: () => {
         const chat = this.catalog.chats.find(chat => chat.id === chatId);
         if (!chat) return;
-        try { this.progress.ensure(chat); } catch { this.progress.failures.add(chatId); }
+        this.accounting.queue(chatId);
         for (const agent of chat.agents) {
           const live = this.agentRuntime(chatId, agent.id);
           if (live.acceptedDelivery) this.checkChat(chat, agent, true);
@@ -284,6 +298,7 @@ class Manager {
     if (runtime.health.fault) runtime.health.fault.interruptErrors = interruptErrors;
     if (definite) {
       clearInterval(runtime.timer); runtime.timer = null;
+      runtime.unwatch?.(); runtime.unwatch = null;
       runtime.state = [...runtime.agents.values()].some(live => live.stopUnconfirmed) ? 'stopping' : 'stopped';
       if (runtime.state === 'stopped') this.storage.releaseChat(chatId);
     }
@@ -379,7 +394,9 @@ class Manager {
     }
     return { schema: SCHEMA, language: this.language, appearance: normalizeAppearance(this.catalog.settings.appearance),
       ...(this.removalJobs.size ? { removals: [...this.removalJobs.values()].map(job => clone(job.result)) } : {}),
-      sidebar: normalizeSidebar(this.catalog.settings.sidebar), ...(this.storage.sidebarUnknown ? { sidebarStatus: 'unknown' } : {}), projects: clone(this.catalog.projects), chats: this.catalog.chats.map(chat => this.viewChat(chat)), problems: (this.storage.problems ?? []).map(problem => renderFields(this.language, clone(problem), ['detail'])) };
+      sidebar: normalizeSidebar(this.catalog.settings.sidebar), ...(this.storage.sidebarUnknown ? { sidebarStatus: 'unknown' } : {}),
+      projects: clone(orderedById(this.catalog.projects, this.catalog.settings.projectOrder)),
+      chats: this.catalog.chats.map(chat => this.viewChat(chat)), problems: (this.storage.problems ?? []).map(problem => renderFields(this.language, clone(problem), ['detail'])) };
   }
 
   changed(chatId = null) { this.events.emit('state', { chatId }); }
@@ -654,6 +671,48 @@ class Manager {
     return clone(project);
   }
 
+  #reorder(rows, change, problem, save) {
+    const { previous, order } = change ?? {};
+    const matches = ids => ids.length === rows.length && rows.every((row, i) => row.id === ids[i]);
+    if (!Array.isArray(previous) || !Array.isArray(order)) failKey('invalid', problem);
+    if (this.closing || this.closed || !matches(previous)) failKey('conflict', problem);
+    const ids = new Set(order);
+    if (ids.size !== rows.length || order.length !== rows.length || !rows.every(row => ids.has(row.id)))
+      failKey('invalid', problem);
+    if (!matches(order)) {
+      save(order);
+      this.changed();
+    }
+    return { order: [...order] };
+  }
+
+  reorderProjects(change) {
+    if (this.storage.sidebarUnknown) this.storage.reconcileSidebar();
+    const settings = this.catalog.settings;
+    const projects = orderedById(this.catalog.projects.filter(p => p.kind !== 'control'), settings.projectOrder);
+    // Only settings change here. Pending removals leave project IDs valid until catalog removal.
+    return this.#reorder(projects, change, 'errors.project.orderChanged', order => {
+      const previous = settings.projectOrder;
+      settings.projectOrder = [...order];
+      try { this.storage.saveSettings(); }
+      catch (error) {
+        if (previous === undefined) delete settings.projectOrder;
+        else settings.projectOrder = previous;
+        try { this.storage.reconcileSidebar(); }
+        catch { this.storage.sidebarUnknown = true; }
+        throw error;
+      }
+    });
+  }
+
+  reorderChats(id, change) {
+    const project = this.project(id);
+    const chats = orderedProjectChats(project, this.catalog.chats);
+    if (project.kind === 'control' || chats.some(c => c.control)) failKey('conflict', 'errors.control.groupManaged');
+    if (this.removing.has(id) || this.creating.has(id)) failKey('conflict', 'errors.project.chatOrderChanged');
+    return this.#reorder(chats, change, 'errors.project.chatOrderChanged', order => this.storage.saveChatOrder(id, order));
+  }
+
   deleteProject(id) {
     if (this.removing.has(id)) failKey('conflict', 'errors.removal.changed');
     if (this.project(id).kind === 'control') failKey('conflict', 'errors.control.groupRemove');
@@ -759,12 +818,9 @@ class Manager {
       // retain the existing journals and commit former names with the roster.
       // A provider change can retire a generation without removing its ID.
       const retiring = chat.agents.some(a => !next.some(b => b.id === a.id && b.generation === a.generation));
-      if (retiring) {
-        await this.teamLinks.refresh(chat, { final: true });
-        this.requireTeamChange(chat, runtime);
-        this.progress.ensure(chat);
-      }
-      const tasks = retiring && this.tasks.read(this.project(chat.projectId), chat);
+      const tasks = retiring && this.tasks.primary(this.project(chat.projectId), chat);
+      const journalThrough = {...chat.journalThrough};
+      for (const agent of next) if (!chat.agents.some(old=>old.id===agent.id)) journalThrough[agent.id] = 0;
       const ctx = removed.length && observeTeam(this.storage,chat);
       const proofs = ctx && await teamProofs(ctx,chat,removed,tasks);
       const archives = [];
@@ -775,20 +831,21 @@ class Manager {
         this.requireTeamChange(chat, runtime);
         if (runtime.state !== 'stopped' || (teamRevision !== undefined && teamRevision !== (chat.teamRevision ?? 0))) failKey('conflict', 'errors.team.changedElsewhere');
       }
-      if (tasks && this.tasks.read(this.project(chat.projectId), chat) !== tasks) failKey('conflict', 'errors.removal.changed');
+      if (tasks && this.tasks.version(chat) !== tasks.version) failKey('conflict', 'errors.removal.changed');
       if (ctx) {
         await commitTeam(ctx,chat,()=>{
           this.requireTeamChange(chat,runtime);
-          if (runtime.state !== 'stopped' || this.tasks.read(this.project(chat.projectId),chat) !== tasks)
+          if (runtime.state !== 'stopped' || this.tasks.version(chat) !== tasks.version)
             failKey('conflict','errors.removal.changed');
           const updatedAt = now();
-          saveTeam(this,chat,runtime,{...chat,agents:next,name:title ?? chat.name,updatedAt,
+          saveTeam(this,chat,runtime,{...chat,agents:next,name:title ?? chat.name,updatedAt,journalThrough,
             teamRevision:(chat.teamRevision ?? 0)+1,
             formerAgents:[...(chat.formerAgents ?? []),...former(ctx,chat,proofs,updatedAt)]},ctx);
         });
       } else {
         const previous = { ...chat, teamRevision:chat.teamRevision ?? 0 };
-        chat.agents = next; if (title !== undefined) chat.name = title; chat.updatedAt = now();
+        chat.agents = next; chat.journalThrough = journalThrough;
+        if (title !== undefined) chat.name = title; chat.updatedAt = now();
         chat.teamRevision = (chat.teamRevision ?? 0) + 1;
         try { this.storage.saveChat(id); } catch (error) { Object.assign(chat,previous); throw error; }
       }
@@ -841,9 +898,11 @@ class Manager {
       const agent = this.team([spec])[0]; agent.coordinator = false;
       this.requireNewId(chat, agent.id);
       const before = chat.updatedAt, revision = chat.teamRevision ?? 0;
+      const floors = chat.journalThrough;
+      chat.journalThrough = {...floors,[agent.id]:0};
       chat.agents.push(agent); chat.updatedAt = now(); chat.teamRevision = revision + 1;
       try { this.storage.saveChat(id); }
-      catch (error) { chat.agents.pop(); chat.updatedAt = before; chat.teamRevision = revision; throw error; }
+      catch (error) { chat.agents.pop(); chat.journalThrough = floors; chat.updatedAt = before; chat.teamRevision = revision; throw error; }
       if (runtime.state === 'running') void this.startAgent(chat, this.project(chat.projectId), agent, { fresh: false });
       this.changed(id);
       return this.viewChat(chat);
@@ -862,10 +921,12 @@ class Manager {
     return this.viewChat(chat);
   }
 
-  async guests(chatId) {
+  async guests(chatId, { unread = true } = {}) {
     const chat = this.chat(chatId), runtime = this.chatRuntime(chatId);
     const link = runtime.link ??= await this.openLink(chat);
-    return { guests: (await link.guests()).filter(row => !row.remote && !row.managed && !chat.agents.some(agent => agent.id === row.id)) };
+    const guests = await link.guests(chat.agents.map(agent=>agent.id),unread);
+    // Membership may have changed while the worker was reading.
+    return { guests: guests.filter(row => !row.remote && !row.managed && !chat.agents.some(agent => agent.id === row.id)) };
   }
 
   async inviteGuest(chatId, { name } = {}) {
@@ -900,9 +961,8 @@ class Manager {
     if (this.chatRuntime(id).state !== 'stopped' || this.chatRuntime(id).membershipTask) failAs('conflict', 'stop the chat and finish changing its team before deleting it', 'errors.chat.stopBeforeDelete');
     const chat = this.chat(id), project = this.project(chat.projectId);
     if (this.removing.has(project.id) || this.closing || this.closed) failKey('conflict', 'errors.removal.changed');
-    this.progress.ensure(chat);
-    const tasks = this.tasks.read(project, chat);
-    if (this.tasks.read(project, chat) !== tasks) failKey('conflict', 'errors.removal.changed');
+    const tasks = this.tasks.primary(project,chat);
+    if (this.tasks.version(chat) !== tasks.version) failKey('conflict', 'errors.removal.changed');
     const removed = this.storage.removeChat(id);
     this.chatRuntime(id).health?.close();
     this.runtime.delete(id);
@@ -936,8 +996,9 @@ class Manager {
         if (this.health(id).fault?.phase === 'stopped') return this.viewChat(chat);
         runtime.timer ??= setInterval(() => this.tick(id), this.pollMs);
         runtime.timer.unref?.();
+        if (this.pollMs <= 2000) runtime.unwatch ??= runtime.link.observe?.(()=>this.tick(id));
         runtime.state = 'running';
-        this.teamLinks.schedule(chat);
+        this.accounting.schedule(chat);
       } catch (error) {
         runtime.state = [...runtime.agents.values()].some(agent => agent.session) ? 'running' : 'stopped';
         if (runtime.state === 'stopped') this.storage.releaseChat(id);
@@ -949,7 +1010,6 @@ class Manager {
   }
 
   setFailed(chatId, agentId, live, state, reason, i18n = null) {
-    revoke(live);
     live.session = null; live.inChat = false; live.state = state; live.error = reason;
     live.errorI18n = i18n;
     this.record(chatId, agentId, 'session', { state, reason, ...(i18n ? { reasonI18n: i18n } : {}) });
@@ -995,23 +1055,22 @@ class Manager {
       return this.setFailed(chat.id, agent.id, live, 'failed', ...failedWith(programText('errors.agent.foldersMissingAtStart', { folders: missing.join(', ') })));
     }
     // The participant is registered in the chat while the provider process starts: both take seconds.
-    const joining = link.join(agent.id, { name: agent.name, role: ChatLink.role(agent, driver.label), harness: `editor:${agent.provider}` }).then(value => ({ value }), error => ({ error }));
+    const joining = live.registration = link.join(agent.id, { name: agent.name, role: ChatLink.role(agent, driver.label), harness: `editor:${agent.provider}` }).then(value => ({ value }), error => ({ error }));
     let session = null;
     try {
       live.limitSource = this.limits.register(agent.provider);
       live.runId = randomUUID();
-      const contextEnv = this.teamLinks.open(chat, agent, live, link);
       session = driver.open({
         ...(agent.provider === 'opencode' ? { profileId: resume ? agent.session.profileId : null } : {}),
         executable: provider.executable, cwd, addDirs: [...new Set([...folders.filter(dir => !samePath(dir, cwd)), chat.store])], model: agent.model, effort: agent.effort,
         permissions: agent.permissions, instructions: link.instructions({ project, chat, agent, cwd }), resume,
-        env: providerEnv(this.env, { ACHAT_HOME: chat.store, ...contextEnv }), dataDir: this.storage.providerDir(driver.id),
+        env: providerEnv(this.env, { ACHAT_HOME: chat.store }), dataDir: this.storage.providerDir(driver.id),
       }, (type, data) => this.onDriver(chat, agent, session, type, data));
       live.session = session;
       live.taskBoundary = 0;
       live.turnKey = null;
       live.receipts = new Map();
-      const [info, joined] = await Promise.all([session.ready, joining, live.taskChannel?.ready]);
+      const [info, joined] = await Promise.all([session.ready, joining]);
       if (live.session !== session) return;                       // stopped while starting
       if (live.closing || !['starting', 'running'].includes(this.chatRuntime(chat.id).state)) return;
       if (!info.sessionId || (resume && info.sessionId !== resume) ||
@@ -1025,6 +1084,8 @@ class Manager {
         return this.setFailed(chat.id, agent.id, live, 'failed', ...failedWith(describedText(`the agent could not join the chat: ${joined.error.message}`, 'errors.agent.joinFailed', { detail: joined.error.message })));
       }
       live.inChat = true;
+      live.recipientRun = joined.value.run;
+      live.pickupFailure = null;
       // Prepare the first context during startup, never on the owner's input path.
       await link.membership(agent.id);
       if (live.session !== session || live.closing) return;
@@ -1052,6 +1113,7 @@ class Manager {
           if (live.session !== session || live.closing) return;
           delete previous.chatInput;
           live.acceptedDelivery = null;
+          live.uncertainDelivery = null;
         }
       }
       agent.session = sessionBinding({ chat, project, agent, root: this.storage.chatDir(chat.id), cwd, info, origin, previous });
@@ -1065,6 +1127,8 @@ class Manager {
         this.health(chat.id).fail(found.ok ? { kind: 'unreadable', detail: error.message, detailI18n: error.i18n } : found);
         throw error;
       }
+      if (agent.provider !== 'opencode' || agent.session.chatInput?.rejected)
+        this.restoreDelivery(chat,agent,live,link);
       live.state = 'idle';
       live.startedWith = { model: info.model ?? agent.model, effort: agent.effort ?? null };
       this.record(chat.id, agent.id, 'session', { state: 'idle', origin, model: info.model, effort: agent.effort, provider: agent.provider, runId: live.runId });
@@ -1255,7 +1319,6 @@ class Manager {
         }
         this.cancelModelSettings(live);
         this.cancelUnacceptedDelivery(live);
-        revoke(live);
         live.session = null;
         this.closeTools(chat.id, agent.id, live);
         if (live.turn) this.record(chat.id, agent.id, 'turn-completed', { turnId: live.turn, turnKey: live.turnKey, runId: live.runId, outcome: 'failed',
@@ -1308,7 +1371,7 @@ class Manager {
     const initialPending = source === 'system' && binding?.initialInputPending;
     const rosterContext = roster ? live.rosterContext : null;
     const tracked = source === 'chat' && typeof session.sendTracked === 'function';
-    if (source === 'chat' && ['codex', 'opencode'].includes(agent.provider) && !tracked)
+    if (source === 'chat' && ['codex', 'opencode', 'claude'].includes(agent.provider) && !tracked)
       throw new EditorError('unsupported', 'Inline delivery requires acknowledgement');
     this.health(chatId).require();
     if (live.session !== session || live.closing || !['running', 'starting'].includes(this.chatRuntime(chatId).state))
@@ -1401,15 +1464,32 @@ class Manager {
     }
     live.state = live.state === 'waiting-approval' ? live.state : 'busy';
     if (!live.turn) live.taskBoundary++;
+    const handoff = batch && (enqueue => {
+      const rt = this.chatRuntime(chatId);
+      if (rt.link !== link || rt.removing || rt.state === 'stopping' || live.session !== session ||
+          live.closing || live.deliveryTask !== delivery || live.delivery?.batch !== batch || !live.inChat)
+        failKey('not-running','errors.session.stoppedBeforeInput');
+      let entered = false;
+      try {
+        return link.handoff(agentId,batch.note,()=>{ entered=true; batch.transferred=true; return enqueue(); });
+      } catch (error) {
+        if (!entered && error.kind === 'busy') batch.contended = true;
+        if (!entered && error.kind === 'offer-changed') batch.obsolete = true;
+        if (!entered && error.kind === 'offer-advanced') batch.advanced = true;
+        if (!entered && error.kind === 'binding-changed') live.recheck = true;
+        if (!entered && error.kind === 'session-mismatch') live.inChat = false;
+        throw error;
+      }
+    });
     let receipt;
     try {
       if (tracked) {
-        receipt = session.sendTracked(sentText, attachments, { inputId, trace });
+        receipt = session.sendTracked(sentText, attachments, { inputId, trace, handoff });
         receipt.then(result => {
           if (result.status === 'rejected') trace.refused();
         }, () => {});
       } else {
-        const options = { trace, messageId: correlation?.messageId, separate,
+        const options = { trace, ...(handoff && {handoff}), messageId: correlation?.messageId, separate,
           observeExecution: !!taskRequest || !!batch?.note?.batch,
           ...(separate && { beforePrompt: () => this.taskInputs.checkPrompt(chat, agent, live, ticket, session) }) };
         if (agent.provider === 'codex' && source === 'owner') {
@@ -1461,14 +1541,14 @@ class Manager {
     if (live.queue.length) {
       if (live.draining) return true;
       const input = live.queue[0], session = live.session;
-      if (input.ordered && (live.deliveryTask || live.acceptedDelivery)) return false;
+      if (input.ordered && pendingHandoff(live)) return false;
       live.draining = true;
       queueMicrotask(() => {
         // A driver may synchronously emit completion from dispatch. Keep
         // ownership of this head until it has actually left the queue.
         try {
           if (live.session !== session || live.queue[0] !== input || live.closing || this.chatRuntime(chatId).removing || this.health(chatId).fault) return;
-          if (live.state !== 'idle' || live.turn || live.permissionTask || input.ordered && (live.deliveryTask || live.acceptedDelivery) ||
+          if (live.state !== 'idle' || live.turn || live.permissionTask || input.ordered && pendingHandoff(live) ||
               this.inputHeld(live, null, true) || session.isIdle?.() === false) {
             this.taskInputs.wait(chatId, agentId, live);
             return;
@@ -1501,9 +1581,9 @@ class Manager {
     try { this.health(chatId).require(); } catch { return; }
     // A change of the message store is a change of what the window shows in the conversation panel.
     const signal = runtime.link?.signal() ?? null;
-    this.teamLinks.schedule(chat);
+    this.accounting.schedule(chat,signal);
     if (signal !== runtime.signal) { runtime.signal = signal; this.changed(chatId); }
-    for (const agent of chat.agents) this.checkChat(chat, agent, false);
+    for (const agent of chat.agents) this.checkChat(chat, agent, false,signal);
   }
 
   /**
@@ -1512,20 +1592,205 @@ class Manager {
    * cards are kept out of it). During a turn: only urgent messages, into the turn. The text is asked from
    * the core at this moment.
    */
-  checkChat(chat, agent, force) {
+  // Reconcile only active tokens. An earlier unknown receipt must survive
+  // a later, independent delivery and a subsequent Stop/Start.
+  restoreDelivery(chat,agent,live,link) {
+    const journal = this.storage.journal(chat.id,agent.id), index = journal.dialogue;
+    const previous = live.disputes;
+    live.disputes = new Map();
+    live.requestedCheck = null;
+    live.uncertainDelivery = null;
+    if (live.releasingDelivery?.run !== live.runId) live.releasingDelivery = null;
+    if (!index.byBatch.size) return;
+    for (const {input,saved} of link.outstanding(agent.id,index)) {
+      const batch = input.batch;
+      if (batch.member !== (agent.generation ?? null)) continue;
+      const [runId,inputId] = JSON.parse(input.id);
+      const last = input.history.at(-1);
+      if (agent.provider === 'opencode' && (!last?.release || agent.session?.chatInput?.inputId !== inputId ||
+          agent.session.chatInput.token !== batch.token)) continue;
+      const note = {token:batch.token,inline:batch.inline,batch};
+      const old = previous.get(batch.token);
+      const pending = {inputId,note,checkKey:old?.inputId===inputId ? old.checkKey : randomUUID()};
+      if (input.history.some(h=>h.status === 'accepted' || h.status === 'admitted')) {
+        if (!live.acceptedDelivery) live.acceptedDelivery = pending;
+        else if (live.acceptedDelivery.inputId !== inputId) live.disputes.set(batch.token,pending);
+      } else if (last?.release && !live.releasingDelivery && !live.heldDelivery) {
+        // A rejected trace alone is not proof: it can refer to an earlier
+        // attempt. Only the exact grant named by the refusal may be freed.
+        const {events} = journal.read({after:input.seq-1,through:last.seq,limit:2,only:[input.seq,last.seq]});
+        if (events[0]?.seq !== input.seq || events[1]?.seq !== last.seq) continue;
+        const original = events[0].data, refusal = events[1].data, proof = refusal?.release;
+        if (!proof?.attempt || proof.token !== saved.token ||
+            refusal.runId !== runId || refusal.inputId !== inputId) continue;
+        if (proof.unsubmitted === true) {
+          if (saved.handed !== false || saved.editorAttempt !== proof.attempt) continue;
+        } else if (!proof.next || saved.editorAttempt !== (saved.handed ? proof.attempt : proof.next)) continue;
+        if (original?.runId !== runId || original.inputId !== inputId ||
+            original.batch?.token !== saved.token || !original.text) continue;
+        pending.note = {...note,text:original.text,recipientRun:live.recipientRun,bindingRevision:proof.bindingRevision,
+          batch:{...batch,editorAttempt:proof.attempt}};
+        pending.failure = {status:'failed',error:refusal.text,errorI18n:refusal.i18n};
+        live.releasingDelivery = {batch:pending,result:{},next:proof.next,run:live.runId,restored:true,
+          unsubmitted:proof.unsubmitted === true};
+      } else if (['unknown','sent'].includes(last?.status)) {
+        if (saved.handed) live.disputes.set(batch.token,pending);
+        else live.uncertainDelivery = pending;
+      }
+    }
+  }
+
+  // A delayed ACK only settles its own input. The core excludes handed
+  // inline messages from pickup while their outcome is still unknown.
+  confirmedDispute(chat,agent,live) {
+    if (!live.disputes.size) return;
+    const index = this.storage.journals.get(chat.id+'/'+agent.id)?.dialogue;
+    if (!index) return;
+    for (const [token,batch] of live.disputes) {
+      const input = index.byBatch.get(token);
+      if (!input || batch.lastStatus === input.history.at(-1)?.seq) continue;
+      batch.lastStatus = input.history.at(-1)?.seq;
+      if (input?.batch.member === (agent.generation ?? null) && JSON.parse(input.id)[1] === batch.inputId &&
+          input.history.some(h=>h.status === 'accepted' || h.status === 'admitted')) {
+        live.disputes.delete(token);
+        if (live.requestedCheck === batch) live.requestedCheck = null;
+        live.acceptedDelivery = batch;
+        return;
+      }
+    }
+  }
+
+  // A failed lookup is not a refusal. Only a receipt from the original
+  // session for this exact prompt may release its saved binding.
+  async reconcileOpenCode(chat,agent,live,link,batch) {
+    const session = live.session, binding = agent.session, pending = binding?.chatInput;
+    if (!session || !pending || pending.rejected || pending.token !== batch.note.token ||
+        pending.inputId !== batch.inputId || pending.sessionId !== binding.id ||
+        pending.profileId !== binding.profileId || pending.generation !== agent.generation) return;
+    batch.nextLookup = Date.now() + 30000;
+    let receipt;
+    try { receipt = await session.lookupInput(batch.inputId); }
+    catch { return; }
+    if (live.session !== session || live.closing || agent.session !== binding ||
+        binding.chatInput !== pending || live.uncertainDelivery !== batch || !matchesReceipt(pending,receipt)) return;
+    live.uncertainDelivery = null;
+    live.acceptedDelivery = batch;
+    batch.consume?.();
+    delete batch.consume;
+    await this.markChatDelivery(chat,agent,live,link,batch);
+    live.recheck = true;
+  }
+
+  updateOffer(batch,verified) {
+    const {head,checked,renewed} = verified, note = batch.note;
+    Object.assign(note,{head,checked});
+    if (!renewed) return;
+    // A previous click cannot approve text with different sender/recipient
+    // headers. Require fresh consent and journal the rebuilt input.
+    note.text = renewed.text;
+    note.bindingRevision = renewed.bindingRevision;
+    note.batch = {...note.batch,recipient:renewed.recipient,listed:renewed.listed};
+    batch.recorded = false;
+    batch.retryBlocked = true;
+    batch.retryKey = randomUUID();
+  }
+
+  // Only the current run stops checking. Its refusal and the grant remain
+  // available to the next registered receiver via the ordinary startup path.
+  stopOfferRetry(chat,agent,live,error) {
+    if (error.kind === 'session-mismatch') live.inChat = false;
+    else if (error.kind === 'offer-format') {
+      live.unrenderable = live.releasingDelivery?.batch ?? live.heldDelivery;
+      this.record(chat.id,agent.id,'notice',{level:'error',code:'delivery-format',
+        ...programText('notices.delivery.chatFailed',{detail:error.message})});
+    } else return false;
+    live.releasingDelivery = null;
+    live.heldDelivery = null;
+    this.changed(chat.id);
+    return true;
+  }
+
+  // No grant was returned, so there is no prompt to resend. Retry a
+  // transient file conflict once, then pause only this recipient's pickup.
+  offerWriteFailed(chat,agent,live,code) {
+    if (!live.pickupFailure && ['EBUSY','EAGAIN','EINTR','EPERM','EACCES'].includes(code)) {
+      const pending = live.pickupFailure = {backoff:true};
+      setTimeout(()=>{
+        if (live.pickupFailure !== pending) return;
+        pending.backoff = false;
+        this.checkChat(chat,agent,true);
+      },300).unref();
+      return;
+    }
+    live.pickupFailure = {code,key:randomUUID()};
+    this.record(chat.id,agent.id,'notice',{level:'error',code:'offer-write',
+      ...programText('notices.delivery.offerWrite',{agent:agent.id,code})});
+    this.changed(chat.id);
+  }
+
+  checkChat(chat, agent, force, signal) {
     const live = this.agentRuntime(chat.id, agent.id);
     const runtime = this.chatRuntime(chat.id), link = runtime.link;
-    const accepted = live.acceptedDelivery, held = live.heldDelivery;
     if (this.health(chat.id).fault || !link || live.closing || runtime.state === 'stopping' || runtime.removing) return;
-    if (!accepted && (!live.session || !live.inChat || live.transition?.status === 'checking')) return;
     if (live.deliveryTask) { live.recheck ||= force; return live.deliveryTask; }
+    if (!live.acceptedDelivery) this.confirmedDispute(chat,agent,live);
+    const accepted = live.acceptedDelivery, held = live.heldDelivery;
+    if (!accepted && (!live.session || !live.inChat || live.unrenderable || live.transition?.status === 'checking')) return;
+    const release = live.releasingDelivery;
+    if (accepted?.backoff || release?.backoff || release?.halted) return;
+    const requested = live.requestedCheck;
+    const dispute = !accepted && (live.uncertainDelivery ?? requested ?? (held?.retryBlocked && held));
+    if (release || dispute) {
+      const lookup = agent.provider === 'opencode' && live.uncertainDelivery === dispute;
+      if (!release && (lookup ? Date.now() < dispute.nextLookup : !requested && !force && !link.due(agent.id,Date.now(),signal))) return;
+      if (!release && requested === dispute) live.requestedCheck = null;
+      const work = release ? this.finishRefusal(chat,agent,live,link,release) :
+        lookup ? this.reconcileOpenCode(chat,agent,live,link,dispute) :
+        link.verifyOffer(agent.id,dispute.note,dispute===live.uncertainDelivery || dispute===requested).then(verified=>{
+        if (live.deliveryTask !== check || live.closing) return;
+        if (dispute === requested) {
+          if (!verified) live.disputes.delete(dispute.note.token);
+          this.confirmedDispute(chat,agent,live);
+          live.recheck ||= !!live.acceptedDelivery;
+          this.changed(chat.id);
+        } else if (!verified) {
+          if (live.heldDelivery === dispute) live.heldDelivery = null;
+          if (live.uncertainDelivery === dispute) live.uncertainDelivery = null;
+          live.recheck = true;
+          this.changed(chat.id);
+        } else if (live.uncertainDelivery === dispute) {
+          this.restoreDelivery(chat,agent,live,link);
+          live.recheck ||= !live.uncertainDelivery;
+        } else {
+          this.updateOffer(dispute,verified);
+          if (verified.renewed) this.changed(chat.id);
+        }
+      });
+      const check = work.catch(error=>{
+        if (live.deliveryTask === check) this.stopOfferRetry(chat,agent,live,error);
+        this.coreFailure(chat.id,error);
+      }).finally(()=>{
+        if (live.deliveryTask !== check) return;
+        live.deliveryTask = null;
+        if (held?.waitingShown) {
+          delete held.waitingShown;
+          this.changed(chat.id);
+        }
+        if (live.queue.length) this.drainInput(chat.id,agent.id);
+        if (live.recheck) { live.recheck = false; this.checkChat(chat,agent,true); }
+      });
+      live.deliveryTask = check;
+      return check;
+    }
+    if (!accepted && !held && (live.pickupFailure?.backoff || live.pickupFailure?.key)) return;
     if (!accepted && agent.provider === 'opencode' &&
         (live.state !== 'idle' || (agent.session?.chatInput && !agent.session.chatInput.rejected))) return;
     const boundary = live.state === 'idle' && !live.queue.length ? 'idle' : live.state === 'busy' && live.turn ? 'tool' : null;
     if (!accepted && (live.permissionTask || this.inputHeld(live, null, true)
-      || (held ? held.retryBlocked || boundary !== 'idle' : !boundary || (!force && !link.due(agent.id))))) return;
+      || (held ? held.retryBlocked || held.backoff || boundary !== 'idle' && !(boundary==='tool' && held.toolRetry)
+        : !boundary || (!force && !link.due(agent.id,Date.now(),signal))))) return;
     const session = live.session;
-    const delivery = { attempted: false, accepted: Boolean(accepted), batch: accepted ?? held };
+    const delivery = { signal, attempted: false, accepted: Boolean(accepted), batch: accepted ?? held };
     const task = Promise.resolve().then(() => this.deliverChatBatch(chat, agent, live, link, session, boundary, task, delivery));
     live.delivery = delivery;
     live.deliveryTask = task;
@@ -1545,46 +1810,95 @@ class Manager {
       }
       if (!current()) return;
       if (!delivery.batch) {
-        const note = await link.pending(agent.id, boundary);
+        const note = await link.pending(agent.id, boundary, live.recipientRun, delivery.signal);
+        if (current()) live.pickupFailure = null;
+        if (note && note.recipientRun !== live.recipientRun) return;
         if (!note) return;
-        this.teamLinks.schedule(chat);
+        this.accounting.schedule(chat);
         const prior = agent.session?.chatInput;
         const inputId = agent.provider === 'opencode'
           ? (prior?.rejected && prior.token === note.token ? prior.inputId : 'msg_' + randomUUID())
           : newId('in');
-        delivery.batch = { note, inputId };
+        delivery.batch = { note, inputId, toolRetry:boundary === 'tool' };
+      } else {
+        const note = delivery.batch.note;
+        const verified = await link.verifyOffer(agent.id,note);
+        if (!current()) return;
+        if (!verified) {
+          live.heldDelivery = null;
+          live.recheck = true;
+          this.changed(chat.id);
+          return;
+        }
+        this.updateOffer(delivery.batch,verified);
+        if (verified.renewed) {
+          this.changed(chat.id);
+          return;
+        }
       }
       if (live.permissionTask) await live.permissionTask.catch(() => {});
       if (!current()) return;
       const { note, inputId } = delivery.batch;
       if (this.chatRuntime(chat.id).removing || this.inputHeld(live, task) || health.fault || (agent.provider === 'opencode' && live.state !== 'idle') ||
-          (live.heldDelivery && (live.state !== 'idle' || live.queue.length))) {
+          ((live.state !== 'idle' || live.turn || live.queue.length) && !(live.state==='busy' && live.turn && delivery.batch.toolRetry))) {
         live.heldDelivery = delivery.batch;
         return;
       }
       delivery.attempted = true;
+      delete delivery.batch.failure;
+      delivery.batch.contended = false;
+      delivery.batch.advanced = false;
+      delivery.batch.checkKey = randomUUID();
       const attempt = this.dispatch(chat.id, agent.id, { inputId, source: 'chat', text: note.text }, task);
       if (attempt) {
-        let result = await attempt.receipt;
-        if (!ownsReceipt() || result.status === 'cancelled') return;
+        const result = agent.provider === 'opencode'
+          ? await attempt.receipt.catch(()=>({status:'unknown'})) : await attempt.receipt;
+        if (!ownsReceipt()) return;
+        if (result.status === 'cancelled' && agent.provider !== 'opencode') {
+          this.restoreDelivery(chat,agent,live,link);
+          return;
+        }
         if (agent.provider === 'opencode') {
           const pending = agent.session.chatInput;
           if (result.status === 'rejected') {
             pending.rejected = true;
             this.storage.saveBindings(chat.id);
-          } else {
-            if (!matchesReceipt(pending, result) && current()) result = await session.lookupInput(inputId);
-            if (!ownsReceipt()) return;
-            if (!matchesReceipt(pending, result)) throw programError('errors.agent.pendingReceipt');
+          } else if (!matchesReceipt(pending,result)) {
+            live.heldDelivery = null;
+            live.uncertainDelivery = delivery.batch;
+            delivery.batch.consume = attempt.consume;
+            if (current()) await this.reconcileOpenCode(chat,agent,live,link,delivery.batch);
+            return;
           }
         }
         if (result.status === 'rejected') {
+          if (current() && !live.turn && live.state === 'busy' && attempt.priorState === 'idle') live.state = 'idle';
+          if (delivery.batch.transferred && !result.uncertain) {
+            live.heldDelivery = null;
+            const release = live.releasingDelivery = {batch:delivery.batch,result,next:randomUUID(),run:live.runId};
+            this.recordRefusal(chat,agent,live,delivery.batch,result,{
+              token:note.token,attempt:note.batch.editorAttempt,next:release.next,bindingRevision:note.bindingRevision});
+            await this.finishRefusal(chat,agent,live,link,release);
+            return;
+          }
+          // A definite preflight refusal leaves the original grant unused.
+          // A cancelled trace alone cannot establish this across a restart.
+          if (!delivery.batch.transferred && !result.uncertain && !result.retryable &&
+              !delivery.batch.contended && !delivery.batch.advanced && !delivery.batch.obsolete)
+            this.recordRefusal(chat,agent,live,delivery.batch,result,{
+              token:note.token,attempt:note.batch.editorAttempt,unsubmitted:true,bindingRevision:note.bindingRevision});
           if (!current()) return;
-          if (!live.turn && live.state === 'busy' && attempt.priorState === 'idle') live.state = 'idle';
           this.holdRejectedDelivery(chat, agent, live, delivery.batch, result);
           return;
         }
-        if (result.status !== 'accepted') return;
+        if (result.status !== 'accepted') {
+          live.heldDelivery = null;
+          if (delivery.batch.transferred && note.inline) {
+            live.disputes.set(note.token,{inputId,checkKey:delivery.batch.checkKey,note:{token:note.token,inline:true,batch:note.batch}});
+            if (live.state === 'busy' && !live.turn && session.isIdle?.()) live.state='idle';
+          } else live.uncertainDelivery = delivery.batch;
+          return;
+        }
       }
       delivery.accepted = true;
       live.heldDelivery = null;
@@ -1594,6 +1908,11 @@ class Manager {
     } catch (error) {
       this.coreFailure(chat.id, error);
       if (current()) {
+        if (this.stopOfferRetry(chat,agent,live,error)) return;
+        if (!delivery.batch && error.kind === 'offer-write') {
+          this.offerWriteFailed(chat,agent,live,error.code);
+          return;
+        }
         if (!delivery.accepted && delivery.batch) {
           if (this.inputHeld(live, task) || health.fault) live.heldDelivery = delivery.batch;
           else this.holdRejectedDelivery(chat, agent, live, delivery.batch, { error: error.message, errorI18n: error.i18n });
@@ -1609,20 +1928,95 @@ class Manager {
     }
   }
 
+  // The driver already refused this exact prompt. Until its reservation
+  // is released, only the write may be retried, never the prompt.
+  async finishRefusal(chat,agent,live,link,release) {
+    const {batch,result,next,run} = release;
+    let grant;
+    try {
+      grant = release.unsubmitted ? batch.note.batch.editorAttempt : await link.refused(agent.id,batch.note,next);
+      if (grant && release.restored && live.releasingDelivery === release) {
+        const note = {...batch.note,batch:{...batch.note.batch,editorAttempt:grant}};
+        const verified = await link.verifyOffer(agent.id,note);
+        if (verified) this.updateOffer(batch,verified);
+        else grant = null;
+      }
+    } catch (error) {
+      if (live.releasingDelivery !== release) return;
+      this.coreFailure(chat.id,error);
+      if (this.stopOfferRetry(chat,agent,live,error)) return;
+      if (error.kind === 'corrupt') {
+        // The saved refusal remains recoverable on the next Start. Do not
+        // keep retrying a known broken mailbox or stop unrelated sessions.
+        release.halted = true;
+        this.record(chat.id,agent.id,'notice',{level:'error',code:'mailbox-damaged',
+          ...programText('notices.delivery.repair',{agent:agent.id,detail:error.message})});
+        this.changed(chat.id);
+        return;
+      }
+      release.backoff = true;
+      release.retries = (release.retries ?? 0) + 1;
+      setTimeout(()=>{
+        release.backoff = false;
+        if (live.releasingDelivery === release && live.inChat && !live.closing)
+          this.checkChat(chat,agent,true);
+      },Math.min(3000,100 * 2 ** Math.min(release.retries,5))).unref();
+      this.changed(chat.id);
+      return;
+    }
+    if (live.releasingDelivery !== release) return;
+    live.releasingDelivery = null;
+    if (!grant || live.runId !== run || live.closing) {
+      live.recheck = true;
+      return;
+    }
+    batch.note.batch.editorAttempt = grant;
+    batch.transferred = false;
+    this.holdRejectedDelivery(chat,agent,live,batch,result);
+  }
+
   holdRejectedDelivery(chat, agent, live, batch, result) {
-    const failure = programField('error', 'notices.delivery.chatFailed', { detail: result.error }, { detail: result.errorI18n });
-    batch.failure = { status: 'failed', ...failure };
+    if (batch.obsolete) {
+      live.heldDelivery = null;
+      live.recheck = true;
+      return;
+    }
+    if ((batch.contended || batch.advanced) && (batch.collisions ?? 0) < 7) {
+      // The provider was never called. Give the state writer time to finish
+      // without holding the session or blocking another recipient.
+      live.heldDelivery = batch;
+      batch.collisions = (batch.collisions ?? 0) + 1;
+      batch.retryBlocked = false;
+      batch.retryKey = null;
+      batch.backoff = true;
+      const session = live.session;
+      setTimeout(()=>{
+        batch.backoff = false;
+        if (live.session === session && live.heldDelivery === batch && !live.closing)
+          this.checkChat(chat,agent,true);
+      },Math.min(800,25 * 2 ** batch.collisions)).unref();
+      return;
+    }
+    batch.toolRetry = false;
+    if (!batch.failure) this.recordRefusal(chat,agent,live,batch,result);
     batch.retryBlocked = !result.retryable;
+    batch.retryKey = batch.retryBlocked && !result.uncertain ? randomUUID() : null;
     live.heldDelivery = batch;
     live.recheck ||= Boolean(result.retryable);
-    this.record(chat.id, agent.id, 'notice', { level: 'warning', code: 'chat-delivery', inputId: batch.inputId,
-      text: failure.error, i18n: failure.errorI18n });
     this.changed(chat.id);
+  }
+
+  recordRefusal(chat,agent,live,batch,result,release) {
+    const failure = programField('error', 'notices.delivery.chatFailed', { detail: result.error }, { detail: result.errorI18n });
+    batch.failure = { status: 'failed', ...failure };
+    this.record(chat.id, agent.id, 'notice', { level: 'warning', code: 'chat-delivery', inputId: batch.inputId,
+      ...(release && {runId:live.runId,release}), text: failure.error, i18n: failure.errorI18n });
   }
 
   async markChatDelivery(chat, agent, live, link, batch) {
     const health = this.health(chat.id);
     if (health.fault) return;
+    if (live.queue.length) this.drainInput(chat.id,agent.id);
     try {
       await link.delivered(agent.id, batch.note);
       const pending = agent.session?.chatInput;
@@ -1634,6 +2028,16 @@ class Manager {
       if (live.acceptedDelivery === batch) live.acceptedDelivery = null;
       this.changed(chat.id);
     } catch (error) {
+      if (error.kind === 'busy') {
+        batch.backoff = true;
+        batch.retries = (batch.retries ?? 0) + 1;
+        setTimeout(()=>{
+          batch.backoff = false;
+          if (live.acceptedDelivery === batch && live.inChat) this.checkChat(chat,agent,true);
+        }, Math.min(3000,100 * 2 ** Math.min(batch.retries,5))).unref();
+        this.changed(chat.id);
+        return;
+      }
       this.coreFailure(chat.id, error);
       health.fail({ kind: 'unreadable', detail: error.message, detailI18n: error.i18n });
       this.record(chat.id, agent.id, 'notice', { level: 'warning', code: 'chat-delivery', inputId: batch.inputId,
@@ -1643,10 +2047,18 @@ class Manager {
 
   cancelUnacceptedDelivery(live, keepAttempt = false) {
     live.heldDelivery = null;
+    live.unrenderable = null;
+    live.pickupFailure = null;
     if (keepAttempt || live.delivery?.accepted) return;
     live.deliveryTask = null;
     live.delivery = null;
     live.recheck = false;
+  }
+
+  readyForRetry(live) {
+    return live.session && live.inChat && !live.closing && !live.deliveryTask &&
+      live.state === 'idle' && !live.turn && !live.transition && !live.queue.length && !live.permissionTask &&
+      !live.approvals.size && !this.inputHeld(live,null,true) && live.session.isIdle?.() !== false;
   }
 
   /**
@@ -1664,31 +2076,159 @@ class Manager {
    * `received` says the text reached the session, not that the model understood it. Nothing is marked by
    * this call, and it works for a stopped chat.
    */
+  retryDelivery(chatId, { agentId, id, key, check, resume } = {}) {
+    const chat = this.chat(chatId), agent = this.agent(chat, agentId);
+    const live = this.agentRuntime(chatId,agentId), batch = live.heldDelivery;
+    if (resume) {
+      if (!key || key !== live.pickupFailure?.key || !live.inChat || !live.session || live.closing)
+        failKey('conflict','errors.delivery.changed');
+      live.pickupFailure = null;
+      this.checkChat(chat,agent,true);
+      this.changed(chatId);
+      return {checking:true};
+    }
+    if (check) {
+      const pinned = [...live.disputes.values()].find(d=>d.checkKey===key);
+      if (pinned) {
+        if (!key || !live.session || live.closing || !live.inChat || !pinned.note.batch.offered.some(m=>m.id===id))
+          failKey('conflict','errors.delivery.changed');
+        live.requestedCheck = pinned;
+        this.checkChat(chat,agent,true);
+        return {checking:true};
+      }
+      const current = live.uncertainDelivery ?? (live.delivery?.attempted && !live.delivery.accepted && live.delivery.batch);
+      if (!key || current?.checkKey !== key || !current.note.batch.offered.some(m=>m.id===id))
+        failKey('conflict','errors.delivery.changed');
+      if (!live.uncertainDelivery) return {waiting:true};
+      if (!live.session || live.closing || !live.inChat) failKey('conflict','errors.delivery.changed');
+      if (live.deliveryTask) return {checking:true};
+      if (agent.provider === 'opencode') current.nextLookup = 0;
+      this.checkChat(chat,agent,true);
+      return {checking:true};
+    }
+    if (!batch?.retryBlocked || !this.readyForRetry(live) ||
+        !key || key !== batch.retryKey || !batch.note.batch?.offered.some(item=>item.id===id))
+      failKey('conflict','errors.delivery.changed');
+    const link = this.chatRuntime(chatId).link;
+    try { link.handoff(agentId,batch.note,null,'validate'); }
+    catch (error) {
+      if (error.kind === 'offer-advanced' || error.kind === 'binding-changed') this.checkChat(chat,agent,true);
+      if (error.kind === 'session-mismatch') {
+        live.inChat = false;
+        this.changed(chatId);
+      }
+      if (error.kind === 'offer-changed') {
+        live.heldDelivery = null;
+        this.checkChat(chat,agent,true);
+        this.changed(chatId);
+      }
+      failKey('conflict','errors.delivery.changed');
+    }
+    batch.retryKey = null;
+    batch.collisions = 0;
+    batch.retryBlocked = false;
+    this.checkChat(chat,agent,true);
+    this.changed(chatId);
+    return {queued:true};
+  }
+
   async delivery(chatId, { limit = 100 } = {}) {
     const chat = this.chat(chatId);
     const runtime = this.chatRuntime(chatId);
     runtime.link ??= await this.openLink(chat);
     const count = Number.isInteger(limit) ? Math.min(500, Math.max(1, limit)) : 100;
     let data;
-    try { data = await runtime.link.delivery(count); }
+    const pinnedIds = () => chat.agents.flatMap(agent=>{
+      const live = this.agentRuntime(chatId,agent.id);
+      const pin = live.acceptedDelivery ?? live.releasingDelivery?.batch ?? live.unrenderable ?? live.uncertainDelivery ?? live.heldDelivery ?? live.delivery?.batch;
+      return [...live.disputes.values(),pin].flatMap(b=>b?.note.batch?.offered.map(m=>m.id) ?? []);
+    });
+    try { data = await runtime.link.delivery(count,pinnedIds()); }
     catch (error) { this.coreFailure(chatId, error); throw error; }
     try {
-      const tasks = this.tasks.read(this.project(chat.projectId), chat).data;
-      const messages = resolveMessages(tasks);
+      const tasks = this.tasks.cached(chat);
+      const messages = tasks ? this.tasks.resolved(tasks) : new Map();
       for (const message of data.messages) {
         const id = messages.get(message.id)?.taskId;
         if (id) message.task = { id, title: tasks.tasks[id].title };
       }
     } catch { /* Task storage must never block the conversation panel. */ }
+    const pins = new Map(), settled = new Map();
+    for (const agent of chat.agents) {
+      const live = this.agentRuntime(chat.id,agent.id);
+      if (live.pickupFailure?.key && live.inChat && live.session && !live.closing) {
+        const {code,key} = live.pickupFailure;
+        (data.pickupFailures ??= []).push({agentId:agent.id,code,retry:{agentId:agent.id,key,resume:true}});
+      }
+      if (!live.disputes.size) continue;
+      const byId = new Map();
+      for (const batch of live.disputes.values())
+        for (const {id} of batch.note.batch.offered) byId.set(id,batch);
+      pins.set(live,byId);
+    }
     for (const message of data.messages) {
       for (const recipient of message.recipients) {
-        if (recipient.status !== 'pending') continue;
-        const live = chat.agents.some(agent => agent.id === recipient.id) ? this.agentRuntime(chatId, recipient.id) : null;
+        if (recipient.status !== 'pending' && !(pins.size && recipient.status === 'received')) continue;
+        const local = data.participants?.find(p=>p.id===recipient.id)?.localAgentId ?? recipient.id;
+        const live = chat.agents.some(agent => agent.id === local) ? this.agentRuntime(chatId, local) : null;
         // What the core knows (offered) is kept; the manager adds what only it knows.
-        if (!live) recipient.reason = 'external';
-        else if (!live.session || !live.inChat) recipient.reason = 'stopped';
+        const pinned = pins.get(live)?.get(message.id);
+        if (recipient.status === 'received') {
+          if (pinned) {
+            if (!settled.has(live)) settled.set(live,new Set());
+            settled.get(live).add(message.id);
+          }
+          continue;
+        }
+        const uncertain = pinned || live?.uncertainDelivery || (live?.delivery?.attempted && live.delivery.batch);
+        if (live?.acceptedDelivery?.note.batch?.offered.some(item=>item.id===message.id)) {
+          recipient.reason = 'markPending';
+          recipient.status = 'received';
+        } else if (recipient.reason === 'mailboxDamaged' || live?.releasingDelivery?.halted) {
+          recipient.reason = 'mailboxDamaged';
+        } else if (!live) {
+          recipient.reason = 'external';
+        } else if (live.unrenderable) {
+          recipient.reason = 'formatFailed';
+        } else if (live.inChat && live.session && live.releasingDelivery?.batch.note.batch.offered.some(item=>item.id===message.id)) {
+          recipient.reason = 'refusalPending';
+        } else if (uncertain?.checkKey && uncertain.note.batch?.offered.some(item=>item.id===message.id)) {
+          recipient.reason = 'unknown';
+          recipient.inputId = uncertain.inputId;
+          if ((pinned || live.uncertainDelivery === uncertain) && live.session && live.inChat && !live.closing)
+            recipient.retry = {agentId:local,id:message.id,key:uncertain.checkKey,check:true};
+          recipient.waiting = !pinned && live.uncertainDelivery !== uncertain;
+          if (live.uncertainDelivery === uncertain && uncertain.nextLookup !== undefined)
+            recipient.lookupPending = true;
+        } else if (!live.session || !live.inChat) recipient.reason = 'stopped';
+        else if (live.heldDelivery?.retryBlocked && live.heldDelivery.retryKey &&
+            live.heldDelivery.note.batch?.offered.some(item=>item.id===message.id)) {
+          if (this.readyForRetry(live)) {
+            recipient.reason = 'rejected';
+            recipient.retry = {agentId:local,id:message.id,key:live.heldDelivery.retryKey};
+          } else {
+            recipient.reason = 'retryWaiting';
+            if (live.deliveryTask) live.heldDelivery.waitingShown = true;
+          }
+        } else if (live.uncertainDelivery || live.disputes.size && this.inputHeld(live,null,true))
+          recipient.reason = 'providerPending';
+        else if (live.pickupFailure?.key) recipient.reason ??= 'pickupFailed';
         else recipient.reason ??= live.state !== 'idle' && !message.urgent ? 'busy' : 'due';
       }
+    }
+    // A manual read can settle a disputed batch without a new driver event.
+    // Use this page's evidence for this recipient only. Keep partial batches.
+    for (const [live,read] of settled) {
+      for (const [token,batch] of live.disputes) {
+        if (!batch.note.batch.offered.every(m=>read.has(m.id))) continue;
+        live.disputes.delete(token);
+        if (live.requestedCheck === batch) live.requestedCheck = null;
+      }
+    }
+    // A concurrent window may have retired a pin while this page was loading.
+    if (data.messages.length > count) {
+      const keep = new Set(pinnedIds());
+      data.messages = data.messages.filter((m,i)=>i>=data.messages.length-count || keep.has(m.id));
     }
     return { chatId, ...data };
   }
@@ -2002,7 +2542,6 @@ class Manager {
     if (live.stopUnconfirmed) return;
     live.session?.stopInput?.();
     live.closing = true;
-    revoke(live);
     live.stopUnconfirmed = true;
     live.state = 'stopping';
     live.approvals.clear();
@@ -2044,11 +2583,11 @@ class Manager {
     if (runtime.state === 'stopped') return this.viewChat(chat);
     runtime.state = 'stopping';
     clearInterval(runtime.timer); runtime.timer = null;
+    runtime.unwatch?.(); runtime.unwatch = null;
     this.changed(id);
     await Promise.all(chat.agents.map(async agent => {
       const live = this.agentRuntime(id, agent.id);
       live.closing = true;
-      revoke(live);
       const session = live.session;
       session?.stopInput?.();
       this.cancelModelSettings(live);
@@ -2056,7 +2595,8 @@ class Manager {
       this.cancelUnacceptedDelivery(live, Boolean(attempt));
       if (live.permissionTask) await live.permissionTask.catch(() => {});
       if (attempt) await attempt;
-      live.acceptedDelivery = null;
+      // An acknowledged batch belongs to this participant across Stop/Start.
+      // Only markChatDelivery may clear it after the read mark succeeds.
       this.cancelUnacceptedDelivery(live);
       this.taskInputs.discard(live);
       if (session) {
@@ -2066,7 +2606,11 @@ class Manager {
       }
       await live.startTask?.catch(() => {});
       live.inChat = false;
-      try { if (!this.health(id).fault) await runtime.link?.leave(agent.id); } catch { /* local stop still completes */ }
+      // Registration runs in parallel with provider startup. Even if startup
+      // failed or was cancelled, leave only the run our join actually created.
+      const run = (await live.registration)?.value?.run;
+      live.registration = null;
+      if (run && !this.health(id).fault) await runtime.link?.leave(agent.id,run);
       Object.assign(live, { state: 'stopped', error: null, errorI18n: null, turn: null, closing: false, recheck: false });
       live.approvals.clear();
     }));
@@ -2074,9 +2618,26 @@ class Manager {
       this.changed(id);
       failKey('conflict', 'errors.agent.stopUnconfirmed');
     }
-    if (!runtime.removing && !this.health(id).fault)
-      await this.teamLinks.refresh(chat, { final: true }).catch(() => this.progress.failures.add(id));
     runtime.state = 'stopped';
+    // Preserve the minimum known journal lengths independently of any report.
+    // A failed checkpoint cannot keep sessions alive. Keep its in-memory
+    // floor as well, so that an archive cannot silently lose a whole journal.
+    if (!this.health(id).fault) {
+      let changed = false;
+      const floor = { ...chat.journalThrough };
+      for (const agent of chat.agents) {
+        const j = this.storage.journals.get(id+'/'+agent.id);
+        if (j && j.last > (floor[agent.id] ?? 0)) {
+          floor[agent.id] = j.last;
+          changed = true;
+        }
+      }
+      if (changed || runtime.floorPending) {
+        chat.journalThrough = floor;
+        try { this.storage.saveChat(id); runtime.floorPending = false; }
+        catch { runtime.floorPending = true; }
+      }
+    }
     this.storage.releaseChat(id);
     this.changed(id);
     return this.viewChat(chat);
@@ -2098,6 +2659,7 @@ class Manager {
       throw failure.reason;
     }
     this.closed = true;
+    this.accounting.close();
     this.limits.close();
     for (const runtime of this.runtime.values()) runtime.health?.close();
     await this.worker?.close();

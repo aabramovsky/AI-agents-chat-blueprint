@@ -4,8 +4,9 @@
 // Exit code 2 is never used: harness hooks read it as a request to continue the turn.
 import { readFileSync, writeFileSync, mkdirSync, existsSync, rmSync } from 'node:fs';
 import path from 'node:path';
+import { conversationFiles } from '../core/conversation-files.mjs';
 import { fileURLToPath } from 'node:url';
-import { openChat, initChat, join, leave, sendWithContext, reply, retryOutgoing, statusOf, who, snapshot, ChatError, EXIT } from '../core/chat.mjs';
+import { openChat, initChat, join, leave, send, reply, retryOutgoing, statusOf, who, snapshot, ChatError, EXIT } from '../core/chat.mjs';
 import { inbox, notify, markInline, read, ack, wait } from '../core/delivery.mjs';
 import { owedBy, owedTo, threadMessages, currentSummaries } from '../core/views.mjs';
 import { wireId } from '../core/identity.mjs';
@@ -17,8 +18,6 @@ import { git, gitVersion, gitIsSupported, GitError } from '../core/git.mjs';
 import { createTransport, syncOnce } from '../transport/api.mjs';
 import { fetchRemoteHead } from '../transport/git.mjs';
 
-import { clientFor } from '../core/task-channel.mjs';
-const taskClient = clientFor(process.env.ACHAT_TASK_CHANNEL);
 delete process.env.ACHAT_TASK_CHANNEL;
 
 export const VERSION = JSON.parse(readFileSync(new URL('../../package.json', import.meta.url), 'utf8')).version;
@@ -83,7 +82,7 @@ function ageText(secondsAgo) {
 const line = m => `${parseId(m.id)?.hex ?? m.id}  ${m.from} · ${m.thread} · ${m.type}${m.needs_reply ? ' · нужен ответ' : ''}${m.urgent ? ' · срочно' : ''}\n   ${m.first_line}`;
 
 function resolveInStore(ctx, ref) {
-  const snap = snapshot(ctx);
+  const snap = snapshot(ctx,{refs:[ref]});
   try { return { id: resolveRef(ref, snap.messages.map(m => m.id)), snap }; } catch (error) {
     if (error instanceof RefError) throw new ChatError(`${error.message}${error.candidates.length ? `: ${error.candidates.join(', ')}` : ''}`, EXIT.USAGE, error.kind);
     throw error;
@@ -100,9 +99,10 @@ const commands = {
     const root = chatRoot(options);
     const remote = options.remote ?? null;
     let adoptRemote = null;
-    if (remote && !Store.exists(path.join(root, 'store.git'))) {
+    const files = conversationFiles(root);
+    if (remote && !files.isolated && !Store.exists(files.gitDir)) {
       // Decide before creating anything: an existing remote chat is adopted, an empty remote gets a new chat.
-      const probeDir = path.join(root, '.local', 'probe.git');
+      const probeDir = path.join(files.localDir, 'probe.git');
       mkdirSync(probeDir, { recursive: true });
       git(null, ['init', '-q', '--bare', probeDir]);
       let probe;
@@ -154,10 +154,10 @@ const commands = {
     let body = options.body ?? null;
     if (options['body-file']) body = readFileSync(options['body-file'], 'utf8');
     else if (body === null && !process.stdin.isTTY) body = readFileSync(0, 'utf8');
-    const result = await sendWithContext(ctx, { task: options.task, taskFrom: options['task-from'], taskStage: options['task-stage'], me: options.as, session: options.session ?? null, to: options.to ?? [], thread: options.thread, type: options.type,
+    const result = send(ctx, { task: options.task, taskFrom: options['task-from'], taskStage: options['task-stage'], me: options.as, session: options.session ?? null, to: options.to ?? [], thread: options.thread, type: options.type,
       needsReply: Boolean(options['needs-reply']), urgent: Boolean(options.urgent), status: options.status ?? null,
       replyTo: options['reply-to'] ?? null, closes: options.closes ?? [], supersedes: options.supersedes ?? null,
-      participant: options.participant ?? null, slug: options.slug ?? null, attach: options.attach ?? [], id: options.id ?? null, body: body ?? '' }, taskClient);
+      participant: options.participant ?? null, slug: options.slug ?? null, attach: options.attach ?? [], id: options.id ?? null, body: body ?? '' });
     let sync = 'none';
     if (ctx.config.transport) {
       if (options['no-sync']) sync = 'pending';
@@ -225,9 +225,7 @@ const commands = {
   async read(options) {
     const ctx = openChat(chatRoot(options));
     const token = options._[0] ?? null;
-    let id = null;
-    if (options.id) id = resolveInStore(ctx, options.id).id;
-    const result = read(ctx, { me: options.as, token, id, session: options.session ?? null, unreadOnly: Boolean(options['unread-only']) });
+    const result = read(ctx, { me: options.as, token, ref:options.id, session: options.session ?? null, unreadOnly: Boolean(options['unread-only']) });
     const payload = options.json
       ? `${JSON.stringify({ token: result.token, printed: result.printed, left: result.left,
         messages: result.messages.map(m => ({ id: m.id, header: m.header, body: m.body, attachments: m.attachments, notes: m.notes })) })}\n`
@@ -254,13 +252,13 @@ const commands = {
 
   async thread(options) {
     const ctx = openChat(chatRoot(options));
-    const snap = snapshot(ctx);
     const prefix = options._[0] ?? '';
+    const snap = snapshot(ctx,options.summary ? undefined : {thread:prefix,limit:Number(options.limit)});
     const list = options.summary ? currentSummaries(snap.index, prefix) : threadMessages(snap.index, prefix);
     const limited = options.limit ? list.slice(-Number(options.limit)) : list;
     const rows = limited.map(m => ({ id: m.id, created_at: m.fields.createdAt, from: m.fields.from, to: m.fields.to, thread: m.fields.thread,
       type: m.fields.type, needs_reply: m.fields.needsReply, first_line: m.firstLine }));
-    return { data: { prefix, count: list.length, messages: rows }, code: rows.length ? EXIT.OK : EXIT.NOTHING,
+    return { data: { prefix, count: snap.total ?? list.length, messages: rows }, code: rows.length ? EXIT.OK : EXIT.NOTHING,
       text: rows.length ? rows.map(r => `${parseId(r.id)?.hex ?? r.id}  ${r.created_at}  ${r.from} → ${r.to.join(', ') || 'all'}  [${r.thread}] ${r.type}\n   ${r.first_line}`).join('\n') : 'В теме нет сообщений.' };
   },
 
@@ -399,7 +397,12 @@ export async function main(argv) {
     let kind = 'internal';
     if (error instanceof ChatError) { code = error.code; kind = error.kind; }
     else if (error instanceof StoreError) { code = error.kind === 'conflict' ? EXIT.CONFLICT : error.kind === 'busy' ? EXIT.INTERNAL : EXIT.USAGE; kind = error.kind; }
-    else if (error instanceof StateError) { kind = error.kind; }
+    else if (error instanceof StateError) {
+      kind = error.kind;
+      // A competing offer and a competing receipt exhaust the same retry.
+      if (kind === 'offer-changed') code = EXIT.CONFLICT;
+    }
+    else if (error?.kind === 'store-unreadable') { kind = error.kind; }
     else if (error instanceof GitError) { kind = 'git'; }
     const message = error?.message ?? String(error);
     if (options?.json) process.stdout.write(`${JSON.stringify({ error: { kind, message, code } })}\n`);

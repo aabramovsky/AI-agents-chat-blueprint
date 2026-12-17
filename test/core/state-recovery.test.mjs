@@ -1,6 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { readFileSync, writeFileSync, readdirSync, unlinkSync, existsSync } from 'node:fs';
+import fs, { readFileSync, writeFileSync, readdirSync, unlinkSync, existsSync } from 'node:fs';
+import { syncBuiltinESMExports } from 'node:module';
 import { spawnSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 import path from 'node:path';
@@ -56,6 +57,115 @@ for (const point of ['after-temp-flush', 'after-checkpoint', 'after-primary']) {
     assert.equal(!!fresh.participant('alice').read.completed, point !== 'after-temp-flush');
   });
 }
+
+test('a locked update reads each participant file once and chains to a repaired primary', t => {
+  const {state,file} = setup(t);
+  const original = fs.readFileSync;
+  const damaged = Buffer.from('truncated');
+  for (const repair of [false,true]) {
+    const before = original(file);
+    if (repair) writeFileSync(file,damaged);
+    const reads = [];
+    const watch = t.mock.method(fs,'readFileSync',(name,...args)=>{
+      if (name===file || name===file+'.checkpoint') reads.push(name);
+      return original(name,...args);
+    });
+    syncBuiltinESMExports();
+    try { state.updateParticipant('alice',p=>({...p,repair})); }
+    finally { watch.mock.restore(); syncBuiltinESMExports(); }
+    assert.deepEqual(reads,[file,file+'.checkpoint']);
+    writeFileSync(file,before);
+    assert.equal(state.participant('alice').repair,repair);
+  }
+});
+
+function largeMailbox(t) {
+  const f=setup(t);
+  f.state.updateParticipant('alice',p=>({...p,session:{sid:'editor',run:'first',lastActive:'2000-01-01T00:00:00.000Z'},
+    read:Object.fromEntries(Array.from({length:512},(_,i)=>['m'+i,{sha256:'a'.repeat(64)}]))}));
+  return f;
+}
+
+test('reopened mailboxes reuse a verified pair and keep callers and activity separate', t => {
+  const {state,dir,file}=largeMailbox(t);
+  const view=state.participant('alice',{shared:true});
+  assert.throws(()=>{view.read.m0.sha256='bad';},TypeError);
+  const mutable=state.participant('alice');
+  mutable.read.m0.sha256='bad';
+  const other=new State(dir);
+  const original=fs.readFileSync, reads=[];
+  const watch=t.mock.method(fs,'readFileSync',(name,...args)=>{
+    if(name===file || name===file+'.checkpoint') reads.push(name);
+    return original(name,...args);
+  });
+  syncBuiltinESMExports();
+  try {
+    const at='2001-01-01T00:00:00.000Z';
+    state.writeJson(file+'.activity',{run:'first',at});
+    assert.equal(other.participant('alice',{shared:true}).session.lastActive,at);
+    assert.equal(other.inspectSession('alice').lastActive,view.session.lastActive);
+    other.updateParticipant('alice',p=>{
+      assert.equal(p.read.m0.sha256,'a'.repeat(64));
+      return {...p,session:{...p.session,run:'after'}};
+    });
+    assert.deepEqual(reads,[]);
+    assert.equal(state.inspectSession('alice').run,'after');
+    assert.deepEqual(reads,[file,file+'.checkpoint']);
+  } finally { watch.mock.restore(); syncBuiltinESMExports(); }
+});
+
+test('a checkpoint alone invalidates a warm mailbox before a concurrent read commits', t => {
+  const {state,file}=largeMailbox(t);
+  const before=readFileSync(file);
+  state.updateParticipant('alice',p=>({...p,read:{...p.read,newer:{token:'other'}}}));
+  const saved=readFileSync(file+'.checkpoint');
+  writeAtomic(file,before);
+  writeAtomic(file+'.checkpoint',Buffer.from('broken'));
+  state.participant('alice'); // repair the old pair
+  assert.equal(state.participant('alice',{shared:true}).read.newer,undefined);
+  writeAtomic(file+'.checkpoint',saved);
+  assert.equal(state.participant('alice',{repair:false,shared:true}).read.newer.token,'other');
+  assert.deepEqual(readFileSync(file),before);
+  state.updateParticipant('alice',p=>({...p,read:{...p.read,mine:{token:'mine'}}}));
+  const after=state.participant('alice');
+  assert.equal(after.read.newer.token,'other');
+  assert.equal(after.read.mine.token,'mine');
+});
+
+test('a warm view never hides a replaced primary, a changed registration or a damaged pair', t => {
+  const {state,file}=largeMailbox(t);
+  const p=state.participant('alice',{shared:true});
+  const other={...p,session:{...p.session,run:'other'}};
+  writeAtomic(file,JSON.stringify(other,null,2)+'\n');
+  assert.equal(state.inspectSession('alice').run,'other');
+  assert.deepEqual(state.participant('alice'),other);
+  state.participant('alice',{shared:true});
+  writeAtomic(file,Buffer.alloc(readFileSync(file).length));
+  writeAtomic(file+'.checkpoint',Buffer.alloc(readFileSync(file+'.checkpoint').length));
+  assert.throws(()=>state.participant('alice'),/no valid participant/);
+});
+
+test('a replacement during inspection cannot cache old bytes under the new version', t => {
+  const {state,file}=largeMailbox(t);
+  const original=fs.readFileSync;
+  let replaced=false;
+  const watch=t.mock.method(fs,'readFileSync',(name,...args)=>{
+    const bytes=original(name,...args);
+    if (!replaced && name===file+'.checkpoint') {
+      replaced=true;
+      const other=JSON.parse(original(file));
+      other.session.run='other';
+      writeAtomic(file,JSON.stringify(other,null,2)+'\n');
+    }
+    return bytes;
+  });
+  syncBuiltinESMExports();
+  try {
+    assert.equal(state.inspectSession('alice').run,'first');
+  } finally { watch.mock.restore(); syncBuiltinESMExports(); }
+  assert(replaced);
+  assert.equal(state.inspectSession('alice').run,'other');
+});
 
 test('a legacy primary upgrades without changing its public format', t => {
   const { state, file } = setup(t); unlinkSync(`${file}.checkpoint`);

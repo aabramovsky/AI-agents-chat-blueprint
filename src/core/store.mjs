@@ -7,6 +7,8 @@ import { git, identity } from './git.mjs';
 import { parseMessage, MAX_MESSAGE_BYTES } from './format.mjs';
 import { isReadableId, attachmentDir, ATTACHMENT_NAME_RE } from './ids.mjs';
 import { guardPublication, readBinding } from './identity.mjs';
+import { isIsolatedLocal, localForStore } from './conversation-files.mjs';
+import { State } from './state.mjs';
 
 export const BRANCH = 'refs/heads/main';
 export const MAX_ATTACHMENT_BYTES = 8 * 1024 * 1024;
@@ -41,11 +43,38 @@ function allowedPath(p) {
   return false;
 }
 
+const baselineCache = new Map();
 export class Store {
+  presentAt(commit, ids) {
+    if (!commit || !ids.length) return new Set();
+    if (!/^[0-9a-f]{40,64}$/.test(commit) || ids.some(id=>/[\r\n]/.test(id)))
+      return new Set(this.listMessages(commit).map(m=>m.id));
+    const key = this.gitDir + '|' + commit;
+    const seen = baselineCache.get(key) ?? new Map();
+    const missing = ids.filter(id=>!seen.has(id));
+    if (missing.length) {
+      const input = [commit,...missing.map(id=>commit+':messages/'+id)].join('\n')+'\n';
+      const rows = this.readGit(this.gitDir,['cat-file','--batch-check'],{input}).stdout.split('\n');
+      if (!rows[0].startsWith(commit+' commit ') || rows.length < missing.length+1)
+        throw new StoreError('unavailable participant baseline','corrupt');
+      for (const [i,id] of missing.entries()) {
+        const row = rows[i+1];
+        // A missing lookup echoes the path. Legacy slugs may contain " blob ".
+        if (/^(?:[0-9a-f]{40}|[0-9a-f]{64}) blob [0-9]+$/.test(row)) seen.set(id,true);
+        else if (row===commit+':messages/'+id+' missing') seen.set(id,false);
+        else throw new StoreError('unexpected baseline lookup result','corrupt');
+      }
+      if (baselineCache.size >= 64) baselineCache.delete(baselineCache.keys().next().value);
+      if (seen.size <= 16384) baselineCache.set(key,seen);
+      else baselineCache.delete(key);
+    }
+    return new Set(ids.filter(id=>seen.get(id)));
+  }
   /** signalFile is rewritten after every change of the branch (section 4.5). */
   constructor(gitDir, { signalFile = null, readGit = git } = {}) {
     this.readGit = readGit;
     this.gitDir = path.resolve(gitDir);
+    this.localDir = localForStore(this.gitDir);
     this.signalFile = signalFile;
   }
 
@@ -110,7 +139,7 @@ export class Store {
   #signal(commit) {
     if (!this.signalFile) return;
     try {
-      mkdirSync(path.dirname(this.signalFile), { recursive: true });
+      if (!isIsolatedLocal(this.localDir)) mkdirSync(path.dirname(this.signalFile), { recursive: true });
       const temporary = `${this.signalFile}.${process.pid}.${randomBytes(4).toString('hex')}.tmp`;
       writeFileSync(temporary, `${commit} ${Date.now()}\n`);
       renameSync(temporary, this.signalFile);
@@ -136,8 +165,13 @@ export class Store {
 
   /** Read many blobs in one git process: Map(blobSha -> Buffer). */
   readBlobs(shas) {
-    const unique = [...new Set(shas)];
     const result = new Map();
+    const unique = [];
+    for (const sha of new Set(shas)) {
+      const present = this.wave?.get(sha);
+      if (present) result.set(sha,present);
+      else unique.push(sha);
+    }
     if (!unique.length) return result;
     const out = this.readGit(this.gitDir, ['cat-file', '--batch'], { input: `${unique.join('\n')}\n`, raw: true }).stdout;
     let pos = 0;
@@ -147,16 +181,33 @@ export class Store {
       const [sha, type, size] = out.subarray(pos, nl).toString('utf8').split(' ');
       if (type === 'missing' || size === undefined) { pos = nl + 1; continue; }
       const length = Number(size);
-      result.set(sha, out.subarray(nl + 1, nl + 1 + length));
+      const bytes = out.subarray(nl + 1, nl + 1 + length);
+      result.set(sha, bytes);
+      if (this.wave && length<=64000) {
+        if (this.wave.size>=64) this.wave.delete(this.wave.keys().next().value);
+        this.wave.set(sha,Buffer.from(bytes));
+      }
       pos = nl + 1 + length + 1;
     }
     return result;
   }
 
-  readMessageBytes(id, commit = this.head()) {
-    const entry = commit && this.#blobAt(commit, `messages/${id}`);
-    if (!entry) return null;
-    return this.readBlobs([entry.sha]).get(entry.sha) ?? null;
+  // Resolve the path and read the object in the same Git process. In the
+  // text-only confirmation there is no second path to pin to a separate SHA.
+  readMessageBytes(id, commit = BRANCH) {
+    if (!commit) return null;
+    if (/[\r\n]/.test(id)) {
+      const entry = this.#blobAt(commit,`messages/${id}`);
+      return entry ? this.readBlobs([entry.sha]).get(entry.sha) ?? null : null;
+    }
+    const ref = commit+':messages/'+id;
+    const out = this.readGit(this.gitDir,['cat-file','--batch'],{input:ref+'\n',raw:true}).stdout;
+    const end = out.indexOf(10), header = out.subarray(0,end).toString('utf8');
+    if (header === ref+' missing') return null;
+    const size = /^(?:[0-9a-f]{40}|[0-9a-f]{64}) blob (\d+)$/.exec(header)?.[1];
+    if (end<0 || !size || end+2+Number(size)!==out.length || out.at(-1)!==10)
+      throw new StoreError('invalid message object','corrupt');
+    return out.subarray(end+1,-1);
   }
 
   readAttachment(id, name, commit = this.head()) {
@@ -186,24 +237,59 @@ export class Store {
     return map;
   }
 
-  /** All messages at a commit, parsed, in arrival order. `cache` is an optional Map(blob -> parsed). */
-  load(commit = this.head(), cache = null) {
-    const entries = this.listMessages(commit);
-    const arrival = this.arrival(commit);
-    const missing = entries.filter(e => !cache?.has(e.blob)).map(e => e.blob);
-    const blobs = this.readBlobs(missing);
-    const messages = entries.map(entry => {
-      let parsed = cache?.get(entry.blob);
-      if (!parsed) {
-        const bytes = blobs.get(entry.blob) ?? Buffer.alloc(0);
-        const p = parseMessage(bytes);
-        parsed = { version: p.version, fields: p.fields, firstLine: p.firstLine, diagnostics: p.diagnostics,
-          valid: p.valid, bytes: bytes.length, sha256: sha256(bytes) };
-        cache?.set(entry.blob, parsed);
+  // Only an unbroken single-parent chain of additions preserves arrival
+  // order. Merges, substitutions and rewinds take the canonical rebuild.
+  additions(base, head, offset) {
+    const log = this.readGit(this.gitDir, ['log','--reverse','--topo-order','--no-renames',
+      '--raw','--no-abbrev','--format=%x01%H%x09%P%x09%an%x09%cn%x09%ct',base+'..'+head], {allowFail:true});
+    if (log.status) return null;
+    const entries = [], arrivals = new Map();
+    let cursor = base, current;
+    for (const line of log.stdout.split('\n')) {
+      if (!line) continue;
+      if (line.startsWith('\x01')) {
+        const [commit,parent,author,committer,time,...extra] = line.slice(1).split('\t');
+        if (parent !== cursor || extra.length || !/^\d+$/.test(time)) return null;
+        cursor = commit;
+        current = { commit, author, committer, committedAt:Number(time) };
+        continue;
       }
-      const arrived = arrival.get(entry.id) ?? { order: Number.MAX_SAFE_INTEGER, commit: null, author: null, committer: null, committedAt: 0 };
-      return { id: entry.id, blob: entry.blob, ...parsed, arrival: arrived };
-    });
+      const change = /^:000000 100644 0+ ([0-9a-f]+) A\t(.+)$/.exec(line);
+      if (!current || !change) return null;
+      if (change[2].startsWith('"')) return null; // Git quoted a legacy name.
+      if (!change[2].startsWith('messages/')) continue;
+      const id = change[2].slice(9);
+      if (!isReadableId(id) || arrivals.has(id)) return null;
+      arrivals.set(id,{ order:offset+entries.length, ...current });
+      entries.push({ id, blob:change[1] });
+    }
+    if (cursor !== head) return null;
+    return this.parseEntries(entries,arrivals);
+  }
+
+  load(commit = this.head(), cache = null) {
+    return this.parseEntries(this.listMessages(commit), this.arrival(commit), cache);
+  }
+
+  parseEntries(entries, arrival, cache) {
+    const messages = [];
+    for (let i=0;i<entries.length;i+=64) {
+      const part = entries.slice(i,i+64);
+      const blobs = this.readBlobs(part.filter(e=>!cache?.has(e.blob)).map(e=>e.blob));
+      for (const entry of part) {
+        let parsed = cache?.get(entry.blob);
+        if (!parsed) {
+          const bytes = blobs.get(entry.blob);
+          if (!bytes) throw new StoreError('Missing message blob','corrupt');
+          const p = parseMessage(bytes);
+          parsed = { version:p.version, fields:p.fields, firstLine:p.firstLine, diagnostics:p.diagnostics,
+            valid:p.valid, bytes:bytes.length, bodyChars:p.body.trimEnd().length, sha256:sha256(bytes) };
+          cache?.set(entry.blob,parsed);
+        }
+        const arrived = arrival.get(entry.id) ?? { order:Number.MAX_SAFE_INTEGER, commit:null, author:null, committer:null, committedAt:0 };
+        messages.push({ id:entry.id, blob:entry.blob, ...parsed, arrival:arrived });
+      }
+    }
     messages.sort((a, b) => a.arrival.order - b.arrival.order || (a.id < b.id ? -1 : 1));
     return messages;
   }
@@ -212,7 +298,13 @@ export class Store {
    * Publish one message with its attachments (section 4.2).
    * Returns { commit, duplicate }. Throws StoreError('conflict') when the id exists with other bytes.
    */
-  publish({ id, bytes, attachments = [], author, committer = 'achat', subject, bridgeRevision = null }) {
+  // Serialize only the ref update with binding/participant changes.
+  commitGuard(operation) {
+    const state = new State(this.localDir);
+    return state.withLock(operation);
+  }
+
+  publish({ id, bytes, attachments = [], author, committer = 'achat', subject, bridgeRevision = null, check }) {
     const body = toBuffer(bytes);
     if (!isReadableId(id)) throw new StoreError(`invalid message id: ${id}`, 'invalid');
     if (body.length > MAX_MESSAGE_BYTES) throw new StoreError(`message is larger than ${MAX_MESSAGE_BYTES} bytes`, 'too-large');
@@ -243,7 +335,7 @@ export class Store {
           if (existing === gitBlobId(body, parent.length)) return { commit: parent, duplicate: true };
           throw new StoreError(`message ${id} already exists with different content`, 'conflict');
         }
-        guardPublication(path.dirname(this.gitDir), { id, bytes: body, bridgeRevision });
+        guardPublication(this, { id, bytes: body, bridgeRevision });
         const tag = `${process.pid}-${randomBytes(6).toString('hex')}`;
         const temporaryRef = `refs/achat/tmp/${tag}`;
         const marks = path.join(this.gitDir, `achat-marks.${tag}`);
@@ -253,15 +345,20 @@ export class Store {
           + `data ${message.length}\n`), message, Buffer.from(`\nfrom ${parent}\n`));
         files.forEach((file, i) => chunks.push(Buffer.from(`M 100644 :${i + 1} ${file.treePath}\n`)));
         chunks.push(Buffer.from('\ndone\n'));
+        let movedRef = false;
         try {
           git(this.gitDir, ['fast-import', '--quiet', '--date-format=now', '--done', `--export-marks=${marks}`], { input: Buffer.concat(chunks) });
           const commit = new RegExp(`^:${files.length + 1} ([0-9a-f]+)$`, 'm').exec(readFileSync(marks, 'utf8'))?.[1];
           if (!commit) throw new StoreError('fast-import did not report the new commit', 'internal');
-          const moved = git(this.gitDir, ['update-ref', '--stdin'],
-            { input: `update ${BRANCH} ${commit} ${parent}\ndelete ${temporaryRef}\n`, allowFail: true });
-          if (moved.status === 0) { this.#signal(commit); return { commit, duplicate: false }; }
-          git(this.gitDir, ['update-ref', '-d', temporaryRef], { allowFail: true });
+          const moved = this.commitGuard(() => {
+            guardPublication(this, {id,bytes:body,bridgeRevision});
+            check?.();
+            return git(this.gitDir, ['update-ref','--stdin'],
+              {input:`update ${BRANCH} ${commit} ${parent}\ndelete ${temporaryRef}\n`,allowFail:true,timeoutMs:3000});
+          });
+          if (moved.status === 0) { movedRef = true; this.#signal(commit); return { commit, duplicate: false }; }
         } finally {
+          if (!movedRef) git(this.gitDir,['update-ref','-d',temporaryRef],{allowFail:true});
           rmSync(marks, { force: true });
         }
       }
@@ -326,7 +423,7 @@ export class Store {
   integrate(remoteCommit, { committer = 'achat-sync' } = {}) {
     for (let attempt = 0; attempt < MAX_PUBLISH_ATTEMPTS; attempt++) {
       const local = this.head();
-      if (readBinding(path.dirname(this.gitDir))) throw new StoreError('Git integrate is disabled for a linked conversation', 'bridge-conflict');
+      if (readBinding(this)) throw new StoreError('Git integrate is disabled for a linked conversation', 'bridge-conflict');
       if (!local) throw new StoreError('the store has no history: run init', 'empty');
       if (remoteCommit === local || this.isAncestor(remoteCommit, local)) return { state: 'uptodate', received: [], reason: null, head: local };
       const forward = this.isAncestor(local, remoteCommit);
@@ -350,7 +447,10 @@ export class Store {
       const next = forward ? remoteCommit
         : git(this.gitDir, ['commit-tree', candidate, '-p', local, '-p', remoteCommit, '-m', 'sync: merge remote history'],
           { env: identity(committer) }).stdout.trim();
-      const moved = git(this.gitDir, ['update-ref', BRANCH, next, local], { allowFail: true });
+      const moved = this.commitGuard(() => {
+        if (readBinding(this)) throw new StoreError('Git integration disabled after linking','bridge-conflict');
+        return git(this.gitDir, ['update-ref',BRANCH,next,local],{allowFail:true,timeoutMs:3000});
+      });
       if (moved.status === 0) { this.#signal(next); return { state: forward ? 'forwarded' : 'merged', received: check.added, reason: null, head: next }; }
     }
     throw new StoreError('could not move the branch: too many concurrent writers', 'busy');

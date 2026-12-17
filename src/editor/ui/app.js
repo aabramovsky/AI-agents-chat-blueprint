@@ -11,7 +11,7 @@ import { revealInDesktop, readClipboardInDesktop, filePathsInDesktop, pickFolder
 import { AttachmentDrafts, attachmentCaption, previewUrl, setAttachmentKey } from "./attachments.js";
 import { canonicalPermission, permissionOptions } from "./permission-modes.js";
 import { DEFAULT_APPEARANCE, COLOR_PRESETS, FONT_OPTIONS, FONT_MIN, FONT_MAX, normalizeAppearance, appearanceColors, contrast, applyAppearance } from "./appearance.js";
-import { createSidebar } from "./sidebar.js";
+import { createSidebar, createSidebarReorder, orderedById, orderedProjectChats } from "./sidebar.js";
 import { createLimits, displayCost } from "./limits.js";
 import { createComposerResize } from "./composer-resize.js";
 import { t, tNodes, tStored, currentLanguage, setLanguage, loadCatalogs, localizeStatic, formatDateTime, formatCount } from "./i18n.js";
@@ -27,6 +27,9 @@ const icons = {
   plus: '<path d="M12 5v14M5 12h14"/>',
   collapseAll: '<path d="m6 4 6 6 6-6M6 20l6-6 6 6"/>',
   expandAll: '<path d="m6 9 6-6 6 6M6 15l6 6 6-6"/>',
+  chevronDown: '<path d="m5 9 7 7 7-7"/>',
+  chevronLeft: '<path d="m15 5-7 7 7 7"/>',
+  chevronRight: '<path d="m9 5 7 7-7 7"/>',
   arrow: '<path d="M12 19V5m-6 6 6-6 6 6"/>',
   settings:
     '<path d="M4 7h16M4 17h16"/><circle cx="9" cy="7" r="3"/><circle cx="15" cy="17" r="3"/>',
@@ -142,6 +145,7 @@ const sidebar = createSidebar({
     ? t("ui.sidebar.saveFailed", { message: error.message }) : t("ui.sidebar.saveUnknown"), true),
 });
 const composerResize = createComposerResize({ main: $("#main"), label: t });
+const sidebarReorder = createSidebarReorder($("#project-list"), saveSidebarOrder, renderSidebar, t);
 const drafts = new Map();
 const draftKey = (chatId, agent) => [chatId, agent?.id, agent?.generation].filter(Boolean).join('/');
 const sending = new Set();
@@ -166,55 +170,96 @@ function attachmentCard(file, chatId, agentId, remove) {
 }
 
 const optionLabel = option => option.labelKey ? t(option.labelKey, {}, option.label) : option.label;
+// Stable short names across window languages. Show the localized expansion in the picker.
+const permissionDetails = {
+  "permissions.full": ["FA", "ui.permissions.fullHint"],
+  "permissions.edits": ["AAE", "ui.permissions.editsHint"],
+  "permissions.claude.manual": ["M", "ui.permissions.manualHint"],
+  "permissions.claude.auto": ["A", "ui.permissions.autoHint"],
+  "permissions.claude.plan": ["P", "ui.permissions.planHint"],
+  "permissions.codex.ask": ["S", "ui.permissions.strictHint"],
+  "permissions.codex.manual": ["SA", "ui.permissions.sandboxAskHint"],
+  "permissions.codex.auto": ["SAA", "ui.permissions.sandboxAutoHint"],
+  "permissions.opencode.ask": ["CA", "ui.permissions.confirmHint"],
+  "permissions.fake.ask": ["AFP", "ui.permissions.askHint"],
+};
+
 function permissionControl(c, a) {
   const key = `${c.id}/${a.id}`;
   const live = ["idle", "busy", "waiting-approval"].includes(a.state);
   const p = a.permissionState || {};
   const selected = canonicalPermission(a.provider, a.permissions);
-  const options = a.permissionOptions || permissionOptions(a.provider);
-  const label = mode => optionLabel(options.find(option => option.value === mode) ?? {}) || (mode === "custom" ? t("ui.permissions.custom") : mode || t("ui.permissions.unconfirmed"));
-  const displayed = live ? p.pending || p.effective || selected : selected;
+  const options = a.permissionOptions || permissionOptions(a.provider, p.unavailable);
+  const option = mode => options.find(item => item.value === mode);
+  const label = mode => optionLabel(option(mode) ?? {}) || (mode === "custom" ? t("ui.permissions.custom") : mode || t("ui.permissions.unconfirmed"));
+  const details = mode => permissionDetails[option(mode)?.labelKey];
+  const short = mode => details(mode)?.[0] ?? (mode === "custom" ? "PS" : "?");
+  const hint = mode => details(mode) ? t(details(mode)[1]) : t("ui.permissions.otherHint");
+  const current = live ? p.effective : selected;
+  const pending = live && p.pending;
   const changing = a.permissionChanging || permissionRequests.has(key);
-  const select = el("select", {
-    id: "agent-permissions", "aria-label": t("ui.permissions.selectLabel", { name: agentName(a) }),
+  const mismatch = !changing && live && current && !pending && selected !== current;
+  const status = changing ? t("ui.permissions.applying")
+    : !live ? t("ui.permissions.nextStart", { mode: label(selected) })
+    : pending ? t("ui.permissions.pending", { mode: label(current), next: label(pending) })
+    : !current ? t("ui.permissions.waiting", { requested: label(selected) })
+    : mismatch ? t("ui.permissions.mismatch", { effective: label(current), requested: label(selected) })
+    : t("ui.permissions.reported", { mode: label(current) });
+  const summary = [status, mismatch && option(selected)?.reason].filter(Boolean).join(" ");
+  const title = [summary, t("ui.permissions.purpose"), current && hint(current)].filter(Boolean).join("\n\n");
+  const trigger = el("button", {
+    id: "agent-permissions", type: "button", class: "button small permissions-trigger", title,
+    "aria-haspopup": "dialog", "aria-label": `${t("ui.permissions.selectLabel", { name: agentName(a) })}. ${title}`,
     disabled: Boolean(c.storageFault || a.modelSettings?.blocking) || changing || ["starting", "stopping"].includes(c.state) || a.state === "starting",
-    onchange: async event => {
-      const permissions = event.target.value;
+    onclick: editPermissions,
+  }, `${t("ui.permissions.label")}: ${short(current)}`, pending ? ` → ${short(pending)}` : null,
+  mismatch ? el("span", { class: "permission-warning", "aria-hidden": "true" }, "!") : null, icon("chevronDown"));
+  return el("div", { class: "permissions-bar agent-runtime" }, trigger, modelControls(c, a, live),
+    ["busy", "running"].includes(a.state) ? button(t("ui.agent.interrupt"),
+      () => act(`/api/chats/${c.id}/agents/${a.id}/interrupt`), "small quiet", "stop") : null);
+
+  function editPermissions() {
+    const initial = pending || current || selected;
+    const choices = el("fieldset", { class: "permission-choices", role: "radiogroup", "aria-label": t("ui.permissions.label") },
+      options.filter(item => !item.legacy || [selected, initial].includes(item.value)).map(item =>
+        el("label", { class: "permission-choice" },
+          el("input", { type: "radio", name: "permissions", value: item.value,
+            checked: item.value === initial, disabled: item.disabled, autofocus: item.value === initial && !item.disabled ? "" : null }),
+          el("span", {}, el("strong", {}, short(item.value), " · ", optionLabel(item), item.disabled ? t("ui.permissions.unavailableSuffix") : ""),
+            el("small", {}, hint(item.value)),
+            item.disabled && el("small", { class: "permission-reason" }, item.reason || t("ui.permissions.unavailable"))))));
+    const body = el("div", { class: "permissions-form" },
+      el("p", { class: "permission-status", role: "status" }, status), choices);
+    const chosen = () => choices.querySelector("input:checked:enabled")?.value;
+    const d = dialog(t("ui.permissions.label"), `${agentName(a)} · ${a.provider}`, body, async () => {
+      const permissions = chosen();
+      if (!permissions || permissions === initial) return;
+      const latest = state.chats.find(chat => chat.id === c.id)?.agents.find(agent => agent.id === a.id);
+      if (!latest || latest.generation !== a.generation || latest.provider !== a.provider)
+        throw new Error(t("ui.permissions.agentChanged"));
+      choices.disabled = true;
       permissionRequests.add(key);
-      event.target.disabled = true;
       try { await api(`/api/chats/${c.id}/agents/${a.id}/permissions`, "POST", { permissions }); }
-      catch (error) { showToast(error.message, true); }
-      finally { permissionRequests.delete(key); await refresh(); }
-    },
-  }, options.filter(option => !option.legacy || [selected, displayed].includes(option.value)).map(option =>
-    el("option", { value: option.value, disabled: option.disabled, title: option.reason || "" }, optionLabel(option), option.disabled ? t("ui.permissions.unavailableSuffix") : "")));
-  if (!options.some(option => option.value === displayed)) select.append(el("option", { value: displayed, disabled: true }, label(displayed)));
-  select.value = displayed;
-  const status = changing ? t("ui.permissions.applying") : !live ? t("ui.permissions.nextStart")
-    : p.pending ? t("ui.permissions.pending", { mode: label(p.effective) })
-    : !p.effective ? t("ui.permissions.waiting")
-    : selected !== p.effective ? t("ui.permissions.mismatch", { effective: label(p.effective), requested: label(selected) })
-    : t("ui.permissions.reported", { mode: label(p.effective) });
-  const unavailable = options.filter(option => option.disabled).map(option => `${optionLabel(option)}: ${option.reason}`).join("\n");
-  return el("div", { class: "permissions-bar" },
-    el("label", { for: "agent-permissions" }, t("ui.permissions.label"), select),
-    el("span", { class: "permission-status", role: "status", title: unavailable || status }, status),
-    el("div", { class: "agent-runtime" },
-      modelControls(c, a, live),
-      ["busy", "running"].includes(a.state) ? button(t("ui.agent.interrupt"),
-        () => act(`/api/chats/${c.id}/agents/${a.id}/interrupt`), "small quiet", "stop") : null),
-    unavailable ? el("details", { class: "permission-unavailable" }, el("summary", {}, t("ui.permissions.unavailable")), el("span", {}, unavailable)) : null);
+      finally {
+        permissionRequests.delete(key);
+        choices.disabled = false;
+        await refresh();
+      }
+    }, t("ui.common.apply"), "", { refreshAfterSave: false });
+    const apply = d.querySelector(".dialog-footer .primary");
+    apply.disabled = true;
+    choices.onchange = () => { apply.disabled = !chosen() || chosen() === initial; };
+  }
 }
 function modelControls(chat, agent, live) {
   const settings = agent.modelSettings ?? {};
   const model = live ? settings.observed || settings.accepted?.model || agent.session?.model || agent.model : agent.model;
   const effort = live ? (settings.accepted ?? settings.startedWith ?? agent).effort : agent.effort;
   const disabled = Boolean(chat.storageFault) || ["starting", "stopping"].includes(chat.state) || agent.state === "starting";
-  const label = t("ui.modelSettings.title");
-  const edit = (value, css, fieldName) => el("button", {
-    type: "button", class: `button quiet small ${css}`, disabled,
-    "aria-label": `${label} · ${fieldName} · ${value}`, title: value, onclick: () => editModelSettings(chat, agent, live),
-  }, value);
+  const modelText = model || t("ui.agent.defaultModel");
+  const effortText = effort || (live && settings.forcedEffort
+    ? t("ui.modelSettings.forced", { effort: settings.forcedEffort }) : t("ui.modelSettings.inherit"));
+  const label = `${t("ui.modelSettings.title")} · ${modelText} · ${t("ui.agent.effort")} · ${effortText}`;
   const labels = { waiting: "ui.modelSettings.waiting", applying: "ui.modelSettings.applying",
     accepted: "ui.modelSettings.accepted", failed: "ui.modelSettings.failed",
     unknown: "ui.modelSettings.unknown", "next-start": "ui.modelSettings.nextStart" };
@@ -222,9 +267,10 @@ function modelControls(chat, agent, live) {
   const selected = live && (settings.blocking || settings.status === "next-start");
   const acceptedModel = settings.accepted?.model;
   return el("div", { class: "model-settings-controls" },
-    edit(model || t("ui.agent.defaultModel"), "model-name", t("ui.modelSettings.model")),
-    edit(effort || (live && settings.forcedEffort ? t("ui.modelSettings.forced", { effort: settings.forcedEffort }) : t("ui.modelSettings.inherit")),
-      "model-effort", t("ui.agent.effort")),
+    el("button", {
+      type: "button", class: "button small model-settings-trigger", disabled,
+      "aria-haspopup": "dialog", "aria-label": label, title: label, onclick: () => editModelSettings(chat, agent, live),
+    }, el("span", { class: "model-name" }, modelText), el("span", { class: "model-effort" }, effortText), icon("chevronDown")),
     tokenControl(chat, agent),
     contextControl(chat, agent),
     status ? el("span", { class: "model-settings-status", role: "status", title: settings.error || status },
@@ -570,7 +616,7 @@ function messageText(text, context, markdown) {
     const activate = async (event) => {
       event.preventDefault();
       if (opening || (event.type === "auxclick" && event.button !== 1)) return;
-      if (!web) return showFileLink(part, context);
+      if (!web) return showFileLink(part, context, control.querySelector("img"));
       opening = true;
       try { await api("/api/links/open", "POST", { target: part.target, action: "browser" }); }
       catch (error) { showToast(error.message, true); }
@@ -583,6 +629,11 @@ function messageText(text, context, markdown) {
       onclick: activate,
     }, icon(web ? "external" : "folder"), part.label,
     web && part.label !== part.target ? el("span", { class: "link-host" }, ` (${new URL(part.target).host})`) : null);
+    if (part.image && !web && context?.chatId && context.agentId) {
+      const preview = el("chat-image", {}, control);
+      preview.request = { chatId: context.chatId, agentId: context.agentId, target: part.target };
+      return preview;
+    }
     if (!web) return control;
     return el("span", { class: "web-link-group" }, control,
       el("button", { type: "button", class: "copy-link", title: t("ui.link.copyWeb"), "aria-label": t("ui.link.copyAddress", { target: part.target }), onclick: async () => {
@@ -594,7 +645,7 @@ function messageText(text, context, markdown) {
   return parseLinks(text).map(part => part.type === "text" ? part.text : renderLink(part));
 }
 
-async function showFileLink(part, context) {
+async function showFileLink(part, context, preview) {
   const d = el("dialog", { class: "file-link-dialog", "aria-label": t("ui.link.fileOrFolder") });
   const content = el("div", { class: "dialog-body" }, el("p", {}, t("ui.link.checking")));
   const actions = el("div", { class: "dialog-footer" });
@@ -616,6 +667,7 @@ async function showFileLink(part, context) {
       catch { showToast(t("ui.link.copyManually"), true); }
     }, "", "copy");
     content.replaceChildren(pathField(t("ui.link.fullPath"), link.path));
+    if (preview) content.prepend(preview.cloneNode());
     if (link.requiresNetworkCheck) {
       content.append(el("p", { class: "help" }, t("ui.link.networkHost", { host: link.networkHost })));
       const check = button(t("ui.link.checkNetwork"), async () => {
@@ -677,14 +729,24 @@ function chatStatus(c) {
         ? "idle"
         : "draft";
 }
+let issuedStateRead = 0, appliedStateRead = 0;
 async function readState() {
+  const id = ++issuedStateRead;
   const reading = sidebar.beginRead();
   const snapshot = await api("/api/state");
   sidebar.adopt(reading, snapshot);
-  return snapshot;
+  return { id, snapshot };
+}
+// Compare against a snapshot actually used by this window. A failed later request
+// must not discard a valid response still in flight.
+function applyState({ id, snapshot }) {
+  if (id <= appliedStateRead) return false;
+  appliedStateRead = id;
+  state = snapshot;
+  return true;
 }
 async function refresh() {
-  state = await readState();
+  if (!applyState(await readState())) return;
   if (setLanguage(state.language ?? currentLanguage())) localizeChrome();
   state.projects ??= [];
   state.chats ??= [];
@@ -747,7 +809,30 @@ async function changeLanguage(language) {
 for (const control of document.querySelectorAll(".language-switch [data-language]"))
   control.onclick = () => changeLanguage(control.dataset.language);
 function projectChats(p) {
-  return state.chats.filter(c => c.projectId === p.id && (!c.control || c.controlConnected));
+  return orderedProjectChats(p, state.chats).filter(c => !c.control || c.controlConnected);
+}
+async function saveSidebarOrder(projectId, previous, order) {
+  const submitted = state;
+  const route = projectId === null ? "/api/projects" : `/api/projects/${encodeURIComponent(projectId)}/chats`;
+  try {
+    await api(route, "PATCH", { previous, order });
+  } catch (error) {
+    showToast(error.message, true);
+    await refresh().catch(() => {});
+    return;
+  }
+  // An intervening snapshot could be from before this save or after another window's edit.
+  if (state !== submitted || issuedStateRead > appliedStateRead) {
+    await refresh().catch(error => showToast(error.message, true));
+    return;
+  }
+  if (projectId === null) {
+    state.projects = orderedById(state.projects, order);
+    return;
+  }
+  const project = state.projects.find(p => p.id === projectId);
+  if (project) project.chatOrder = order;
+  if (selectedProject === projectId && !chat()) renderMain();
 }
 // The service group is shown by its kind in the window's language; its stored name and an owner's project
 // with the same name stay as written.
@@ -786,10 +871,13 @@ function sidebarLine(kind, item, row, protectedRow) {
 }
 function renderSidebar() {
   renderRemovals();
+  if (sidebarReorder.deferRedraw()) return;
   const list = $("#project-list");
+  const scrollTop = list.scrollTop;
   list.replaceChildren();
   const projects = state.projects.filter(p => p.kind !== 'control' || projectChats(p).length)
     .sort((a, b) => Number(b.kind === 'control') - Number(a.kind === 'control'));
+  const canReorderProjects = projects.filter(p => p.kind !== 'control').length > 1;
   if (!projects.length)
     list.append(
       el(
@@ -819,7 +907,8 @@ function renderSidebar() {
             event.preventDefault();
             foldProject(event.currentTarget, event.key === "ArrowLeft");
           },
-          title: [...p.paths, t("ui.sidebar.toggleProject")].join("\n"),
+          title: [...p.paths, t("ui.sidebar.toggleProject"),
+            ...(!isControl && canReorderProjects ? [t("ui.sidebar.dragProject")] : [])].join("\n"),
         },
         icon(isControl ? "settings" : "folder"),
         el("span", {}, projectTitle(p)),
@@ -831,6 +920,7 @@ function renderSidebar() {
           {
             type: "button",
             class: `chat-row${c.id === selectedChat ? " active" : ""}`,
+            "data-chat-id": isControl || c.control || c.removing || p.removing ? null : c.id,
             onclick: () => openChat(c.id),
           },
           dot(chatStatus(c)),
@@ -851,6 +941,7 @@ function renderSidebar() {
       );
     list.append(group);
   }
+  list.scrollTop = scrollTop;
   $("#environment-dot").className =
     `status-dot ${state.providers.some((x) => x.available) ? "available" : ""}`;
 }
@@ -869,8 +960,30 @@ function topbar(parts, actions = []) {
     el("div", { class: "topbar-actions" }, limits.control(), actions),
   );
 }
-// Keep native form controls mounted through SSE refreshes: selection popups and
-// the browser's textarea undo stack belong to the existing DOM nodes.
+// Keep the hover target mounted so streamed updates don't restart the delay.
+function taskPicker(marker) {
+  let timer;
+  const hide = () => {
+    clearTimeout(timer);
+    timer = undefined;
+    picker.classList.remove("show-help");
+  };
+  const picker = el("div", {
+    class: "task-picker",
+    onpointerenter: event => {
+      if (event.pointerType === "touch") return;
+      hide();
+      timer = setTimeout(() => {
+        if (picker.isConnected && picker.matches(":hover") && !document.querySelector("dialog[open]"))
+          picker.classList.add("show-help");
+      }, 3000);
+    },
+    onpointerleave: hide, onpointerdown: hide, onpointercancel: hide, onclick: hide,
+    onkeydown: event => { if (event.key === "Escape") hide(); },
+  }, marker && marker.bar);
+  return picker;
+}
+// Keep button focus and the textarea's undo stack through SSE refreshes.
 function retainComposer(main, next) {
   const oldSession = main.querySelector('.session'), newSession = next.querySelector('.session');
   const oldArea = oldSession?.querySelector('.composer-area'), newArea = newSession?.querySelector('.composer-area');
@@ -883,18 +996,17 @@ function retainComposer(main, next) {
   copyAttribute(newInput, oldInput, 'aria-label');
   if (oldInput.value !== newInput.value) oldInput.value = newInput.value;
   newArea.bindInput(oldInput);
+  const oldPicker = oldArea.querySelector('.task-picker');
+  if (oldPicker) oldPicker.replaceChildren(...newArea.querySelector('.task-picker').childNodes);
   const oldBar = oldArea.querySelector('.permissions-bar'), newBar = newArea.querySelector('.permissions-bar');
-  const oldSelect = oldBar.querySelector('select'), newSelect = newBar.querySelector('select');
-  oldBar.querySelector('label').firstChild.textContent = newBar.querySelector('label').firstChild.textContent;
-  copyAttribute(newSelect, oldSelect, 'aria-label');
-  oldSelect.disabled = newSelect.disabled;
-  oldSelect.onchange = newSelect.onchange;
-  if (document.activeElement !== oldSelect) {
-    const selectedValue = newSelect.value;
-    oldSelect.replaceChildren(...newSelect.childNodes); oldSelect.value = selectedValue;
-  } else oldSelect.onblur = () => { oldSelect.onblur = null; refresh().catch(() => {}); };
-  for (const child of [...oldBar.children]) if (child.tagName !== 'LABEL') child.remove();
-  for (const child of [...newBar.children]) if (child.tagName !== 'LABEL') oldBar.append(child);
+  const oldTrigger = oldBar.querySelector('#agent-permissions'), newTrigger = newBar.querySelector('#agent-permissions');
+  copyAttribute(newTrigger, oldTrigger, 'aria-label');
+  oldTrigger.title = newTrigger.title;
+  oldTrigger.disabled = newTrigger.disabled;
+  oldTrigger.onclick = newTrigger.onclick;
+  oldTrigger.replaceChildren(...newTrigger.childNodes);
+  for (const child of [...oldBar.children]) if (child !== oldTrigger) child.remove();
+  for (const child of [...newBar.children]) if (child !== newTrigger) oldBar.append(child);
   const oldForm = oldArea.querySelector('.composer'), newForm = newArea.querySelector('.composer');
   for (const child of [...oldForm.children]) if (child !== oldInput) child.remove();
   for (const child of [...newForm.children]) {
@@ -919,6 +1031,8 @@ function copyAttribute(from, to, name) {
 }
 function renderMain() {
   const main = $("#main");
+  const tabs = main.querySelector(".agent-tabs");
+  const tabPosition = tabs && { ...tabs.dataset, left: tabs.scrollTarget ?? tabs.scrollLeft };
   const expanded = new Set(
     [...main.querySelectorAll("details[open][data-item]")].map(
       (node) => node.dataset.item,
@@ -956,6 +1070,7 @@ function renderMain() {
   const key = chat() ? draftKey(selectedChat, currentAgent()) : '';
   if (!key || main.dataset.composerKey !== key || !retainComposer(main, next)) main.replaceChildren(...next.childNodes);
   main.dataset.composerKey = key;
+  mountAgentTabs(main, tabPosition, focus);
   composerResize.mount();
   for (const node of main.querySelectorAll("details[data-item]"))
     if (expanded.has(node.dataset.item)) node.open = true;
@@ -1122,6 +1237,70 @@ function renderProject(main) {
     );
   main.append(page);
 }
+let tabResize;
+function mountAgentTabs(main, previous, focus) {
+  tabResize?.disconnect();
+  tabResize = null;
+  const list = main.querySelector(".agent-tabs");
+  if (!list) return;
+  const strip = list.parentElement;
+  function arrow(direction, label, glyph) {
+    const control = button("", () => {
+      const bounds = list.getBoundingClientRect();
+      const edge = direction < 0 ? "left" : "right";
+      const tabs = [...list.children];
+      if (direction < 0) tabs.reverse();
+      // Bring the first clipped tab fully into view, even with uneven name widths.
+      let distance = list.clientWidth;
+      for (const tab of tabs) {
+        const delta = direction * (tab.getBoundingClientRect()[edge] - bounds[edge]);
+        if (delta > 1) { distance = Math.min(delta, distance); break; }
+      }
+      // A state refresh can rebuild the row before the animation finishes.
+      list.scrollTarget = list.scrollLeft + direction * distance;
+      list.scrollTo({
+        left: list.scrollTarget,
+        behavior: matchMedia("(prefers-reduced-motion: reduce)").matches ? "instant" : "smooth",
+      });
+    }, "icon-button agent-tab-scroll", glyph);
+    control.title = label;
+    control.setAttribute("aria-label", label);
+    control.dataset.direction = String(direction);
+    return control;
+  }
+  const left = arrow(-1, t("ui.chat.scrollTabsLeft"), "chevronLeft");
+  const right = arrow(1, t("ui.chat.scrollTabsRight"), "chevronRight");
+  list.before(left);
+  list.after(right);
+  const active = list.querySelector(".active");
+  function updateArrows() {
+    left.disabled = list.scrollLeft < 1;
+    right.disabled = list.scrollWidth - list.clientWidth - list.scrollLeft < 1;
+  }
+  const sameChat = previous?.chat === list.dataset.chat;
+  let width;
+  function layout() {
+    // Measure against the whole strip, including the space occupied by both arrows.
+    strip.classList.toggle("overflowing", list.scrollWidth > strip.clientWidth);
+    const firstLayout = width === undefined;
+    const revealActive = firstLayout ? !sameChat || previous.agent !== list.dataset.agent : width !== list.clientWidth;
+    if (firstLayout && sameChat) list.scrollLeft = previous.left;
+    if (revealActive) {
+      const bounds = list.getBoundingClientRect(), tab = active.getBoundingClientRect();
+      if (tab.left < bounds.left || tab.width > bounds.width) list.scrollLeft += tab.left - bounds.left;
+      else if (tab.right > bounds.right) list.scrollLeft += tab.right - bounds.right;
+    }
+    width = list.clientWidth;
+    updateArrows();
+  }
+  list.onscroll = updateArrows;
+  list.onscrollend = () => { delete list.scrollTarget; };
+  layout();
+  if (sameChat && focus?.classList.contains("agent-tab-scroll"))
+    (focus.dataset.direction === "-1" ? left : right).focus({ preventScroll: true });
+  tabResize = new ResizeObserver(layout);
+  tabResize.observe(strip.parentElement);
+}
 function renderChat(main) {
   const c = chat(),
     p = project(),
@@ -1169,10 +1348,13 @@ function renderChat(main) {
   );
   const tabRow = el("div", { class: "agent-tabs-row" });
   main.append(tabRow);
-  tabRow.append(
+  const strip = el("div", { class: "agent-tab-strip" });
+  tabRow.append(strip);
+  strip.append(
     el(
       "div",
-      { class: "agent-tabs", role: "tablist", "aria-label": t("ui.chat.agentTabs") },
+      { class: "agent-tabs", role: "tablist", "aria-label": t("ui.chat.agentTabs"),
+        "data-chat": c.id, "data-agent": a.id },
       agents(c).map((x) =>
         el(
           "button",
@@ -1192,7 +1374,7 @@ function renderChat(main) {
           el(
             "span",
             {},
-            el("strong", {}, agentName(x)),
+            el("strong", { title: agentName(x) }, agentName(x)),
             el(
               "small",
               {},
@@ -1376,13 +1558,13 @@ function renderChat(main) {
     "div",
     { class: "composer-area" },
     el("div", { class: "composer-resize", role: "separator", "aria-orientation": "horizontal", "aria-controls": "message-input", tabindex: 0 }),
-    permissionControl(c, a),
+    el("div", { class: "composer-tools" }, taskPicker(marker), permissionControl(c, a)),
     el(
       "div",
       { class: "composer" },
       attachmentList,
       textarea,
-      marker && marker.bar,
+      marker && marker.feedback,
       el(
         "div",
         { class: "composer-footer" },
@@ -1455,6 +1637,15 @@ function openDelivery(c) {
   let timer, busy = false, previous = null;
   const reasons = {
     due: t("ui.delivery.due"), busy: t("ui.delivery.busy"), offered: t("ui.delivery.offered"),
+    markPending: t("ui.delivery.markPending"),
+    refusalPending: t("ui.delivery.refusalPending"),
+    mailboxDamaged: t("ui.delivery.mailboxDamaged"),
+    pickupFailed: t("ui.delivery.pickupFailed"),
+    formatFailed: t("ui.delivery.formatFailed"),
+    providerPending: t("ui.delivery.providerPending"),
+    unknown: t("ui.delivery.unknown"),
+    rejected: t("ui.delivery.rejected"),
+    retryWaiting: t("ui.delivery.retryWaiting"),
     stopped: t("ui.delivery.stopped"),
     external: t("ui.delivery.external"),
     superseded: t("ui.delivery.superseded"), withdrawn: t("ui.delivery.withdrawn"), "before-join": t("ui.delivery.beforeJoin"),
@@ -1480,9 +1671,16 @@ function openDelivery(c) {
     d.remove();
   }, { once: true });
   d.showModal();
-  deliveryRefresh = () => {
+  deliveryRefresh = chatId => {
+    if (chatId && chatId !== c.id) return;
     if (!busy) { clearTimeout(timer); timer = setTimeout(update, 300); }
   };
+
+  async function retry(request) {
+    try { await api('/api/chats/'+encodeURIComponent(c.id)+'/delivery','POST',request); }
+    catch (error) { showToast(error.message,true); }
+    await update();
+  }
 
   async function update() {
     if (busy || !d.open) return;
@@ -1503,6 +1701,11 @@ function openDelivery(c) {
           if (own?.defaultName === true) names.set(person.id, agentName(own));
           else if (person.name) names.set(person.id, person.name);
         }
+        const failures = (data.pickupFailures ?? []).map(failure =>
+          el("div", { class: "form-error delivery-paused" },
+            el("span", { role: "alert" },
+              t("notices.delivery.offerWrite", { agent: nameOf(failure.agentId), code: failure.code })),
+            button(t("ui.delivery.resume"), () => retry(failure.retry), "small", "refresh")));
         const cards = [...data.messages].reverse().map((message) => {
           const types = { question: t("ui.delivery.type.question"), answer: t("ui.delivery.type.answer"), note: t("ui.delivery.type.note"), status: t("ui.delivery.type.status"), "review-request": t("ui.delivery.type.reviewRequest"), review: t("ui.delivery.type.review"), summary: t("ui.delivery.type.summary") };
           return el("article", { class: "delivery-message" },
@@ -1515,7 +1718,13 @@ function openDelivery(c) {
               message.recipients.map((recipient) => el("span", {
                 class: `delivery-recipient ${["received", "skipped"].includes(recipient.status) ? recipient.status : "pending"}`,
                 title: recipient.at ? formatDateTime(recipient.at) : "",
-              }, `${nameOf(recipient.id)} · ${reasons[recipient.reason] || (recipient.status === "received" ? t("ui.delivery.inline") : recipient.status === "skipped" ? t("ui.delivery.skipped") : t("ui.delivery.due"))}`)),
+              }, `${nameOf(recipient.id)} · ${reasons[recipient.reason] || (recipient.status === "received" ? t("ui.delivery.inline") : recipient.status === "skipped" ? t("ui.delivery.skipped") : t("ui.delivery.due"))}`,
+              recipient.inputId ? el("code",{},recipient.inputId) : null,
+              recipient.lookupPending ? el("span",{},t("ui.delivery.lookupPending")) : null,
+              recipient.waiting ? el("span",{},t("ui.delivery.waiting")) :
+                recipient.reason === "unknown" && !recipient.lookupPending ? el("span",{},t("ui.delivery.verify")) : null,
+              recipient.retry ? button(recipient.retry.check ? t('ui.delivery.check') : t('ui.delivery.retry'),
+                () => retry(recipient.retry), 'small quiet') : null)),
             ),
             el("div", { class: "delivery-text" }, messageText(message.text, { chatId: c.id, agentId: message.from }, true)),
             message.truncated ? el("p", { class: "help" }, t("ui.delivery.truncated")) : null,
@@ -1528,7 +1737,7 @@ function openDelivery(c) {
             ),
           );
         });
-        list.replaceChildren(...(cards.length ? cards : [el("p", { class: "help" }, t("ui.delivery.empty"))]));
+        list.replaceChildren(...failures, ...(cards.length ? cards : [el("p", { class: "help" }, t("ui.delivery.empty"))]));
         list.scrollTop = top;
       }
       status.textContent = t("ui.delivery.shown", { shown: data.messages.length, total: data.total });
@@ -1541,7 +1750,7 @@ function openDelivery(c) {
     } finally {
       busy = false;
       refreshButton.disabled = false;
-      if (d.open) timer = setTimeout(update, 10000);
+      if (d.open) timer = setTimeout(update, 30000);
     }
   }
   update();
@@ -2129,7 +2338,7 @@ async function openInvitation(c) {
   const list = el("div", { class: "guest-list", "aria-live": "polite" });
   const labels = { off: t("ui.invite.subscription.off"), manual: t("ui.invite.subscription.manual"), "external-wait": t("ui.invite.subscription.externalWait"), watching: t("ui.invite.subscription.watching") };
   async function reload() {
-    const { guests } = await api(`/api/chats/${c.id}/external`);
+    const { guests } = await api(`/api/chats/${c.id}/external?unread=0`);
     list.replaceChildren(el("h3", {}, t("ui.invite.guests")));
     if (!guests.length) list.append(el("p", {}, t("ui.invite.noGuests")));
     for (const guest of guests) {
@@ -2580,14 +2789,16 @@ function editChat(c, projectId = selectedProject, copy, addOnly = false) {
         if (folderButton) { error.field = folderButton; throw error; }
         if (!addOnly) throw error;
         // A lost HTTP response must not encourage creating a second agent.
-        const latest = await readState();
+        const read = await readState();
+        const latest = read.id > appliedStateRead ? read.snapshot : state;
         const updated = latest.chats.find(item => item.id === c.id);
         const found = updated?.agents.find(item => item.id === members[0].id);
         const normalize = (agent, key) => ['name', 'model'].includes(key) ? String(agent[key] ?? '').trim()
           : key === 'effort' ? agent[key] || null : agent[key] ?? null;
         const foldersEqual = (found?.paths == null && members[0].paths == null) || JSON.stringify(found?.paths) === JSON.stringify(members[0].paths);
         if (!found || !foldersEqual || ['name', 'provider', 'model', 'effort', 'prompt', 'permissions'].some(key => normalize(found, key) !== normalize(members[0], key))) throw error;
-        r = { chat: updated }; state = latest;
+        r = { chat: updated };
+        applyState(read);
       }
       if (r.chat?.teamFlushWarning) showToast(t("ui.retained.flush"), true);
       selectedChat = r.chat?.id || r.id || c?.id;
@@ -3187,8 +3398,8 @@ function connectEvents() {
     } catch {}
   });
   source.addEventListener("state", event => {
-    let scope;
-    try { scope = JSON.parse(event.data)?.scope; } catch { /* General state update. */ }
+    let scope, chatId;
+    try { ({scope,chatId} = JSON.parse(event.data)); } catch { /* General state update. */ }
     if (scope === 'sidebar') { sidebar.requestRead(); return; }
     if (scope === 'limits') { limits.read(); return; }
     if (scope === 'tasks') {
@@ -3198,7 +3409,7 @@ function connectEvents() {
       if (typeof refreshTaskControl === "function") refreshTaskControl(chatId);
       return;
     }
-    deliveryRefresh?.();
+    deliveryRefresh?.(chatId);
     clearTimeout(refreshTimer);
     refreshTimer = setTimeout(() => refresh().catch(() => {}), 150);
   });

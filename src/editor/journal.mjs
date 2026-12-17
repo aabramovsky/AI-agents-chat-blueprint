@@ -266,7 +266,7 @@ export class Journal {
   }
 
   /** Events by sequence, with an inclusive upper bound and a bounded page. */
-  read({ after = 0, limit = 500, tail = null, through } = {}) {
+  read({ after = 0, limit = 500, tail = null, through, only } = {}) {
     // A damaged description leaves the active part unknown. The original
     // file can still supply an independent read-only prefix for this page.
     const prefix = this.chain === undefined && this.initializationFault?.cause instanceof InvalidJournalMetadata
@@ -278,12 +278,17 @@ export class Journal {
     const events = [];
     for (let number = 0; number <= this.number && events.length < cap && from < end; number++) {
       const closed = this.chain?.closed[number];
-      if (closed && (closed.last <= from || closed.first > end)) continue;
-      if (!closed && this.previous >= end) continue;
-      const canUseCache = !closed && from + 1 >= (this.events[0]?.seq ?? this.last + 1);
+      const start = Math.max(from+1, closed?.first ?? this.previous+1);
+      const stop = Math.min(end, closed?.last ?? end);
+      if (start > stop) continue;
+      // A receipt and its prompt may be far apart. Read each relevant
+      // part once and leave all intervening parts unopened.
+      const wanted = only?.filter(seq=>seq >= start && seq <= stop);
+      if (wanted && !wanted.length) continue;
+      const canUseCache = !closed && (wanted ? Math.min(...wanted) : start) >= (this.events[0]?.seq ?? this.last + 1);
       const source = prefix ?? (canUseCache ? this.events : this.#readPart(number));
       for (const event of source) {
-        if (event.seq > from && event.seq <= end) events.push(event);
+        if (event.seq > from && event.seq <= end && (!only || only.includes(event.seq))) events.push(event);
         if (events.length === cap || event.seq >= end) break;
       }
     }

@@ -106,7 +106,7 @@ export function showTasks({ el, button, api, messageText, chat, source, initial 
   const { d, content, note, controls } = ui;
   let version, epoch = 0, busy = false, form, viewer, section = 'own', current, search = '';
   const selected = new Map(), groups = new Set();
-  let tasks = new Map();
+  let tasks = new Map(), loaded;
   const name = id => id ? (tasks.get(id)?.title ?? '') + ' · ' + id.slice(0, 6) : tr('none');
   const options = (except, closed = false) => [...tasks.values()].filter(a => a.id !== except && (closed || !a.closed))
     .map(task => [task.id, name(task.id)]);
@@ -191,6 +191,7 @@ export function showTasks({ el, button, api, messageText, chat, source, initial 
           if (source) d.close();
           else {
             selected.clear(); groups.clear(); section = 'own';
+            loaded = null;
             await load(result.focus);
           }
         } catch (error) {
@@ -457,18 +458,25 @@ export function showTasks({ el, button, api, messageText, chat, source, initial 
 
   async function load(id, explicit = false) {
     const serial = ++epoch;
+    note.textContent = t('ui.tasks.calculating');
     try {
       const preservePosition = !explicit && id === current && !source &&
         content.dataset.section === section && version !== undefined;
       const top = content.scrollTop, focus = preservePosition && d.contains(document.activeElement)
         ? [...d.querySelectorAll('button,input,select')].indexOf(document.activeElement) : -1;
-      const all = await get({});
-      let part = all;
-      const next = new Map();
-      while (true) {
-        for (const a of part.rows) next.set(a.id, a);
-        if (part.next == null) break;
-        part = await get({ offset: part.next, revision: all.revision });
+      // The tree, search and assignment menu share a single directory for
+      // this revision. Moving between sections only needs the section page.
+      const previous = !explicit && loaded;
+      const all = previous || await get({});
+      const next = previous ? tasks : new Map();
+      if (!previous) {
+        let part = all;
+        while (true) {
+          if (!d.open || serial !== epoch) return;
+          for (const a of part.rows) next.set(a.id, a);
+          if (part.next == null) break;
+          part = await get({ offset: part.next, revision: all.revision });
+        }
       }
       if (!next.has(id)) id = null;
       const team = section === 'team' || section === 'unresolved';
@@ -479,6 +487,7 @@ export function showTasks({ el, button, api, messageText, chat, source, initial 
       const preserve = source && version !== undefined;
       const inputs = preserve ? [...content.querySelectorAll('input,select')].map(e => e.value) : [];
       version = all.revision;
+      loaded = all;
       current = id;
       tasks = next;
       for (const key of groups) if (!tasks.has(key)) groups.delete(key);
@@ -486,6 +495,8 @@ export function showTasks({ el, button, api, messageText, chat, source, initial 
       ui.heading.textContent = source ? tr('assign') : id ? name(id) : tr('title');
       content.replaceChildren(); controls.replaceChildren();
       note.textContent = tr('version', { n: version });
+      if (all.calculatedAt) note.textContent += ' · ' + t('ui.tasks.calculated', { at: formatDateTime(all.calculatedAt) });
+      if (all.updating) note.textContent += ' · ' + t('ui.tasks.calculating');
       if (source) {
         assignment();
         if (preserve) {
@@ -508,6 +519,7 @@ export function showTasks({ el, button, api, messageText, chat, source, initial 
       } else if (explicit || !source) content.scrollTop = 0;
     } catch (e) {
       if (serial !== epoch) return;
+      loaded = null;
       note.textContent = e.message;
       if (!controls.childElementCount) controls.append(refreshButton());
     }
@@ -515,6 +527,7 @@ export function showTasks({ el, button, api, messageText, chat, source, initial 
 
   watchTasks(d, chat.id, revision => {
     if (revision != null && revision <= version) return;
+    loaded = null;
     if (source || form || viewer || selected.size || groups.size || busy) {
       if (form) form.note.textContent = tr('refresh');
       note.textContent = tr('refresh');

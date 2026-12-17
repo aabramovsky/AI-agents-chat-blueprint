@@ -77,7 +77,6 @@ class ClaudeSession {
     this.processEnv = claudeEnv(options.env);
     // Preserve only the session-specific channel supplied by Manager. Discovery
     // and other provider launches do not receive this credential.
-    if (options.env?.ACHAT_TASK_CHANNEL) this.processEnv.ACHAT_TASK_CHANNEL = options.env.ACHAT_TASK_CHANNEL;
     const args = [...STREAM, ...EFFORT_SETTINGS, '--include-partial-messages', '--replay-user-messages', '--permission-prompt-tool', 'stdio',
       ...(MODE_ARGS[options.permissions] ?? MODE_ARGS.ask), '--model', options.model,
       ...(options.effort ? ['--effort', options.effort] : []),
@@ -112,6 +111,7 @@ class ClaudeSession {
     });
     this.ready.catch(() => {});
     this.exited.then(code => {
+      this.stopInput();
       for (const pending of this.controls.values()) { clearTimeout(pending.timer); pending.reject(driverError('not-running', 'errors.driver.claudeEnded')); }
       this.controls.clear();
       if (this.started) this.emit('exit', { code, expected: this.closing });
@@ -236,16 +236,38 @@ class ClaudeSession {
     return { model: this.configuredModel.resolved, effort: pair.effort, forcedEffort: this.forcedEffort() };
   }
 
-  send(text, attachments = [], { trace, separate, observeExecution } = {}) {
+  sendTracked(text, attachments, options) {
+    if (!this.child.stdin.writable) throw driverError('not-running','errors.driver.claudeEnded');
+    let settle;
+    const receipt = new Promise(resolve=>{ settle = resolve; });
+    this.send(text,attachments,{...options,observeExecution:true,settle});
+    return receipt;
+  }
+
+  stopInput() {
+    for (const item of this.observations.values()) if (item.settle) {
+      item.attempt.report('unknown');
+      item.settle({status:'unknown'});
+      item.settle = null;
+    }
+  }
+
+  send(text, attachments = [], { trace, handoff, separate, observeExecution, settle } = {}) {
     if (separate && !this.isIdle()) throw driverError('conflict', 'errors.tasks.changed');
     const observe = observeExecution && trace && this.isIdle();
     this.candidate = null;
     const content = claudeInput(text, attachments);
     const uuid = randomUUID();
     this.unreplayed.add(uuid);
-    if (trace) this.observations.set(uuid, { trace, attempt: trace.attempt(this.busy ? 'steer' : 'turn') });
+    if (trace) this.observations.set(uuid, { trace, settle, attempt: trace.attempt(this.busy ? 'steer' : 'turn') });
     const sent = Date.now();
-    this.write({ type: 'user', message: { role: 'user', content }, parent_tool_use_id: null, session_id: this.id, uuid });
+    const send = () => this.write({ type: 'user', message: { role: 'user', content }, parent_tool_use_id: null, session_id: this.id, uuid });
+    try { if (handoff) handoff(send); else send(); }
+    catch (error) {
+      this.unreplayed.delete(uuid);
+      this.observations.delete(uuid);
+      throw error;
+    }
     if (!this.busy) this.begin(sent);
     if (observe) this.candidate = { uuid, key: trace.current(), turn: this.turnId };
   }
@@ -452,12 +474,14 @@ class ClaudeSession {
 
   onUser(event) {
     if (event.isReplay) {
-      if (event.session_id === this.id && this.unreplayed.delete(event.uuid)) {
+      if (!event.parent_tool_use_id && event.session_id === this.id && this.unreplayed.delete(event.uuid)) {
         const tracked = this.observations.get(event.uuid);
         this.observations.delete(event.uuid);
         if (tracked) {
           const key = this.busy ? tracked.trace.current() : null;
           tracked.attempt.report(key ? 'accepted' : 'admitted', key);
+          tracked.settle?.({status:'accepted'});
+          tracked.settle = null;
           if (key && this.candidate?.uuid === event.uuid && this.candidate.key === key && !event.parent_tool_use_id)
             this.candidate.attempt = tracked.attempt;
         }

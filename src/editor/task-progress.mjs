@@ -2,7 +2,9 @@
 // Never write to the driver or retry an input from this code.
 import { recalculate } from './team-links.mjs';
 import { randomUUID } from 'node:crypto';
-import { digest } from './turn-history.mjs';
+import { TurnHistory, digest } from './turn-history.mjs';
+import { inspectJournal } from './retained-journal.mjs';
+import { Observation, unseal, fingerprint } from './retained-files.mjs';
 import { ids, inspect } from './turn-view.mjs';
 import { metricsFor } from './selection-totals.mjs';
 import { conflict, uuid } from './task-commands.mjs';
@@ -92,6 +94,9 @@ function apply(data, chat, agent, index, input, turn, number) {
   const receipt = proof(input);
   const retry = input.attemptTasks?.find(a => a.attempt === receipt?.attempt && a.key === turn.key);
   let taskId = request.taskId;
+  if (!observed && mode === 'use' && request.unverified &&
+      (!data.tasks[taskId] || data.revision < seen || data.flow?.closed[taskId] > seen)) return pending;
+  if (!observed && !retry && request.unknown && !request.after && previous.start < start) taskId = previous.taskId;
   if (observed) taskId = observed.taskId;
   else if (retry) taskId = retry.unknown ? selectionAt(data, index, slot, input, retry) : retry.taskId;
   else if (intervening) taskId = previous.taskId;
@@ -108,7 +113,11 @@ function apply(data, chat, agent, index, input, turn, number) {
       changes.push({ area: 'tasks', key: taskId, before: null, after: task });
     }
     const eligible = !taskId || (data.tasks[taskId]?.closed === false && !(flow.closed[taskId] > seen));
-    const selected = explicit && eligible && start > previous.start && previous.version <= seen;
+    // The preceding choice may have been accepted before this input but
+    // assigned its report revision afterwards. Match that exact start.
+    const selected = explicit && eligible && start > previous.start &&
+      (mode === 'new' || mode === 'none' || previous.version <= seen ||
+        !!previous.selection && previous.selection === request.previousSelection);
     if (selected) flow.members[slot] = { taskId, version: revision, start, selection: identity };
     flow.starts[identity] = { id, taskId, agent: agent.id, start, at, ...(explicit && { selected }) };
   }
@@ -144,18 +153,29 @@ export class TaskProgress {
     this.failures = new Set();
   }
 
-  observe(chatId, agentId, event) {
-    if (!['input-status','turn-started','turn-completed'].includes(event.type)) return;
-    if (event.type === 'input-status' && !['accepted','executing'].includes(event.data.status)) return;
-    try {
-      const chat = this.manager.chat(chatId);
-      const agent = this.manager.agent(chat, agentId);
-      this.sync(chat, agent);
-    } catch {
-      // A task write must never make StorageHealth repeat a committed event.
-      if (!this.failures.has(chatId)) {
-        this.failures.add(chatId);
-        this.manager.events.emit('state', { scope: 'tasks', chatId });
+  // Only an explicit report needs the remaining facts of a retired generation.
+  // Replay its sealed segments without registering an active participant or
+  // opening a writer. Never replay this work on ordinary input or Stop.
+  restored = new WeakSet();
+  async retained(chat) {
+    const m = this.manager;
+    for (const member of chat.formerAgents ?? []) {
+      if (!member.retained?.data?.journal?.data?.last || this.restored.has(member) ||
+          chat.agents.some(a=>a.id===member.id)) continue;
+      const {id,name,provider,model,generation,coordinator,removedAt} = member;
+      const proof = unseal(member.retained);
+      if (proof.member !== fingerprint([id,name,provider,model,generation,coordinator,removedAt])) conflict();
+      const obs = new Observation(m.storage), dialogue = new TurnHistory();
+      const view = await inspectJournal(obs,chat,member,proof.journal,undefined,events=>{
+        for (const e of events) dialogue.add(e);
+      });
+      const rt = m.chatRuntime(chat.id);
+      if (view.status !== 'ok' || rt.removing || rt.membershipTask || m.closed || m.closing ||
+          m.chat(chat.id) !== chat || !chat.formerAgents.includes(member)) conflict();
+      obs.guard();
+      if (!this.restored.has(member)) {
+        this.sync(chat,member,{retained:{dialogue,detached:true}});
+        this.restored.add(member);
       }
     }
   }
@@ -167,20 +187,20 @@ export class TaskProgress {
 
   sync(chat, agent, options = {}) {
     const result = this.ownerSync(chat, agent, options);
-    if (!options.preview) this.manager.teamLinks.sync(chat, agent);
+    if (!options.preview) this.manager.teamLinks.sync(chat, agent, options.retained);
     return result;
   }
 
-  ownerSync(chat, agent, { preview = false, reader } = {}) {
+  ownerSync(chat, agent, { preview = false, reader, retained } = {}) {
     const m = this.manager;
-    const journal = reader ?? m.storage.journal(chat.id, agent.id);
+    const journal = retained ?? reader ?? m.storage.journal(chat.id, agent.id);
     const index = journal.dialogue.state;
     if (!journal.dialogue.byRequest.size || this.checked.get(journal) === index.hash) return;
     const starts = new Map();
     for (const input of journal.dialogue.byRequest.values()) {
       if (this.settled.has(input)) continue;
       const h = proof(input);
-      if (h && (input.request.mode !== 'continue' || input.request.taskId || input.request.after || input.attemptTasks?.length)) starts.set(h.key, input);
+      if (h && (input.request.mode !== 'continue' || input.request.taskId || input.request.unknown || input.request.after || input.attemptTasks?.length)) starts.set(h.key, input);
     }
     if (!starts.size) return;
     const project = m.project(chat.projectId);
@@ -190,7 +210,7 @@ export class TaskProgress {
     const visit = (turn, number) => {
       const input = starts.get(turn.key);
       if (!input) return;
-      const old = before.flow?.starts[digest([memberKey(agent), index.generation, turn.key])];
+      const old = before.flow?.starts[digest([memberKey({...agent,generation:input.request.member}), index.generation, turn.key])];
       if (!old || number && !old.end) work.push([input, turn, number]);
       else if (old.end && !reader) this.settled.add(input);
     };
@@ -198,12 +218,16 @@ export class TaskProgress {
     if (index.open) visit(index.open, 0);
     if (work.length) {
       if (journal.problem) conflict();
-      m.storage.inspectHistory(chat.id, agent.id);
-      inspect(journal);
+      if (retained) m.storage.inspectChat(project,chat);
+      else m.storage.inspectHistory(chat.id, agent.id);
+      if (!journal.detached) inspect(journal);
       const draft = structuredClone(before);
       let changed = false;
       for (const row of work) {
-        const result = apply(draft, chat, agent, index, ...row);
+        // The persisted request belongs to the generation that actually ran
+        // this turn, including when a provider has since changed under one ID.
+        const participant = {...agent,generation:row[0].request.member};
+        const result = apply(draft, chat, participant, index, ...row);
         if (result === pending) unresolved.add(row[0]);
         else if (result) changed = true;
       }

@@ -1,12 +1,15 @@
 import { readFileSync, writeFileSync, mkdirSync, lstatSync, existsSync, copyFileSync, renameSync, openSync, closeSync, unlinkSync } from 'node:fs';
-import { dirname, join, resolve, relative, isAbsolute } from 'node:path';
+import { dirname, join, resolve, relative, isAbsolute, sep } from 'node:path';
 import { createHash, randomUUID } from 'node:crypto';
 import { fileURLToPath } from 'node:url';
 import { writeAtomic } from '../src/core/atomic-file.mjs';
-import { canonicalPath, sameInstallationPath, selectionPath, transitionPath } from '../src/editor/installation-context.mjs';
+import { canonicalPath, installationEntry, sameInstallationPath, selectionPath, transitionPath, validInstallationEntry } from '../src/editor/installation-context.mjs';
 import { readRouteFile } from '../src/editor/managed-routes.mjs';
 import { applyRoutePlan, encodeJson, fileHash, planManagedRoutes, plannedFile, plannedJson, verifyRoutePlan } from './route-transition.mjs';
 import { editorBindingResult, finishEditorBinding, finishWithCleanup, holdTransitionData, transitionScope } from './transition-data.mjs';
+import { assertRuntimeIdle } from './runtime-processes.mjs';
+import { checkMailLinks, finishEditorMail, mailLayoutOf, prepareEditorMail, reserveEditorMail } from './editor-mail.mjs';
+import { requireReceiptRuntime } from '../src/core/keyed-participants.mjs';
 
 const hash = bytes => createHash('sha256').update(bytes).digest('hex');
 function inside(root, file) {
@@ -46,6 +49,8 @@ function parse(args) {
   return result;
 }
 function verifyRelease(root, manifest) {
+  if (manifest.editorMailLayout !== undefined && ![2,3].includes(manifest.editorMailLayout)) throw new Error('Unknown Editor mail layout');
+  if (manifest.editorMailLayout===3) requireReceiptRuntime();
   if (!/^\d+\.\d+\.\d+(?:-[a-zA-Z0-9.-]+)?$/.test(manifest.version) || !Array.isArray(manifest.files) || !manifest.files.length) throw new Error('Invalid release manifest');
   const paths = new Set();
   for (const file of manifest.files) {
@@ -54,6 +59,7 @@ function verifyRelease(root, manifest) {
     if (hash(readFileSync(inside(root, file.path))) !== file.sha256) throw new Error(`Package checksum mismatch: ${file.path}`);
   }
   if (!paths.has('src/cli/achat.mjs') || !paths.has('runtime-lock.json')) throw new Error('Incomplete release');
+  if (manifest.editorMailLayout===3 && !paths.has('src/core/keyed-participants.mjs')) throw new Error('Missing Editor receipt storage');
 }
 export function install(options, hooks = {}) {
   const target = canonicalPath(options.target);
@@ -87,20 +93,70 @@ export function install(options, hooks = {}) {
     const staged = rollback ? null : stageRelease(target, options, pending);
     if (pending) return { target, version: pending.version, ...editorBindingResult(pending, options.language) };
     const effectiveScope = existing?.scope ?? scope;
-    const data = holdTransitionData(target, effectiveScope, { rollback });
-    const result = finishWithCleanup(() => {
-      const desired = staged ?? previousRelease(target, previous);
+    function verifyTarget(desired) {
       if (existing && (existing.releaseHash !== desired.releaseHash
           || Object.entries(desired.release).some(([key, value]) => existing.selection[key] !== value))) {
         throw new Error('The release or runtime differs from the unfinished installation');
       }
+    }
+    const editor = effectiveScope.dataScope === 'editor';
+    const resuming = existing?.mail !== undefined;
+    if (resuming && (!editor || !staged?.release.editorMailLayout || !previous || effectiveScope.editorStatus !== 'bound')) {
+      throw new Error('Unexpected Editor mail transition');
+    }
+    const data = holdTransitionData(target, effectiveScope, { rollback, resumeMail: resuming ? roots => {
+      verifyTarget(staged);
+      if (JSON.stringify(roots) !== JSON.stringify(existing.roots)) throw new Error('The installation plan no longer matches the data roots');
+      assertRuntimeIdle(target,previous);
+      finishEditorMail(roots,existing.mail,hooks,true,staged.release.editorMailLayout);
+    } : null });
+    const result = finishWithCleanup(() => {
+      const desired = staged ?? previousRelease(target, previous);
+      if (!resuming) verifyTarget(desired);
+      const layout = desired.release.editorMailLayout ?? 1;
+      if (editor && previous?.editorMailLayout > layout) throw new Error('This release cannot open the isolated Editor conversations');
+      const changedRoots = editor ? data.roots.filter(({root}) => mailLayoutOf(root)!==layout) : [];
+      const migrate = changedRoots.length > 0;
+      if (existing?.mailStage !== undefined && !migrate) throw new Error('Unexpected Editor mail staging plan');
+      if (migrate && (layout===1 || rollback || !previous || resuming)) throw new Error('Incompatible Editor conversation layout');
       const plan = existing ?? buildPlan(target, desired, previous, selectionBytes, effectiveScope, data.roots, rollback);
       if (JSON.stringify(data.roots) !== JSON.stringify(plan.roots)) throw new Error('The installation plan no longer matches the data roots');
       const files = verifyRoutePlan(target, data.roots, plan.files);
+      if (migrate) checkMailLinks(changedRoots,layout);
       if (!existing) atomicJson(journal, plan);
+      if (!resuming && previous && (previous.version !== plan.selection.version || migrate)) {
+        // The transition journal closes the managed launchers. A refusal here
+        // must leave a fresh installation attempt usable on the prior version.
+        try { assertRuntimeIdle(target, previous); }
+        catch (error) {
+          if (!existing && readRouteFile(journal)?.equals(encodeJson(plan))) {
+            unlinkSync(journal);
+            if (error.code === 'ACHAT_RUNTIME_BUSY' && readRouteFile(journal) === null
+                && fileHash(readRouteFile(marker)) === plan.selectionBefore) error.cleanDeferral = true;
+          }
+          throw error;
+        }
+      }
       if (rollback) data.prepare();
       applyRoutePlan(files, hooks.afterRouteFile);
       data.verify();
+      if (migrate) {
+        // Record ownership before the first file copy, even if a later
+        // chat fails or the completed inventory cannot be published.
+        if (plan.mailStage === undefined) {
+          plan.mailStage = reserveEditorMail(data.roots,layout);
+          atomicJson(journal,plan);
+        }
+        plan.mail = prepareEditorMail(data.roots,plan.mailStage,layout);
+        delete plan.mailStage;
+        atomicJson(journal,plan);
+        hooks.afterMailCopy?.();
+        // A direct 0.13.0 command could have started during a long copy.
+        // Keep the journal (routes are already updated) until a clean retry.
+        assertRuntimeIdle(target,previous);
+        data.switchMail(() => finishEditorMail(data.roots,plan.mail,hooks,false,layout));
+        data.verify();
+      }
       const finalSelection = encodeJson(plan.selection);
       if (fileHash(readRouteFile(marker)) !== fileHash(finalSelection)) {
         if (fileHash(readRouteFile(marker)) !== plan.selectionBefore) throw new Error('Installation selection changed during transition');
@@ -134,14 +190,40 @@ function assertSamePlan(plan, scope, selectionBytes) {
 
 function previousRelease(target, previous) {
   if (!previous?.previous) throw new Error('No previous installation to restore');
-  const { schema, version, app, node, nodeSha256, platform } = previous.previous;
+  const { schema, version, app, node: savedNode, nodeSha256, platform } = previous.previous;
+  // The old runtime link may have been redirected while the newer release
+  // was active. Equal executable bytes do not establish ownership.
+  const node = runtimeName(target, installationEntry(target, savedNode));
+  if (!launcherName(app)) throw new Error(`Invalid relative installation path: ${app}`);
   const dir = inside(target, app);
   const bytes = readFileSync(join(dir, 'release.json'));
   const manifest = JSON.parse(bytes);
   if (version !== manifest.version) throw new Error('Previous release does not match its selection');
   verifyRelease(dir, manifest);
   if (hash(readFileSync(inside(target, node))) !== nodeSha256) throw new Error('Previous runtime checksum mismatch');
-  return { release: { schema, version, app, node, nodeSha256, platform }, dir, releaseHash: hash(bytes) };
+  return { release: { schema, version, app, node, nodeSha256, platform, ...mailLayout(manifest) }, dir, releaseHash: hash(bytes) };
+}
+
+function mailLayout(manifest) {
+  return manifest.editorMailLayout ? {editorMailLayout:manifest.editorMailLayout} : {};
+}
+
+// Older chat.sh and hook.sh reject even embedded double dots. Keep the
+// reader compatible with existing selections so they can still be upgraded.
+function launcherName(name) {
+  return validInstallationEntry(name) && !name.includes('..');
+}
+
+function runtimeName(target, executable, suppliedRoot = target) {
+  const actual = canonicalPath(executable);
+  const physical = relative(target, actual).split(sep).join('/');
+  inside(target, physical);
+  if (launcherName(physical)) return physical;
+  // A link can provide a portable name for a directory with spaces.
+  const supplied = relative(suppliedRoot, executable).split(sep).join('/');
+  if (launcherName(supplied) &&
+      sameInstallationPath(canonicalPath(join(target, supplied)), actual)) return supplied;
+  throw new Error(`Invalid relative installation path: ${physical}`);
 }
 
 function stageRelease(target, options, pending) {
@@ -152,10 +234,12 @@ function stageRelease(target, options, pending) {
   const runtime = JSON.parse(readFileSync(join(source, 'runtime-lock.json'), 'utf8'));
   const platform = `${process.platform}-${process.arch}`;
   if (process.version !== runtime.version || !runtime.platforms[platform]) throw new Error(`Installer must use pinned ${runtime.version}, got ${process.version}/${process.arch}`);
-  const executable = resolve(options.node ?? process.execPath);
-  const node = relative(target, executable).split('\\').join('/');
-  const nodeSha256 = hash(readFileSync(inside(target, node)));
+  const node = runtimeName(target, options.node ?? process.execPath, options.target);
+  const nodeSha256 = hash(readFileSync(installationEntry(target, node)));
+  if (manifest.editorMailLayout===3 && nodeSha256!==hash(readFileSync(process.execPath)))
+    throw new Error('Editor receipt storage requires the same SQLite runtime as the installer');
   const app = `app/releases/${manifest.version}`;
+  if (!launcherName(app)) throw new Error(`Invalid relative installation path: ${app}`);
   if (pending && (manifest.version !== pending.version || app !== pending.app || node !== pending.node || nodeSha256 !== pending.nodeSha256)) {
     throw new Error('Complete the pending Editor binding before changing the version');
   }
@@ -177,7 +261,7 @@ function stageRelease(target, options, pending) {
     mkdirSync(dirname(dir), { recursive: true });
     renameSync(stage, dir);
   }
-  return { release: { schema: 1, version: manifest.version, app, node, nodeSha256, platform }, dir, releaseHash: hash(bytes), nodeVersion: runtime.version };
+  return { release: { schema: 1, version: manifest.version, app, node, nodeSha256, platform, ...mailLayout(manifest) }, dir, releaseHash: hash(bytes), nodeVersion: runtime.version };
 }
 
 function buildPlan(target, desired, previous, selectionBytes, scope, roots, rollback) {
@@ -210,5 +294,10 @@ function installationReadme(target) {
 }
 if (process.argv[1] && resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {
   try { console.log(JSON.stringify(install(parse(process.argv.slice(2))))); }
-  catch (error) { console.error(JSON.stringify({ error: error.message })); process.exitCode = 1; }
+  catch (error) {
+    // Both cleanup scopes have finished. Any failure to release locks wraps
+    // the original error, so the wrappers will retain their diagnostic files.
+    console.error(JSON.stringify({ error: error.message }));
+    process.exitCode = error.cleanDeferral && error.code === 'ACHAT_RUNTIME_BUSY' ? 75 : 1;
+  }
 }

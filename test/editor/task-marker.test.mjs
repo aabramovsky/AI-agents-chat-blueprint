@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { unlinkSync, readFileSync } from 'node:fs';
+import { unlinkSync, readFileSync, renameSync } from 'node:fs';
 import { fileURLToPath } from 'node:url';
 import { editorError } from '../../src/editor/layout.mjs';
 import { claudeDriver } from '../../src/editor/providers/claude.mjs';
@@ -80,6 +80,35 @@ test('new, inherited, use, none and close/reopen. One input on retry across rest
   } finally { await m.close(); }
 });
 
+test('choosing A after an unprojected B keeps both continuations on A',async t=>{
+  const f = await fresh(t);
+  await f.json('/input',message(await f.context(),'first','new',{title:'A'}));
+  await idle(f);
+  const a=await f.context();
+  f.manager.accounting.close();
+  await f.json('/input',message(a,'second','new',{title:'B'}));
+  await idle(f);
+  const cached=()=>f.json('/task-context?cached=1&choices=1');
+  const b=await cached();
+  assert.equal(b.selectionPending,true);
+  assert.notEqual(b.current,a.current);
+  assert.ok(b.choices.some(c=>c.id===a.current));
+  await f.json('/input',message(b,'back','use',{taskId:a.current}));
+  await idle(f);
+  assert.equal((await cached()).current,a.current);
+  await f.json('/input',message(await cached(),'before projection','continue'));
+  await idle(f);
+  const after=await f.context();
+  assert.equal(after.current,a.current);
+  await f.json('/input',message(after,'after projection','continue'));
+  await idle(f);
+  assert.equal((await f.context()).current,a.current);
+  const m=f.manager, chat=m.chat(f.chat.id);
+  const data=m.tasks.read(m.project(chat.projectId),chat).data;
+  const ordered=Object.keys(data.links).sort((x,y)=>data.facts[x].number-data.facts[y].number);
+  assert.deepEqual(ordered.map(k=>data.links[k].main.taskId),[a.current,b.current,a.current,a.current,a.current]);
+});
+
 test('cancel is per request and tab, marker runs separately after the active turn, no secret in journal',async t=>{
   const f=await fresh(t);
   await f.json('/input',{text:'/hold'});
@@ -146,6 +175,7 @@ test('real Claude driver needs its own replay and actual model execution, not a 
     session.onEvent({...assistant,...extra});
   assert.equal(count(),0);
   session.onEvent(assistant);
+  await until(()=>count()===1);
   assert.equal(count(),1);
   await idle(f);
   send('slow fail');
@@ -164,14 +194,19 @@ test('a failed projection recovers from rotated primary events without sending, 
   const { manager, chat, journal } = f;
   journal.partBytes = 1500n;
   const spec = message(await f.context(), 'only one');
+  manager.accounting.close();
   const publish = manager.tasks.publish;
   manager.tasks.publish = () => { throw editorError('conflict','errors.tasks.storage'); };
   await f.json('/input',spec);
   await idle(f);
   assert.equal(journal.dialogue.state.rows.length,1);
   assert.equal(f.live.session.turns,1);
-  assert.equal(manager.progress.failures.has(chat.id),true);
-  assert.equal((await f.api('/input',message({ ...spec.taskIntent, boundary:f.live.taskBoundary },'second'))).status,409);
+  assert.equal(manager.progress.failures.has(chat.id),false);
+  assert.throws(()=>manager.progress.ensure(manager.chat(chat.id)), {code:'conflict'});
+  const second = message({ ...spec.taskIntent, boundary:f.live.taskBoundary },'second');
+  assert.equal((await f.api('/input',second)).status,200);
+  await idle(f);
+  assert.equal(f.live.session.turns,2);
   manager.tasks.publish = publish;
   const index = journal.parts.paths.index;
   await manager.close({stopAgents:true});
@@ -182,10 +217,32 @@ test('a failed projection recovers from rotated primary events without sending, 
     assert.equal(ctx.title,'Sample');
     assert.equal((await m.sendInput(chat.id,'a',spec)).status,'accepted');
     const data=m.tasks.read(m.project(chat.projectId),m.chat(chat.id)).data;
-    assert.equal(Object.keys(data.links).length,1);
-    assert.equal(data.revision,1);
-    assert.equal(m.storage.journal(chat.id,'a').dialogue.state.rows.length,1);
+    assert.equal(Object.keys(data.links).length,2);
+    assert.equal(Object.keys(data.tasks).length,2);
+    assert.equal(m.storage.journal(chat.id,'a').dialogue.state.rows.length,2);
   } finally { await m.close(); }
+});
+
+test('cached picker and follow-up use the accepted choice while the report is offline',async t=>{
+  const f=await fresh(t);
+  await f.json('/input',message(await f.context(),'first','new',{title:'A'}));
+  await idle(f);
+  const previous=await f.context();
+  f.manager.accounting.close();
+  const original=f.manager.tasks.read;
+  f.manager.tasks.read=()=>assert.fail('the picker cannot open the report');
+  try {
+    await f.json('/input',message(previous,'second','new',{title:'B'}));
+    await idle(f);
+    const now=await f.json('/task-context?cached=1&choices=1');
+    assert.equal(now.title,'B');
+    assert.equal(now.selectionPending,true);
+    assert.ok(now.current && now.current !== previous.current);
+    assert.deepEqual(now.choices.map(c=>c.title),['A']);
+    await f.json('/input',{text:'continue'});
+    await idle(f);
+    assert.equal(f.journal.dialogue.state.inputs.at(-1).request.taskId,now.current);
+  } finally { f.manager.tasks.read=original; }
 });
 
 test('late receipt for a closed and reopened target records facts without replacing current',async t=>{
@@ -197,6 +254,7 @@ test('late receipt for a closed and reopened target records facts without replac
   };
   const target=await send('B'), current=await send('A');
   const session=f.live.session;
+  const sendOriginal=session.send;
   let ack;
   session.send=(_text,_files,{trace})=>{
     const receipt=trace.attempt('turn');
@@ -209,6 +267,10 @@ test('late receipt for a closed and reopened target records facts without replac
   ack(); ack();
   session.emit('turn-completed',{turnId:'late',outcome:'failed',usage:{input:40,output:2,cached:1,reasoning:1}});
   assert.equal((await f.context()).current,current);
+  session.send=sendOriginal;
+  await f.json('/input',{text:'continue A'});
+  await idle(f);
+  assert.equal(f.journal.dialogue.state.inputs.at(-1).request.taskId,current);
   const rows=(await f.json(base+'?taskId='+target)).rows;
   assert.equal(rows.length,2);
   assert.equal(rows.find(row=>row.main.method==='choice').metrics.usage.total,42);
@@ -295,7 +357,40 @@ test('synchronous marker completion drains the next head exactly once', async t 
   assert.deepEqual(detail.rows.map(row => row.number).sort(), [2, 3]);
 });
 
-test('provider change requires the prior generation to settle its task facts before replacement', async t => {
+test('cold receipt check returns immediately, shares its scan and reuses only the verified boundary',async t=>{
+  const f = await fresh(t), {manager:m,chat:{id}} = f;
+  const input = message(await f.context(),'receipt');
+  await m.sendInput(id,'a',input);
+  await idle(f);
+  await m.stopChat(id);
+  await f.host.close();
+  const restored = await openManager(f.options);
+  try {
+    const check = async ()=>(await restored.taskInputs.result(id,'a',input.taskIntent.id)).result;
+    assert.equal((await check()).status,'checking');
+    assert.equal((await check()).status,'checking');
+    assert.equal(restored.taskInputs.checking.size,1);
+    await Promise.all(restored.taskInputs.checking.values());
+    assert.equal((await check()).status,'accepted');
+    const file = restored.storage.journalFile(id,'a');
+    assert.ok(restored.chat(id).journalThrough.a > 0);
+    renameSync(file,file+'.offline');
+    try {
+      assert.equal((await check()).status,'checking');
+      await Promise.all(restored.taskInputs.checking.values());
+      assert.equal((await check()).status,'unknown');
+      assert.equal((await check()).status,'unknown');
+      assert.equal(restored.taskInputs.checking.size,0);
+      assert.equal((await restored.taskInputs.reserve(id,'a',input)).status,'unknown');
+    } finally { renameSync(file+'.offline',file); }
+    assert.equal((await check()).status,'checking');
+    await Promise.all(restored.taskInputs.checking.values());
+    assert.equal((await check()).status,'accepted');
+    assert.equal(restored.storage.journals.size,0);
+  } finally { await restored.close(); }
+});
+
+test('provider replacement preserves the prior generation in the journal even when reports are offline', async t => {
   const f = await fresh(t);
   const { manager: m, chat: { id }, live } = f;
   await until(() => !live.deliveryTask);
@@ -308,14 +403,13 @@ test('provider change requires the prior generation to settle its task facts bef
   try {
     live.session.send = (_text, _files, { trace }) => synchronousTurn(live.session, trace);
     await m.sendInput(id, 'a', input);
-    assert.ok(m.progress.failures.has(id));
+    assert.equal(m.progress.failures.has(id),false);
     await m.stopChat(id);
     f.options.drivers.codex = { ...fakeDriver(), id: 'codex' };
-    await assert.rejects(m.updateChat(id, team), { code: 'conflict' });
-    assert.equal(m.chat(id).agents[0].generation, before);
-    assert.equal(m.chat(id).agents[0].provider, 'fake');
+    await m.updateChat(id,team);
+    assert.equal(m.chat(id).agents[0].provider,'codex');
   } finally { m.tasks.publish = publish; }
-  await m.updateChat(id, team);
+  assert.equal(m.storage.journal(id,'a').dialogue.state.inputs.at(-1).request.member,before);
   assert.notEqual(m.chat(id).agents[0].generation, before);
   await f.host.close();
   const restored = await openManager(f.options);
@@ -331,7 +425,7 @@ test('provider change requires the prior generation to settle its task facts bef
   } finally { await restored.close(); }
 });
 
-test('project checks every pending task write before moving or cleaning its first chat', async t => {
+test('project checks the primary decisions of every chat before moving or cleaning its first chat', async t => {
   const f = await fresh(t);
   const { manager: m, live: a } = f;
   const first = m.chat(f.chat.id), project = m.project(first.projectId);
@@ -350,16 +444,17 @@ test('project checks every pending task write before moving or cleaning its firs
   const snapshot = () => m.tasks.read(project, second);
   const before = snapshot().stamp;
   const cleaned = [];
-  const publish = m.tasks.publish;
-  m.tasks.publish = function (p, c, ...rest) {
+  const primary = m.tasks.primary;
+  m.tasks.primary = function (p, c, ...rest) {
     if (c.id === second.id) throw editorError('conflict', 'errors.tasks.storage');
-    return publish.call(this, p, c, ...rest);
+    return primary.call(this, p, c, ...rest);
   };
   const remove = m.drivers.fake.deleteSession;
   m.drivers.fake.deleteSession = async ({ binding }) => { cleaned.push(binding.chatId); return true; };
   try {
     b.session.release();
-    await until(() => m.progress.failures.has(second.id) && b.session.isIdle());
+    await until(() => b.session.isIdle());
+    assert.equal(m.progress.failures.has(second.id),false);
     assert.equal(snapshot().stamp, before);
     a.session.release();
     await job.done;
@@ -369,7 +464,7 @@ test('project checks every pending task write before moving or cleaning its firs
     assert.equal(m.chat(first.id), first);
     assert.equal(m.chat(second.id), second);
   } finally {
-    m.tasks.publish = publish;
+    m.tasks.primary = primary;
     if (remove) m.drivers.fake.deleteSession = remove;
     else delete m.drivers.fake.deleteSession;
   }
@@ -377,13 +472,15 @@ test('project checks every pending task write before moving or cleaning its firs
   assert.equal(Object.keys(snapshot().data.links).length, 1);
 });
 
-test('removal waits for actual completion and advances only its own task snapshot',async t=>{
+test('removal waits for actual completion and archives primary evidence with the report offline',async t=>{
   const f=await fresh(t);
   await f.json('/input',message(await f.context(),'/hold'));
   await until(()=>f.live.session.held);
   const {manager,chat}=f;
   const q=queued(await f.context());
   await f.json('/input',q);
+  manager.accounting.close();
+  manager.progress.ensure=manager.teamLinks.refresh=manager.tasks.publish=()=>assert.fail('archive must not calculate a report');
   const {id}=manager.removeConfirmed('chats',chat.id,{ name:chat.name, chats:[
     {id:chat.id,name:chat.name,teamRevision:chat.teamRevision??0}]});
   const job=manager.removalJobs.get(id);
@@ -391,10 +488,12 @@ test('removal waits for actual completion and advances only its own task snapsho
   f.live.session.release();
   await job.done;
   assert.equal(job.result.stage,'done',JSON.stringify(job.result));
-  const file=job.result.folder + '/sessions/tasks/data.json';
-  const {data}=JSON.parse(readFileSync(file));
-  assert.equal(Object.keys(data.tasks).length,1);
-  assert.equal(Object.keys(data.facts).length,1);
+  const {chatPaths}=await import('../../src/editor/layout.mjs');
+  const {Journal}=await import('../../src/editor/journal.mjs');
+  const archive=new Journal(chatPaths(job.result.folder).journalFile('a'));
+  assert.ok(!archive.problem);
+  assert.equal(archive.dialogue.state.inputs.filter(i=>i.request?.mode==='new').length,1);
+  assert.equal(archive.dialogue.state.rows.length,1);
 });
 
 test('missing attachment at dispatch drops only the queued marker and wakes the next input', async t => {

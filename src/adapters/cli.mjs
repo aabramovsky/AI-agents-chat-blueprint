@@ -1,5 +1,5 @@
 import { readFileSync, readdirSync, openSync, closeSync, existsSync, unlinkSync, statSync } from 'node:fs';
-import { join, resolve } from 'node:path';
+import { join, resolve, dirname } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { spawn, spawnSync } from 'node:child_process';
 import { randomUUID, createHash } from 'node:crypto';
@@ -11,7 +11,7 @@ import { send, checkConnection } from './codex-bridge.mjs';
 import { currentSession, bindings, launchCommand, installProjectInstructions, waitCommand, hookInstallCommand } from './recovery.mjs';
 import { openChat } from '../core/chat.mjs';
 import { notify, markInline } from '../core/delivery.mjs';
-import { pendingWake, prepareWake, receiveWake, receiveCommand } from './codex-wake.mjs';
+import { pendingWake, pendingWakeAt, prepareWake, receiveWake, receiveCommand } from './codex-wake.mjs';
 import { queueCli, queueCommand } from './codex-runtime.mjs';
 
 function parse(argv) {
@@ -194,6 +194,7 @@ function start(root, id) {
 
 async function watch(options) {
   const root = options.chat, id = options.as, dir = local(root, id);
+  const localDir = dirname(dirname(dir));
   const lockFile = join(dir, 'watcher.lock');
   if (existsSync(lockFile)) {
     const prior = load(lockFile);
@@ -222,7 +223,7 @@ async function watch(options) {
       try {
         if (!syncing && Date.now() - lastSync > 15000) {
           lastSync = Date.now();
-          if (load(join(root, '.local', 'config.json'), {}).transport) {
+          if (load(join(localDir, 'config.json'), {}).transport) {
             syncing = true;
             coreBackground(root, ['sync']).finally(() => { syncing = false; });
           }
@@ -234,20 +235,20 @@ async function watch(options) {
           if (existsSync(outbox)) for (const name of readdirSync(outbox).filter(x => x.endsWith('.json'))) {
             const old = load(join(outbox, name));
             if (old.generation !== binding.generation || !(['pending', 'sending'].includes(old.state) || (old.wake && ['unknown', 'rejected'].includes(old.state)))) continue;
-            if (old.wake && pendingWake(root, id, binding)?.token !== old.token) {
+            if (old.wake && pendingWakeAt(dir, binding)?.token !== old.token) {
               save(join(outbox, name), { ...old, state: 'cancelled' }); continue;
             }
             await deliver(root, id, binding, { token: old.token, text: old.text, inline: old.inline, urgent: old.route === 'immediate' ? 1 : 0 });
           }
         }
         let signal = null;
-        try { signal = statSync(join(root, '.local', 'state', 'store.signal')).mtimeMs; } catch { /* checked by core on first/periodic run */ }
-        const wakeToken = pendingWake(root, id, binding)?.token ?? null;
+        try { signal = statSync(join(localDir, 'state', 'store.signal')).mtimeMs; } catch { /* checked by core on first/periodic run */ }
+        const wakeToken = pendingWakeAt(dir, binding)?.token ?? null;
         if (signal !== lastSignal || wakeToken !== lastWake || Date.now() - lastCheck >= 30000) {
           lastWake = wakeToken;
           lastSignal = signal; lastCheck = Date.now();
           for (const boundary of ['tool', 'idle']) {
-            if (boundary === 'idle' && binding.mode === 'after-turn' && pendingWake(root, id, binding)) continue;
+            if (boundary === 'idle' && binding.mode === 'after-turn' && pendingWakeAt(dir, binding)) continue;
             const inlineChars = binding.mode === 'immediate' || (boundary === 'tool' && binding.pipe) ? 3000 : 0;
             const notice = notify(openChat(root), { me: id, session: binding.session, boundary, inlineChars, inform: binding.inform });
             if (notice.notify) {
@@ -289,7 +290,7 @@ export async function main(argv) {
       const binding = load(join(dir, 'binding.json'));
       const outbox = join(dir, 'outbox');
       const records = existsSync(outbox) ? readdirSync(outbox).filter(n => n.endsWith('.json')).map(n => load(join(outbox, n))) : [];
-      const wake = binding ? pendingWake(root, id, binding) : null;
+      const wake = binding ? pendingWakeAt(dir, binding) : null;
       return { binding: binding ? { harness: binding.harness, session: binding.session, mode: binding.mode, enabled: binding.enabled,
         urgent: binding.harness === 'codex' ? binding.pipe ? 'immediate' : 'queued' : 'tool-boundary' } : null,
         pendingWake: wake?.token ?? null, ...(wake ? { receive: receiveCommand(root, id, wake.token) } : {}),

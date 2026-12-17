@@ -83,6 +83,7 @@ async function fixture(t, mode) {
     manager = await openManager(options);
     await manager.startChat(id);
     await live().deliveryTask;
+    return manager;
   };
   return { state, check, post, mark, live, restart, manager, id, index: () => manager.storage.journal(id, 'a').dialogue };
 }
@@ -175,6 +176,38 @@ for (const mode of ['inbox', 'history']) test('lost OpenCode ACK reconciles in '
   assert.deepEqual(f.state.posts, [prior.inputId]);
 });
 
+test('an uncertain OpenCode receipt offers only lookup of the same prompt, even when lookup fails',async t=>{
+  const f = await fixture(t,'history');
+  const note = f.post();
+  const recipient = async () => (await f.manager.delivery(f.id)).messages.find(m=>m.id===note.id).recipients[0];
+  f.state.offline = true;
+  await f.check();
+  const prior = f.state.binding().chatInput;
+  const {reason,inputId,retry,lookupPending} = await recipient();
+  assert.equal(reason,'unknown');
+  assert.equal(lookupPending,true);
+  assert.equal(inputId,prior.inputId);
+  assert.equal(retry.check,true);
+  assert.throws(()=>f.manager.retryDelivery(f.id,{...retry,check:false}),{code:'conflict'});
+  const session = f.live().session, lookup = session.lookupInput;
+  session.lookupInput = async id=>{ assert.equal(id,inputId); throw Error('offline'); };
+  f.manager.retryDelivery(f.id,retry);
+  await f.live().deliveryTask;
+  assert.equal((await recipient()).retry.key,retry.key);
+  assert.equal(f.mark(note),undefined);
+  session.lookupInput = lookup;
+  f.state.offline = false;
+  f.manager.retryDelivery(f.id,retry);
+  f.manager.retryDelivery(f.id,retry);
+  await f.live().deliveryTask;
+  assert.equal(f.mark(note).token,prior.token);
+  assert.equal(f.state.binding().chatInput,undefined);
+  assert.equal((await recipient()).status,'received');
+  assert.deepEqual(f.state.posts,[inputId]);
+  assert.deepEqual(f.state.lookups,[inputId,inputId]);
+  assert.throws(()=>f.manager.retryDelivery(f.id,retry),{code:'conflict'});
+});
+
 test('OpenCode owner input survives restart and is linked only when execution receives that ID', async t => {
   const f = await fixture(t, 'owner-unknown');
   f.manager.sendInput(f.id, 'a', { text: 'owner delivery' });
@@ -220,6 +253,69 @@ test('OpenCode refusal keeps the same input ID on controlled retry, with one mar
   assert.equal(f.mark(note)?.by, 'inline');
   assert.deepEqual(f.state.posts, [f.state.posts[0], f.state.posts[0]]);
   assert.equal(f.state.binding().chatInput, undefined);
+});
+
+for (const retried of [false,true]) test('OpenCode retains a preflight refusal on restart, prior rejection: '+retried,async t=>{
+  const f=await fixture(t,'rejected');
+  const status=async(manager,id)=>(await manager.delivery(f.id)).messages.find(row=>row.id===id).recipients[0];
+  const refuse=async()=>({status:'rejected',error:'preflight failed',retryable:false});
+  const original=f.live().session.sendTracked;
+  f.live().session.sendTracked=retried ? (text,files,options)=>{
+    options.trace.attempt('turn');
+    return options.handoff(()=>original(text,files,options));
+  } : refuse;
+  const note=f.post();
+  await f.check();
+  if (retried) {
+    f.live().session.sendTracked=refuse;
+    f.manager.retryDelivery(f.id,(await status(f.manager,note.id)).retry);
+    await f.live().deliveryTask;
+  }
+  const prior=f.state.binding().chatInput;
+  const stale=(await status(f.manager,note.id)).retry;
+  assert.ok(stale?.key && prior.rejected);
+  const posts=f.state.posts.slice();
+  f.state.mode='ok';
+  const current=await f.restart();
+  const row=await status(current,note.id);
+  assert.equal(row.reason,'rejected');
+  assert.ok(row.retry?.key);
+  assert.throws(()=>current.retryDelivery(f.id,stale),{code:'conflict'});
+  const next=f.post();
+  await f.check();
+  assert.deepEqual(f.state.posts,posts);
+  assert.equal(f.mark(note),undefined);
+  assert.deepEqual(f.state.lookups,[]);
+  current.retryDelivery(f.id,row.retry);
+  await f.live().deliveryTask;
+  assert.deepEqual(f.state.posts,[...posts,prior.inputId]);
+  assert.equal(f.mark(note)?.by,'inline');
+  assert.equal(f.mark(next),undefined);
+});
+
+test('OpenCode restores a refused grant on restart without posting or looking up an unknown input',async t=>{
+  const f=await fixture(t,'rejected');
+  const original=f.live().session.sendTracked;
+  f.live().session.sendTracked=(text,files,options)=>{
+    options.trace.attempt('turn');
+    return options.handoff(()=>original(text,files,options));
+  };
+  f.manager.chatRuntime(f.id).link.refused=async()=>{throw Object.assign(Error('busy'),{kind:'busy'});};
+  const note=f.post();
+  await f.check();
+  const previous=f.state.binding().chatInput;
+  assert.ok(previous.rejected);
+  f.state.mode='ok';
+  const current=await f.restart();
+  const row=(await current.delivery(f.id)).messages.find(m=>m.id===note.id).recipients[0];
+  assert.equal(row.reason,'rejected');
+  assert.deepEqual(f.state.lookups,[]);
+  assert.deepEqual(f.state.posts,[previous.inputId]);
+  assert.deepEqual(current.retryDelivery(f.id,row.retry),{queued:true});
+  await f.live().deliveryTask;
+  assert.equal(f.mark(note).by,'inline');
+  assert.deepEqual(f.state.posts,[previous.inputId,previous.inputId]);
+  assert.equal(f.state.binding().chatInput,undefined);
 });
 
 test('storage retry after a valid OpenCode ACK only retries the original mark', async t => {

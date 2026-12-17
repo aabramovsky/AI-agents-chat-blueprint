@@ -112,8 +112,7 @@ function response(agent, port, password, method, endpoint, {body,signal,beforeWr
     else request.once('socket', () => {
       try {
         requestSignal.throwIfAborted();
-        beforeWrite();
-        request.end(bytes);
+        beforeWrite(()=>request.end(bytes));
       } catch (error) { request.destroy(error); }
     });
   });

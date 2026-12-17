@@ -70,10 +70,17 @@ export function parseLinks(text, { markdown = false } = {}) {
     if (!markdown) { literal += raw; return; }
     flush(); parts.push({ type, text: raw });
   };
-  const emit = (label, target, raw, explicit = false, code = false) => {
+  const emit = (label, target, raw, { explicit, code, image } = {}) => {
     const link = classifyLink(target, { explicit, code });
     if (!link) { protect(raw); return; }
-    flush(); parts.push({ type: "link", label, ...link });
+    if (image && link.kind === "file" && !/^file:/i.test(target) && target.includes("%")) {
+      // Markdown authors often encode spaces. file: URLs are decoded on the server.
+      try {
+        const decoded = classifyLink(decodeURI(target), { explicit });
+        if (decoded?.kind === "file") link.target = decoded.target;
+      } catch { /* A literal % is a valid character in a filename. */ }
+    }
+    flush(); parts.push({ type: "link", label: image && !label ? link.target : label, ...link, ...(image && { image: true }) });
   };
   while (i < text.length) {
     if (markdown && text[i] === "\\" && "`*_~#|>[]!+-".includes(text[i + 1])) {
@@ -101,8 +108,8 @@ export function parseLinks(text, { markdown = false } = {}) {
       const found = markdownAt(text, i + Number(image));
       if (found) {
         const raw = text.slice(i, found.end);
-        if (image || found.invalid) protect(raw);
-        else emit(found.label, found.target, raw, true);
+        if (found.invalid || (image && !markdown)) protect(raw);
+        else emit(found.label, found.target, raw, { explicit: true, image });
         i = found.end; continue;
       }
     }
@@ -121,7 +128,7 @@ export function parseLinks(text, { markdown = false } = {}) {
       const candidate = text.slice(i).match(/^[^\s<>"'`»]+/)[0];
       let value = trimBare(candidate);
       if (wrapper && value.endsWith(wrapper)) value = value.slice(0, -wrapper.length);
-      if (value) { emit(value, value, value, false, sourcePath); i += value.length; continue; }
+      if (value) { emit(value, value, value, { code: sourcePath }); i += value.length; continue; }
     }
     literal += text[i++];
   }

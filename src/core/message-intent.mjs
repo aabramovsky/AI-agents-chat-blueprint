@@ -13,16 +13,18 @@ export function intentOf({ id, fields: f, mode, all, machine, bridgeRevision, fi
     files.map(a => [a.name, a.size, a.sha]).sort((a,b) => a[0] < b[0] ? -1 : a[0] > b[0] ? 1 : 0)]));
 }
 export const fileProofs = attachments => attachments.map(a => ({ name: a.name, ...signature(a.bytes) }));
-export function receipt(id, hash, bytes, attachments) {
+export function receipt(id, hash, bytes, attachments, taskId) {
   const files = fileProofs(attachments).map(a => JSON.stringify(a)).sort();
-  return { v: 1, id, hash, message: sha256(bytes), files: sha256(JSON.stringify(files)) };
+  return { ...(taskId ? { v:2, taskId } : { v:1 }), id, hash, message: sha256(bytes), files: sha256(JSON.stringify(files)) };
 }
 const checksum = s => typeof s === 'string' && /^[0-9a-f]{64}$/.test(s);
 export function validReceipt(value, id) {
-  return value?.v === 1 && value.id === id && Object.keys(value).length === 5 &&
+  const size = value?.v === 1 ? 5 : value?.v === 2 && typeof value.taskId === 'string' &&
+    /^[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}$/.test(value.taskId) ? 6 : 0;
+  return !!size && value.id === id && Object.keys(value).length === size &&
     checksum(value.hash) && checksum(value.message) && checksum(value.files);
 }
 export function sameReceipt(a, b) {
   return validReceipt(a, b?.id) && validReceipt(b, a.id) && a.hash === b.hash &&
-    a.message === b.message && a.files === b.files;
+    a.message === b.message && a.files === b.files && a.taskId === b.taskId;
 }

@@ -17,7 +17,7 @@ export function nextHash(previous, id, recordHash) {
 }
 const indexes = new Map();
 function binding(ctx) {
-  const b = readBinding(ctx.root);
+  const b = readBinding(ctx.state);
   if (!b || b.state !== 'active') fail('Чат ещё не соединён', 'not-linked');
   return b;
 }

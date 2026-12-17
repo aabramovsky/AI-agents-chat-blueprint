@@ -1,15 +1,6 @@
-import { randomUUID } from 'node:crypto';
-import { serveTaskContext } from '../core/task-channel.mjs';
-import { headerBytes, intentOf, signature } from '../core/message-intent.mjs';
-import { MAX_MESSAGE_BYTES } from '../core/format.mjs';
-import { activeContext, finishTeamUpdate, importMessages, trackInputs } from './team-links.mjs';
+import { finishTeamUpdate, importMessages, trackInputs } from './team-links.mjs';
 import { conflict } from './task-commands.mjs';
 import { inspect } from './turn-view.mjs';
-
-export function revoke(live) {
-  live.taskChannel?.close();
-  live.taskChannel = null;
-}
 
 export class TeamService {
   constructor(manager) {
@@ -32,13 +23,14 @@ export class TeamService {
   }
 
   // This does not wait for delivery or a provider, and never sends input.
-  sync(chat, agent) {
-    const m = this.m, journal = m.storage.journal(chat.id, agent.id);
+  sync(chat, agent, retained) {
+    const m = this.m, journal = retained ?? m.storage.journal(chat.id, agent.id);
     const index = journal.dialogue;
     if (!index.team.length || this.checked.get(index) === index.teamVersion) return;
     if (journal.problem) conflict();
-    m.storage.inspectHistory(chat.id, agent.id);
-    inspect(journal);
+    if (retained) m.storage.inspectChat(m.project(chat.projectId),chat);
+    else m.storage.inspectHistory(chat.id, agent.id);
+    if (!journal.detached) inspect(journal);
     const state = m.tasks.read(m.project(chat.projectId), chat);
     const draft = structuredClone(state.data), changes = [];
     trackInputs(draft, chat, agent, journal, changes);
@@ -63,22 +55,7 @@ export class TeamService {
   }
 
   async onOpen(chat) {
-    const m = this.m, rt = m.chatRuntime(chat.id);
-    if (chat.control || m.closed || m.closing || rt.removing || rt.membershipTask || rt.state !== 'stopped') return;
-    rt.link ??= await m.openLink(chat);
-    if (rt.state === 'stopped' && !rt.removing && !rt.membershipTask) await this.refresh(chat);
-  }
-
-  schedule(chat) {
-    const rt = this.m.chatRuntime(chat.id);
-    if (rt.teamScan || rt.removing || !rt.link) return;
-    const signal = rt.link.signal();
-    if (rt.teamSignal === signal && rt.teamHead && Date.now() - rt.teamTime < 30000) return;
-    if (Date.now() < rt.teamRetry) return;
-    this.refresh(chat).catch(() => {
-      rt.teamRetry = Date.now() + 2000;
-      this.m.progress.failures.add(chat.id);
-    });
+    return this.m.accounting.page(chat,{});
   }
 
   async scan(chat, rt, link, final) {
@@ -111,60 +88,5 @@ export class TeamService {
     rt.teamBridge = revision;
     rt.teamSignal = signal;
     return head;
-  }
-
-  open(chat, agent, live, link) {
-    revoke(live);
-    if (agent.provider === 'opencode' || chat.control) return {};
-    const m = this.m, run = live.runId, generation = agent.generation, rt = m.chatRuntime(chat.id);
-    const valid = () => live.runId === run && live.inChat && !live.closing && !live.stopUnconfirmed &&
-      live.session && agent.session?.id && agent.generation === generation && chat.agents.includes(agent) &&
-      rt.link === link && !rt.removing && !rt.membershipTask && !m.removing.has(chat.projectId) &&
-      !m.closed && !m.closing && !m.health(chat.id).fault && ['running','starting'].includes(rt.state);
-    const capture = () => {
-      if (!valid()) conflict();
-      return { session: live.session, key: live.turnKey, id: agent.session.id, team: chat.teamRevision };
-    };
-    const issue = async (boundary, request, connected) => {
-      const q = request.message;
-      const check = () => {
-        if (!connected() || !valid() || request.me !== agent.id || boundary.id !== agent.session.id ||
-            boundary.session !== live.session || boundary.key !== live.turnKey || chat.teamRevision !== boundary.team) conflict();
-      };
-      check();
-      const project = m.project(chat.projectId);
-      const context = () => {
-        m.progress.sync(chat, agent);
-        const state = m.tasks.read(project, chat);
-        const journal = m.storage.journal(chat.id, agent.id);
-        const choice = q.mode === 'auto' ? activeContext(state.data, journal, agent, boundary.key) : null;
-        return { state, choice };
-      };
-      if (q.mode === 'auto' && boundary.key && rt.teamScan) {
-        await rt.teamScan;
-        check();
-      }
-      const first = context();
-      if (!await link.call('teamSender', { request })) return { conflict: true };
-      check();
-      const { state, choice } = context(), hash = intentOf(q);
-      const previous = state.data.issues?.[q.id];
-      if (previous) return previous.hash === hash && previous.agent === agent.id &&
-          previous.member === (generation ?? null) ? { fields: previous.fields, hash } : { conflict: true };
-      if (q.mode === 'auto' && (!choice || first.choice !== choice)) return null;
-      const taskId = q.mode === 'new' ? randomUUID() : choice;
-      const fields = { ...q.fields, taskId };
-      const header = signature(headerBytes(fields));
-      if (header.size + q.body.size > MAX_MESSAGE_BYTES) return { tooLarge: true };
-      const record = { hash, fields, mode: q.mode, agent: agent.id, member: generation ?? null,
-        at: new Date().toISOString(), basis: boundary.key ?? null, claim: { taskId, header, body: q.body, files: q.files } };
-      const draft = { ...state.data, issues: { ...state.data.issues, [q.id]: record } };
-      this.publish(chat, state, draft, check);
-      return { fields, hash };
-    };
-    try {
-      live.taskChannel = serveTaskContext(run, capture, issue);
-      return { ACHAT_TASK_CHANNEL: live.taskChannel.env };
-    } catch { return {}; }
   }
 }

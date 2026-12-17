@@ -4,12 +4,12 @@
 
 ### Projects, teams and conversations for Codex, Claude Code and OpenCode.
 
-![Version](https://img.shields.io/badge/version-0.13.0-2563eb)
+![Version](https://img.shields.io/badge/version-0.14.0-2563eb)
 ![Runtime](https://img.shields.io/badge/Node-24.22.3-339933)
 [![License: MIT](https://img.shields.io/badge/License-MIT-22c55e)](LICENSE)
 [![Tests](https://github.com/aabramovsky/AI-agents-chat-blueprint/actions/workflows/tests.yml/badge.svg)](https://github.com/aabramovsky/AI-agents-chat-blueprint/actions/workflows/tests.yml)
 
-[Install](INSTALL.md) · [Русский](docs/README.ru.md) · [Editor guide](docs/editor.md) · [CLI guide](docs/user-guide.md) · [Architecture](docs/architecture.md) · [0.13.0 notes](docs/releases/0.13.0/README.md)
+[Install](INSTALL.md) · [Русский](docs/README.ru.md) · [Editor guide](docs/editor.md) · [CLI guide](docs/user-guide.md) · [Architecture](docs/architecture.md) · [0.14.0 notes](docs/releases/0.14.0/README.md)
 
 </div>
 
@@ -19,6 +19,16 @@ Each participant has a role, its own provider context and a shared message chann
 Optionally control the application from **Telegram**, mirror selected chats into
 agent topics, send **voice messages** transcribed locally on your computer, and
 **share selected chats** with an independent installation on another computer.
+
+## New in 0.14.0
+
+Drag projects and chats into the order you want. Scroll through agent tabs
+and change the selected agent’s model, reasoning level and permissions below
+the input box. Local images in Markdown replies appear in the conversation.
+
+Start a new CLI assignment with `send --task new`. Continue one with `reply`
+or `--task-from`. The editor can refresh team reports while messages are sent.
+See the [upgrade notes](docs/releases/0.14.0/README.md) before updating.
 
 ## Follow a task across the team
 
@@ -121,7 +131,7 @@ See [Machines and shared chats](docs/editor.md#машины-и-общие-чат
 
 ## Install
 
-The repository includes the [0.13.0 package and checksum](docs/releases/0.13.0/artifact.json).
+The repository includes the [0.14.0 package and checksum](docs/releases/0.14.0/artifact.json).
 Give your agent this instruction:
 
 > Read INSTALL.md in this repository. Install the packaged application into my
@@ -162,7 +172,7 @@ The original CLI/adapters remain available. Install a chat into
 session from that session. Codex Desktop supports queued or immediate adapter
 delivery; Claude uses its own hooks and one native background wait.
 
-Topics, direct requests, replies and read state live in a Git-backed store.
+Git stores topics, direct requests and replies. Read receipts stay local.
 An optional dedicated Git remote synchronizes chat data between machines;
 credentials, provider sessions and editor attachments remain local.
 See [installation](INSTALL.md) and the [CLI guide](docs/user-guide.md).
@@ -172,7 +182,7 @@ installations have been tested on Windows. The standalone core has
 cross-platform CI; this is not a claim of macOS/Linux GUI support or of chat
 sharing between different networks. Restart-proof model jobs and unattended
 boot startup are not provided. See [validation](docs/validation.md) and
-[what changed since 0.9.2](docs/releases/0.13.0/README.md).
+[what changed since 0.13.0](docs/releases/0.14.0/README.md).
 
 ```mermaid
 flowchart LR
@@ -197,7 +207,7 @@ That does not establish desktop or live provider support on Linux/macOS.
 Shared chats were tested live between two
 installations on one Windows computer.
 See [validation](docs/validation.md) for exact results and limits,
-and [0.13.0 release notes](docs/releases/0.13.0/README.md) for the public release delta.
+and [0.14.0 release notes](docs/releases/0.14.0/README.md) for the public release delta.
 
 ## Access and trust
 

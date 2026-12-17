@@ -19,6 +19,7 @@ export class TurnHistory {
     this.byId = new Map();
     this.byRequest = new Map();
     this.team = [];
+    this.byBatch = new Map();
     this.teamVersion = 0;
     this.teamKeys = new Set();
   }
@@ -46,6 +47,7 @@ export class TurnHistory {
           input.history.some(e => !e || !seq(e.seq) || e.seq <= input.seq)) return null;
       if (input.batch) {
         index.team.push(input);
+        index.byBatch.set(input.batch.token,input);
         for (const h of input.history) if (h.key && h.status === 'accepted') index.teamKeys.add(h.key);
       }
       if (input.request) {
@@ -98,6 +100,7 @@ export class TurnHistory {
       if (d.source === 'chat' && d.batch?.version === 1 && key) {
         input.batch = d.batch;
         this.team.push(input);
+        this.byBatch.set(input.batch.token,input);
       }
       if (d.source === 'owner' && !d.origin && d.taskRequest?.version === 1 && key) {
         input.request = d.taskRequest;
@@ -119,6 +122,7 @@ export class TurnHistory {
         }
         if (d.status === 'executing') input.executing = { seq, key: id(d.turnKey), attempt: id(d.attemptId) };
         else input.history.push({ seq, status: type === 'notice' ? 'rejected' : d.status, key: id(d.turnKey),
+          ...(type === 'notice' && d.code === 'chat-delivery' && d.release && {release:true}),
           attempt: id(d.attemptId), delivery: d.delivery, at });
       }
     } else if (type === 'turn-completed') {

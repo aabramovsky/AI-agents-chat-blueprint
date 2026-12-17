@@ -13,9 +13,9 @@
 // A session:
 //
 //   ready                 Promise<{ sessionId, model }>; rejects with DriverError('resume-failed' | 'start-failed')
-//   sendTracked(text, attachments, { inputId })  required for Codex and OpenCode chat batches;
+//   sendTracked(text, attachments, { inputId })  required for Codex, Claude and OpenCode chat batches;
 //       one attempt, resolves accepted { threadId, turnId }, rejected { error, retryable? },
-//       or cancelled; the caller owns retries. An unknown Codex RPC remains pending.
+//       or unknown/cancelled. Claude confirms via a matching top-level replay UUID and session ID. The caller owns retries. An unknown Codex RPC remains pending.
 //   lookupInput(inputId) OpenCode only. Check the same msg_ ID in inbox and history.
 //       Resolve accepted { threadId: native session ID, turnId: inputId } or unknown.
 //   stopInput?()          cancel input receipts and fence continuations before waiting for Stop

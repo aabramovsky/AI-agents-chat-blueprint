@@ -5,6 +5,7 @@ import path from 'node:path';
 import { openManager } from '../../src/editor/manager.mjs';
 import { fakeDriver } from '../../src/editor/providers/fake.mjs';
 import { startServer } from '../../src/editor/server.mjs';
+import { orderedProjectChats } from '../../src/editor/ui/sidebar.js';
 import { cleanup, scratch } from '../core/helpers.mjs';
 
 async function fixture(t, drivers = {}) {
@@ -40,6 +41,100 @@ async function fixture(t, drivers = {}) {
     },
   };
 }
+
+test('project order persists across restarts, skips control and leaves all project and chat data in place', async t => {
+  const f = await fixture(t, { fake: fakeDriver() });
+  const add = name => f.manager.saveProject({ name, paths: [f.work] });
+  const [a, b, c] = ['A', 'B', 'C'].map(add);
+  const control = f.manager.storage.createProject({ name: 'Control', paths: [f.work] }, { kind: 'control' });
+  const team = await f.manager.createChat({ projectId: b.id, name: 'Team',
+    agents: [{ id: 'a', provider: 'fake', model: 'small' }] });
+  const live = await f.manager.startChat(team.id);
+  const files = () => [
+    ...[a,b,c,control].map(p => readFileSync(path.join(p.dir, 'project.json'), 'utf8')),
+    readFileSync(path.join(f.manager.chat(team.id).dir, 'chat.json'), 'utf8'),
+  ];
+  const before = files(), initial = [a.id,b.id,c.id], moved = [b.id,c.id,a.id];
+  const ids = () => f.manager.snapshot().projects.filter(p => p.kind !== 'control').map(p => p.id);
+  f.manager.configureSidebar({ width: 333 });
+  const { request } = await f.connect();
+  const patch = (order, previous = initial) => request('/api/projects', { previous, order });
+  const events = [];
+  f.manager.events.on('state', event => events.push(event));
+  for (const bad of [null, [a.id,b.id], [a.id,c.id,c.id], [a.id,b.id,control.id], [a.id,b.id,team.id]])
+    assert.equal((await patch(bad)).status, 400);
+  assert.equal((await patch(moved)).status, 200);
+  assert.equal((await patch(initial)).status, 409);
+  assert.equal((await patch(moved, moved)).status, 200);
+  assert.deepEqual(events.filter(e => !e.chatId && !e.scope), [{ chatId: null }]);
+  assert.deepEqual(files(), before);
+  assert.deepEqual(ids(), moved);
+  assert.equal(f.manager.viewChat(f.manager.chat(team.id)).agents[0].session.id, live.agents[0].session.id);
+  await f.manager.stopChat(team.id);
+  f.manager.saveProject({ id: b.id, name: 'Renamed', paths: [f.work] });
+  f.manager.configureLanguage({ language: 'ru' });
+  await f.reopen();
+  assert.deepEqual(ids(), moved);
+  assert.equal(f.manager.snapshot().sidebar.width, 333);
+  const d = add('D');
+  assert.deepEqual(ids(), [...moved,d.id]);
+  await f.manager.deleteProject(c.id);
+  await f.reopen();
+  assert.deepEqual(ids(), [b.id,a.id,d.id]);
+  assert.equal(f.manager.chat(team.id).projectId, b.id);
+});
+
+test('project order follows the actual settings file if a write fails before or after publication', async t => {
+  const f = await fixture(t);
+  const previous = ['A','B'].map(name => f.manager.saveProject({ name, paths: [f.work] }).id);
+  const order = [...previous].reverse();
+  const save = f.manager.storage.saveSettings.bind(f.manager.storage);
+  for (const published of [false,true]) {
+    f.manager.storage.saveSettings = () => { if (published) save(); throw new Error('injected'); };
+    assert.throws(() => f.manager.reorderProjects({ previous, order }), /injected/);
+    assert.deepEqual(f.manager.snapshot().projects.map(p => p.id), published ? order : previous);
+  }
+  f.manager.storage.saveSettings = save;
+  f.manager.configureSidebar({ collapsed: true });
+  assert.deepEqual(JSON.parse(readFileSync(f.settings, 'utf8')).projectOrder, order);
+});
+
+test('chat order is a project-local permutation and persists without changing chats or live sessions', async t => {
+  const f = await fixture(t, { fake: fakeDriver() });
+  const first = f.manager.saveProject({ name: 'First', paths: [f.work] });
+  const other = f.manager.saveProject({ name: 'Other', paths: [f.work] });
+  const add = async (project, name) => (await f.manager.createChat({
+    projectId: project.id, name, agents: [{ id: 'a', provider: 'fake', model: 'small' }],
+  })).id;
+  const a = await add(first, 'A'), b = await add(first, 'B'), c = await add(first, 'C');
+  const outside = await add(other, 'Outside');
+  const ids = () => orderedProjectChats(f.manager.project(first.id), f.manager.catalog.chats).map(chat => chat.id);
+  assert.deepEqual(ids(), [a,b,c]);
+  const live = await f.manager.startChat(b);
+  const descriptors = () => f.manager.catalog.chats.map(chat => readFileSync(path.join(chat.dir, 'chat.json'), 'utf8'));
+  const before = descriptors();
+  const { request } = await f.connect();
+  const patch = (order, previous = [a,b,c]) => request('/api/projects/' + first.id + '/chats', { previous, order });
+  for (const bad of [[a,b], [a,b,b], [a,b,outside], [a,b,c,c], null])
+    assert.equal((await patch(bad)).status, 400);
+  assert.equal((await patch([b,a,c])).status, 200);
+  assert.equal((await patch([c,a,b])).status, 409);
+  assert.deepEqual(ids(), [b,a,c]);
+  assert.deepEqual(descriptors(), before);
+  assert.equal(f.manager.viewChat(f.manager.chat(b)).agents[0].session.id, live.agents[0].session.id);
+  assert.equal(f.manager.project(other.id).chatOrder, undefined);
+  await f.manager.stopChat(b);
+  await f.manager.updateChat(b, { name: 'Renamed' });
+  await f.reopen();
+  assert.deepEqual(ids(), [b,a,c]);
+  const d = await add(first, 'D');
+  assert.deepEqual(ids(), [b,a,c,d]);
+  await f.manager.deleteChat(a);
+  assert.deepEqual(ids(), [b,c,d]);
+  f.manager.reorderChats(first.id, { previous: [b,c,d], order: [c,d,b] });
+  await f.reopen();
+  assert.deepEqual(ids(), [c,d,b]);
+});
 
 test('sidebar HTTP validates partial changes, publishes narrow state and persists across ports', async t => {
   const f = await fixture(t);

@@ -31,14 +31,12 @@ $css = [IO.File]::ReadAllText((Join-Path $Root 'src\editor\ui\style.css'))
 
 $test = @'
 const sleep = ms => new Promise(r => setTimeout(r, ms));
-let refreshed = 0; async function refresh() { refreshed++; }
 // One render of the session panel with the structure of renderChat() and permissionControl().
 function render(mode, text, disabled) {
   const next = el('div');
-  const select = el('select', { id: 'agent-permissions' }, ['manual', 'edits', 'auto', 'full'].map(v => el('option', { value: v }, 'mode ' + v)));
-  select.value = mode;
-  const bar = el('div', { class: 'permissions-bar' }, el('label', { for: 'agent-permissions' }, 'Разрешения', select),
-    el('span', { class: 'permission-status' }, 'reported ' + mode));
+  const bar = el('div', { class: 'permissions-bar agent-runtime' },
+    el('button', { id: 'agent-permissions', title: 'reported ' + mode, onclick: () => { window.clicked = mode; } }, mode),
+    el('button', { class: 'model-settings-trigger' }, 'model'));
   let textarea = el('textarea', { id: 'message-input', rows: 2, value: text });
   textarea.readOnly = disabled;
   const composer = el('div', { class: 'composer-area' }, el('div', { class: 'composer-resize', role: 'separator' }), bar,
@@ -50,8 +48,8 @@ function render(mode, text, disabled) {
   session.append(composer); next.append(el('div', { class: 'topbar' }), session);
   return next;
 }
-const select = () => document.getElementById('agent-permissions');
-const shown = () => ({ value: select().value, selectedIndex: select().selectedIndex, options: select().options.length, text: select().selectedOptions[0]?.textContent ?? null });
+const trigger = () => document.getElementById('agent-permissions');
+const shown = () => ({ value: trigger().textContent, title: trigger().title });
 const active = () => document.activeElement?.id || document.activeElement?.tagName;
 (async () => {
   const out = {};
@@ -81,18 +79,15 @@ const active = () => document.activeElement?.id || document.activeElement?.tagNa
     out.afterSameStateRefresh = shown();
     reconcile('full', '', false);
     out.afterProviderChangedMode = shown();
-    out.statusText = document.querySelector('.permission-status').textContent;
-
-    // Focused list: options must stay, refresh is deferred to blur.
-    select().focus(); const before = select().selectedIndex;
+    const existing = trigger();
+    existing.focus();
     reconcile('edits', '', false);
-    out.focusedSelect = { active: active(), selectedIndexBefore: before, ...shown(), blurHandler: typeof select().onblur };
+    existing.click();
+    out.focusedButton = { active: active(), retained: existing === trigger(), ...shown(), clicked: window.clicked };
 
     // Undo history of the input across a refresh.
     const input = document.getElementById('message-input');
     input.focus(); out.inputFocused = active();
-    // An inactive off-screen WebView does not dispatch focus events itself.
-    select().dispatchEvent(new FocusEvent('blur'));
     out.insertText = document.execCommand('insertText', false, 'abc'); if (!out.insertText) input.value = 'abc';
     reconcile('auto', input.value, false);
     out.sameInputNode = document.getElementById('message-input') === input;
@@ -103,7 +98,7 @@ const active = () => document.activeElement?.id || document.activeElement?.tagNa
     reconcile('auto', 'next message', true);
     await sleep(250); out.activeWhileSending = active(); out.readOnlyWhileSending = input.readOnly;
     reconcile('auto', '', false);
-    await sleep(100); out.activeAfterSending = active(); out.valueAfterSending = input.value; out.readOnlyAfterSending = input.readOnly; out.refreshedOnBlur = refreshed;
+    await sleep(100); out.activeAfterSending = active(); out.valueAfterSending = input.value; out.readOnlyAfterSending = input.readOnly;
     out.documentHasFocus = document.hasFocus();
   } catch (error) { out.error = String(error && error.stack || error); }
   window.__result = JSON.stringify(out); document.title = 'done';

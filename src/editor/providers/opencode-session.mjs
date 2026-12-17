@@ -164,7 +164,7 @@ export class OpenCodeSession {
     }).catch(()=>{});
   }
 
-  async sendTracked(text,attachments=[],{inputId,trace,beforePrompt}={}) {
+  async sendTracked(text,attachments=[],{inputId,trace,handoff,beforePrompt}={}) {
     try { this.checkInput(text,attachments,inputId); }
     catch (error) { return {status:'rejected',error:error.message,errorI18n:error.i18n,retryable:false}; }
     if (this.flight?.id===inputId&&this.flight.uncertain) return this.lookupInput(inputId);
@@ -182,13 +182,14 @@ export class OpenCodeSession {
       return {status:'rejected',error:'OpenCode could not confirm model or permissions before input',retryable:false};
     }
     // Stop fences preflight but waits for an already submitted prompt.
-    let sent=!beforePrompt;
+    const guarded = beforePrompt || handoff;
+    let sent=!guarded;
     const check=()=>{
       signal.throwIfAborted();
       if (this.flight!==flight||this.turn||flight.started||flight.completed||this.closed) throw new Error('Session changed');
-      beforePrompt();
+      beforePrompt?.();
     };
-    if (beforePrompt) {
+    if (guarded) {
       try { check(); }
       catch {
         this.clearFlight(flight);
@@ -197,10 +198,12 @@ export class OpenCodeSession {
     } else flight.observation=trace?.attempt('turn');
     flight.sent=Date.now();
     const request=this.request('POST',this.endpoint+'/prompt',{body:{id:inputId,text,delivery:'queue',resume:true},
-      ...(beforePrompt&&{beforeWrite:()=>{
+      ...(guarded&&{beforeWrite:enqueue=>{
         check();
         flight.observation=trace?.attempt('turn');
-        sent=true;
+        const write = () => { sent=true; enqueue?.(); };
+        if (handoff) handoff(write);
+        else write();
       }})});
     this.unconfirmedPrompts.set(inputId,request);
     try {

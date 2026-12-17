@@ -9,17 +9,16 @@ import { setup } from './turn-fixture.mjs';
 import { existsSync, readFileSync, writeFileSync } from 'node:fs';
 import path from 'node:path';
 import { scratch, cleanup } from '../core/helpers.mjs';
-import { intentOf } from '../../src/core/message-intent.mjs';
-import { clientFor } from '../../src/core/task-channel.mjs';
 import { claudeDriver } from '../../src/editor/providers/claude.mjs';
 import { codexDriver } from '../../src/editor/providers/codex.mjs';
+import { fakeDriver } from '../../src/editor/providers/fake.mjs';
 import { finishTeamUpdate, importMessages, trackInputs, resolveMessages } from '../../src/editor/team-links.mjs';
 import { command, summary } from '../../src/editor/task-commands.mjs';
 import { isAssignment } from '../../src/core/format.mjs';
 import { providerEnv } from '../../src/editor/providers/contract.mjs';
 import { openManager } from '../../src/editor/manager.mjs';
 import { activateBinding, registerIdentities, bridgeHead, exportBridgeRecords, importBridgeRecord } from '../../src/core/bridge.mjs';
-import { initChat, openChat, send, reply, join, retryOutgoing, sendWithContext } from '../../src/core/chat.mjs';
+import { initChat, openChat, send, reply, join, retryOutgoing } from '../../src/core/chat.mjs';
 import { buildMessage, localTimestamp, MAX_MESSAGE_BYTES, parseMessage } from '../../src/core/format.mjs';
 import { makeId } from '../../src/core/ids.mjs';
 
@@ -46,17 +45,17 @@ async function start(t) {
   return { ...f, m, chat, ctx, live, data, run };
 }
 
-test('CLI with separate session environment inherits an owner turn and a reply follows its original', async t => {
+test('CLI assignment is independent of concurrent owner input and a reply follows its explicit task', async t => {
   const { m, chat, ctx, live, data, run, json } = await start(t);
   const { member, runId, boundary, revision, current, currentVersion } = await json('/task-context');
   await json('/input', { text:'/hold', taskIntent: { version:1, id:randomUUID(), member,runId,boundary,revision,
     current,currentVersion, mode:'new', title:'A', source:'button' } });
-  const task = (await json('/task-context')).current;
-  assert.ok(task);
-  const sent = await run('a', []);
-  assert.equal(parseMessage(ctx.store.readMessageBytes(sent.id)).fields.taskId, task);
+  const owner = (await json('/task-context')).current;
+  const sent = await run('a', ['--task','new']);
+  const task = parseMessage(ctx.store.readMessageBytes(sent.id)).fields.taskId;
+  assert.ok(owner && task && owner !== task);
   await until(() => Object.values(data().team?.turns ?? {}).length);
-  assert.equal(Object.values(data().links)[0].main.taskId, task);
+  assert.ok(Object.values(data().links).some(l => l.main.taskId === task));
   assert.equal((await json('/../b/task-context')).current, null);
   live('a').session.release();
   await until(() => live('a').session.isIdle());
@@ -64,14 +63,15 @@ test('CLI with separate session environment inherits an owner turn and a reply f
   await m.teamLinks.refresh(chat,{final:true});
   await until(() => Object.values(data().links).length >= 3);
   assert.equal(data().team.messages[answer.id].sources[0], sent.id);
-  assert.equal(Object.values(data().links).filter(l => l.main.taskId === task).length, 3);
-  assert.equal((await json(base+'?taskId='+task)).count, 3);
+  assert.equal(Object.values(data().links).filter(l => l.main.taskId === task).length, 2);
+  assert.equal((await json(base+'?taskId='+task)).count, 2);
 });
 
-test('any team member can create, spoofed name and stale session cannot, retries work offline', async t => {
+test('any joined member can create, stale session cannot, retries work offline', async t => {
   const { m, chat, ctx, live, data, run } = await start(t);
   const env = live('b').session.options.env;
-  await assert.rejects(run('a', ['--task','new'], env));
+  assert.equal(env.ACHAT_TASK_CHANNEL, undefined);
+  await assert.rejects(run('a', ['--task','new','--session','stale'], env));
   const id = makeId({ from:'b', slug:'same' });
   const args = ['--task','new','--id',id];
   const result = await run('b', args);
@@ -90,25 +90,23 @@ test('any team member can create, spoofed name and stale session cannot, retries
   assert.throws(() => send(ctx, {...options,id:plain.id,to:['b']}), {code:4});
   assert.throws(() => send(ctx, {...options,id:plain.id,task:undefined}), {code:4});
 });
-test('grant before draft freezes time and task, concurrent publication keeps the winning receipt', async t => {
+test('first draft freezes time and task, concurrent publication keeps the winning receipt', async t => {
   const { ctx, m, chat, live, data, run, home } = await start(t);
-  const invoke = clientFor(live('b').session.options.env.ACHAT_TASK_CHANNEL);
   const id = makeId({ from:'b', slug:'lost' }), file = path.join(home,'image.png');
   const args = { id, me:'b', to:['a'], body:'hello\n---\nworld', thread:'team', task:'new', attach:[file] };
   writeFileSync(file, 'original');
-  let result;
-  await assert.rejects(sendWithContext(ctx,args,async (...parts) => {
-    result = await invoke(...parts);
-    throw Error('lost');
-  }), /lost/);
+  const publish = ctx.store.publish;
+  ctx.store.publish = () => { throw Error('lost'); };
+  assert.throws(() => send(ctx,args), /lost/);
+  ctx.store.publish = publish;
+  const result = parseMessage(ctx.state.outgoing(id).bytes);
   assert.ok(result.fields.taskId);
-  assert.equal(ctx.state.outgoing(id), null);
   assert.equal(Object.keys(data().tasks).length, 0);
-  await assert.rejects(sendWithContext(ctx,{ ...args, body:'other' },invoke), { code:4 });
+  assert.throws(()=>send(ctx,{ ...args, body:'other' }), { code:4 });
   writeFileSync(file, 'changed');
-  await assert.rejects(sendWithContext(ctx,args,invoke), { code:4 });
+  assert.throws(()=>send(ctx,args), { code:4 });
   writeFileSync(file, 'original');
-  await sendWithContext(ctx,{...args,now:new Date(0)},invoke);
+  send(ctx,{...args,now:new Date(0)});
   const actual = parseMessage(ctx.store.readMessageBytes(id)).fields;
   assert.equal(actual.createdAt,result.fields.createdAt);
   assert.equal(actual.taskId,result.fields.taskId);
@@ -170,7 +168,7 @@ test('short notice and CLI stdout redirected away from the model leave the turn 
   assert.equal(data().links[key],undefined);
 });
 
-for (const open of [codexDriver,claudeDriver]) test(open.name+' passes the channel to an isolated CLI subprocess',async t => {
+for (const open of [codexDriver,claudeDriver]) test(open.name+' allows task creation from an isolated CLI subprocess',async t => {
   const dir = scratch('tc'), driver = open();
   const executable = path.join(dir,'driver.mjs'), gate = path.join(dir,'ready'), report = path.join(dir,'out');
   const real = new URL('./stand-in-'+driver.id+'.mjs', import.meta.url).href;
@@ -203,16 +201,15 @@ for (const open of [codexDriver,claudeDriver]) test(open.name+' passes the chann
   assert.equal(m.tasks.read(m.project(chat.projectId), chat).data.tasks[task].author,'a');
   const live = m.agentRuntime(chat.id,'a');
   await m.stopChat(chat.id);
-  assert.equal(live.taskChannel,null);
+  assert.equal(live.taskChannel,undefined);
 });
 
 test('two OpenCode sessions cannot acquire a private channel even with inherited environment',async t=>{
   const f = await setup(t), m = f.manager, chat = m.chat(f.chat.id);
   for (const agent of chat.agents) {
     const live = m.agentRuntime(chat.id, agent.id);
-    const options = m.teamLinks.open(chat,{...agent,provider:'opencode'},live,null);
-    assert.equal(providerEnv({ACHAT_TASK_CHANNEL:'parent'},options).ACHAT_TASK_CHANNEL,undefined);
-    assert.equal(live.taskChannel,null);
+    assert.equal(providerEnv({ACHAT_TASK_CHANNEL:'parent'},{}).ACHAT_TASK_CHANNEL,undefined);
+    assert.equal(live.taskChannel,undefined);
   }
 });
 test('only assignments inherit a running task',()=>{
@@ -221,6 +218,40 @@ test('only assignments inherit a running task',()=>{
     ['note',{},false],['status',{},false],['question',{},false],['note',{urgent:true},false],
     ['question',{needsReply:true,inReplyTo:'a'},false],['review-request',{supersedes:'a'},false],
   ]) assert.equal(isAssignment({type,to:['b'],...extra}),want);
+});
+
+test('offline accounting restores both owner and team turns of the replaced provider once',async t=>{
+  const {m,chat,run,live,ctx,options,host}=await start(t);
+  const id=chat.id, b=live('b');
+  const {member,runId,boundary}=m.taskInputs.context(id,'b');
+  m.accounting.close();
+  await m.sendInput(id,'b',{text:'owner',taskIntent:{version:1,id:randomUUID(),member,runId,boundary,
+    mode:'new',source:'button',title:'First'}});
+  await until(()=>b.session.isIdle());
+  const sent=await run('a',['--task','new']);
+  await m.checkChat(chat,m.agent(chat,'b'),true);
+  await until(()=>ctx.state.participant('b').read[sent.id] && b.session.isIdle());
+  await m.stopChat(id);
+  options.drivers.codex={...fakeDriver(),id:'codex'};
+  await m.updateChat(id,{agents:[{id:'a',name:'a',provider:'fake',model:'small'},
+    {id:'b',name:'b',provider:'codex',model:'small'}]});
+  await host.close();
+  const restored=await openManager(options);
+  try {
+    const current=restored.chat(id);
+    assert.notEqual(restored.agent(current,'b').generation,member);
+    for (let n=0;n<2;n++) {
+      await restored.teamLinks.onOpen(current);
+      await restored.progress.retained(current);
+      restored.progress.ensure(current);
+      assert.equal(restored.taskInputs.context(id,'b').current,null);
+      const data=restored.tasks.read(restored.project(chat.projectId),current).data;
+      assert.equal(Object.keys(data.tasks).length,2);
+      assert.equal(Object.keys(data.team.turns).length,1);
+      assert.deepEqual(Object.values(data.links).map(l=>l.main.method).sort(),['marker','message']);
+      assert.deepEqual(Object.values(data.facts).map(f=>f.member),[member,member]);
+    }
+  } finally { await restored.close(); }
 });
 
 test('late Git resolution, repeated ACK, steer, closed tasks and unique measured turns',()=>{
@@ -307,22 +338,27 @@ test('after connecting installations pre-bridge deliveries survive, a peer reply
   const extended = send(ctx,{me:'a',to:['mac-a'],thread:'follow',body:'check',taskFrom:local.id,taskStage:'fix'});
   sync();
   const answer = reply(peer,{me:'a',ref:extended.id,body:'checked',taskStage:'recheck'});
-  const forged = await sendWithContext(peer,{me:'a',to:['win-a'],thread:'other',body:'job',task:'new'},
-    async (_root,_id,q)=>({fields:{...q.fields,taskId:original},hash:intentOf(q)}));
+  const forged = send(peer,{me:'a',to:['win-a'],thread:'other',body:'job',task:'new'});
   sync();
   await json(base);
   assert.equal(data().links[key].main.taskId,original);
   assert.equal(resolveMessages(data()).get(answer.id).taskId,original);
   assert.equal(data().team.messages[forged.id].bad,true);
   assert.equal(resolveMessages(data()).get(forged.id).taskId,null);
-  const before = data().revision;
+  const before = data();
   await host.close();
   await m.close({stopAgents:true});
   const next = await openManager(options);
   try {
-    await next.teamLinks.onOpen(next.chat(chat.id));
+    const first = await next.teamLinks.onOpen(next.chat(chat.id));
     const saved = next.tasks.read(next.project(chat.projectId),next.chat(chat.id)).data;
-    assert.equal(saved.revision,before);
+    // The cold reader can import both sides of the bridge in one batch.
+    // Compare the actual evidence and assignments across the rebuild.
+    assert.deepEqual(saved.team,before.team);
+    assert.deepEqual(saved.links,before.links);
+    assert.deepEqual(saved.facts,before.facts);
+    assert.equal(saved.revision,first.revision);
+    assert.equal((await next.teamLinks.onOpen(next.chat(chat.id))).revision,first.revision);
     assert.equal(saved.links[key].main.taskId,original);
   } finally { await next.close({stopAgents:true}); }
 });
@@ -341,10 +377,12 @@ test('three agents, handoff, late review for A while B is selected, fix and rech
     live('a').session.release();
     await until(()=>live('a').session.isIdle());
   };
-  const A = await begin('A');
-  const work = await run('a',[]);
+  const ownerA = await begin('A');
+  const work = await run('a',['--task','new']);
+  const A = parseMessage(ctx.store.readMessageBytes(work.id)).fields.taskId;
+  assert.notEqual(ownerA,A);
   const original = ctx.store.head();
-  const again = await run('a',['--id',work.id]);
+  const again = await run('a',['--task','new','--id',work.id]);
   assert.ok(again.duplicate);
   assert.equal(ctx.store.head(),original);
   await release();
@@ -371,42 +409,32 @@ test('three agents, handoff, late review for A while B is selected, fix and rech
   await delivered(recheck,'c');
   const page = await json(base+'?taskId='+A+'&section=team');
   assert.equal(page.count,5);
-  assert.equal((await json(base+'?taskId='+A)).count,6);
+  assert.equal((await json(base+'?taskId='+A)).count,5);
   assert.equal((await json(base+'?taskId='+B)).count,1);
   const independent = await run('c',['--task','new']);
   await m.teamLinks.refresh(chat,{final:true});
   assert.equal(data().tasks[data().team.messages[independent.id].direct].author,'c');
 });
-test('automatic grant races the ordinary fallback, and task metadata never truncates a valid body',async t=>{
+test('ordinary CLI never guesses a task by timing and explicit metadata never truncates the body',async t=>{
   const { m,chat,ctx,live,json,data } = await start(t);
   const { member,runId,boundary,revision,current,currentVersion } = await json('/task-context');
   await json('/input',{text:'/hold',taskIntent:{version:1,id:randomUUID(),member,runId,boundary,
     revision,current,currentVersion,mode:'new',title:'A',source:'button'}});
-  const invoke = clientFor(live('a').session.options.env.ACHAT_TASK_CHANNEL);
   const options = {me:'a',to:['b'],thread:'work',body:'body',type:'question',needsReply:true};
-  for (const fallback of [true,false]) {
-    const id = makeId({from:'a',slug:'race'}), args = {...options,id};
-    const result = await sendWithContext(ctx,args,async (...r)=>{
-      const grant = await invoke(...r);
-      assert.ok(grant.fields.taskId);
-      if (fallback) send(ctx,args);
-      return grant;
-    });
-    assert.equal(!!result.duplicate,fallback);
-    const bytes = ctx.store.readMessageBytes(id);
-    assert.equal(!!parseMessage(bytes).fields.taskId,!fallback);
-    assert.ok(send(ctx,args).duplicate);
-    await m.teamLinks.refresh(chat,{final:true});
-    assert.equal(!!data().team.messages[id].direct,!fallback);
-    assert.deepEqual(ctx.store.readMessageBytes(id),bytes);
-  }
+  const id = makeId({from:'a',slug:'race'}), args = {...options,id};
+  send(ctx,args);
+  const bytes = ctx.store.readMessageBytes(id);
+  assert.equal(parseMessage(bytes).fields.taskId,undefined);
+  assert.ok(send(ctx,args).duplicate);
+  await m.teamLinks.refresh(chat,{final:true});
+  assert.equal(!!data().team.messages[id].direct,false);
+  assert.deepEqual(ctx.store.readMessageBytes(id),bytes);
   const now = new Date();
   const size = Buffer.byteLength(buildMessage({ ...options,createdAt:localTimestamp(now),from:'a' },''));
   const body = 'a'.repeat(MAX_MESSAGE_BYTES-size);
-  const limit = await sendWithContext(ctx,{ ...options,body,now },invoke);
-  assert.equal(limit.taskSkipped,'too-large');
+  const limit = send(ctx,{ ...options,body,now });
   assert.equal(ctx.store.readMessageBytes(limit.id).length, MAX_MESSAGE_BYTES);
-  await assert.rejects(sendWithContext(ctx,{ ...options,body,now,task:'new' },invoke),{kind:'too-large'});
+  assert.throws(()=>send(ctx,{ ...options,body,now,task:'new' }),{kind:'too-large'});
   assert.equal(ctx.state.outgoingIds().length,0);
   live('a').session.release();
 });

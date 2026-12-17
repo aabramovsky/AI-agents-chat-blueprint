@@ -40,7 +40,7 @@ syncBuiltinESMExports();
 const { install } = await import('../../bootstrap/install.mjs');
 const arm = () => { armed = true; };
 let result;
-try { result = { ok: true, value: install(options, { afterSelection: arm, afterIdentity: arm }) }; }
+try { result = { ok: true, value: install(options, { afterSelection: arm, afterIdentity: arm, afterMailCopy: arm }) }; }
 catch (error) { result = { ok: false, error: error.message }; }
 fs.writeFileSync(receipt, JSON.stringify({ ...result, attempted, remaining: paths.filter(file => fs.existsSync(file)) }));
 if (stop) {

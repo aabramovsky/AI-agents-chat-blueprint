@@ -6,7 +6,7 @@ import path from 'node:path';
 import { scratch, cleanup } from '../core/helpers.mjs';
 import { prepareDesktop } from '../../src/editor/native/desktop.mjs';
 
-test('composer: actual WebView2 keeps selected permissions, input undo and pending-send focus through refresh', {
+test('composer: actual WebView2 keeps permission button focus, input undo and pending-send focus through refresh', {
   skip: process.platform !== 'win32' || process.arch !== 'x64', timeout: 70000,
 }, async t => {
   const root = fileURLToPath(new URL('../../', import.meta.url));
@@ -22,13 +22,11 @@ test('composer: actual WebView2 keeps selected permissions, input undo and pendi
   assert.equal(out.error, undefined);
   assert.equal(out.retained, true);
   assert.equal(out.afterSameStateRefresh.value, 'auto');
-  assert.equal(out.afterSameStateRefresh.selectedIndex, 2);
   assert.equal(out.afterProviderChangedMode.value, 'full');
-  assert.equal(out.afterProviderChangedMode.text, 'mode full');
-  assert.equal(out.focusedSelect.value, 'full');
-  assert.equal(out.focusedSelect.active, 'agent-permissions');
-  assert.equal(out.focusedSelect.blurHandler, 'function');
-  assert.equal(out.refreshedOnBlur, 1);
+  assert.equal(out.afterProviderChangedMode.title, 'reported full');
+  assert.deepEqual(out.focusedButton, {
+    active: 'agent-permissions', retained: true, value: 'edits', title: 'reported edits', clicked: 'edits',
+  });
   assert.equal(out.sameInputNode, true);
   assert.equal(out.sameDividerNode, true);
   assert.equal(out.transcriptReplaced, true);

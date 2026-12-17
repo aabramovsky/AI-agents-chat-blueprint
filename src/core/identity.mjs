@@ -5,17 +5,21 @@ import { createHash, randomUUID } from 'node:crypto';
 import { PARTICIPANT_RE, makeId } from './ids.mjs';
 import { buildMessage, parseMessage, localTimestamp } from './format.mjs';
 import { git } from './git.mjs';
+import { conversationFiles } from './conversation-files.mjs';
 import { PARTICIPANTS_THREAD } from './views.mjs';
 
 const hash = bytes => createHash('sha256').update(bytes).digest('hex');
 const fail = (text, kind = 'bridge-conflict') => { throw Object.assign(new Error(text), { kind }); };
-export const bindingFile = root => path.join(root, '.local', 'bridge.json');
-export function readBinding(root) {
+// Open contexts pass the State or Store they already selected. Cold readers
+// may also pass a launcher root.
+export const bindingFile = source => path.join(typeof source === 'string' ? conversationFiles(source).localDir : source.localDir, 'bridge.json');
+export function readBinding(source) {
+  const file = bindingFile(source);
   let b;
-  try { b = JSON.parse(readFileSync(bindingFile(root), 'utf8')); }
-  catch (e) { if (e.code === 'ENOENT') return null; fail(`Не читается ${bindingFile(root)}. Остановите обмен и проверьте этот файл привязки; не удаляйте его для обхода ошибки. ${e.message}`); }
+  try { b = JSON.parse(readFileSync(file, 'utf8')); }
+  catch (e) { if (e.code === 'ENOENT') return null; fail(`Не читается ${file}. Остановите обмен и проверьте этот файл привязки; не удаляйте его для обхода ошибки. ${e.message}`); }
   if (b?.v !== 1 || !b.revision || !b.localMap || !b.registry || !['activating', 'active'].includes(b.state))
-    fail(`Повреждена привязка ${bindingFile(root)}. Остановите обмен и восстановите согласованную копию привязки и хранилища; не создавайте новую привязку поверх истории.`);
+    fail(`Повреждена привязка ${file}. Остановите обмен и восстановите согласованную копию привязки и хранилища; не создавайте новую привязку поверх истории.`);
   return b;
 }
 export function wireId(binding, localId) {
@@ -45,19 +49,19 @@ function allocate(b, localId) {
   return id;
 }
 export function ensureLocalIdentity(ctx, localId) {
-  if (!readBinding(ctx.root)) return localId;
+  if (!readBinding(ctx.state)) return localId;
   return ctx.state.withLock(() => {
-    const b = readBinding(ctx.root);
+    const b = readBinding(ctx.state);
     if (b.state !== 'active') fail('Соединение чата ещё активируется', 'busy');
     const id = allocate(b, localId);
-    ctx.state.writeJson(bindingFile(ctx.root), b);
+    ctx.state.writeJson(bindingFile(ctx.state), b);
     return id;
   });
 }
 
 // Called inside EVERY Store CAS attempt, after reading its expected parent.
-export function guardPublication(root, { id, bytes, bridgeRevision }) {
-  const b = readBinding(root);
+export function guardPublication(source, { id, bytes, bridgeRevision }) {
+  const b = readBinding(source);
   if (!b) {
     if (bridgeRevision) fail('Привязка соединения исчезла');
     return;
@@ -109,7 +113,7 @@ export function activateBinding(ctx, { conversationId, installationId, address, 
         || labels.has(peer.address) || owners.has(peer.installationId)) fail('Адреса и установки сторон должны различаться');
     labels.add(peer.address); owners.add(peer.installationId);
   }
-  let b = readBinding(ctx.root);
+  let b = readBinding(ctx.state);
   if (b) {
     if (b.conversationId !== conversationId || b.installationId !== installationId || b.address !== address)
       fail('Этот чат уже соединён с другим разговором');
@@ -136,15 +140,15 @@ export function activateBinding(ctx, { conversationId, installationId, address, 
   // its actual parent, including writers that won CAS just before the marker.
   b.activation = b.activation.slice(0, 1);
   ctx.state.withLock(() => {
-    const current = readBinding(ctx.root);
+    const current = readBinding(ctx.state);
     if (current) fail('Другая операция уже соединяет чат', 'busy');
-    ctx.state.writeJson(bindingFile(ctx.root), b);
+    ctx.state.writeJson(bindingFile(ctx.state), b);
   });
   return resumeActivation(ctx);
 }
 
 export function resumeActivation(ctx) {
-  let b = readBinding(ctx.root);
+  let b = readBinding(ctx.state);
   if (!b || b.state === 'active') return b;
   const marker = b.activation[0], markerBytes = Buffer.from(marker.bytes, 'base64');
   ctx.store.publish({ id: marker.id, bytes: markerBytes, author: parseMessage(markerBytes).fields.from, bridgeRevision: b.revision });
@@ -152,7 +156,7 @@ export function resumeActivation(ctx) {
   if (!first) fail('Не найдена граница соединения');
   const parent = git(ctx.store.gitDir, ['rev-parse', `${first.commit}^`]).stdout.trim();
   b = ctx.state.withLock(() => {
-    const current = readBinding(ctx.root);
+    const current = readBinding(ctx.state);
     if (current.boundaryCommit) return current;
     const old = ctx.store.load(parent);
     const locals = [...new Set(old.filter(m => m.valid).flatMap(m => [m.fields.from, m.fields.participant, ...m.fields.to]).filter(Boolean)
@@ -169,7 +173,7 @@ export function resumeActivation(ctx) {
       const bytes = Buffer.from(buildMessage(fields, previous ? parseMessage(ctx.store.readMessageBytes(previous.id, parent)).body : `Участник ${local}.`));
       current.activation.push({ id: makeId({ from: sender, slug: 'participant' }), bytes: bytes.toString('base64'), sha256: hash(bytes) });
     }
-    ctx.state.writeJson(bindingFile(ctx.root), current);
+    ctx.state.writeJson(bindingFile(ctx.state), current);
     return current;
   });
   for (const card of b.activation.slice(1)) {
@@ -177,17 +181,17 @@ export function resumeActivation(ctx) {
     ctx.store.publish({ id: card.id, bytes, author: parseMessage(bytes).fields.from, bridgeRevision: b.revision });
   }
   return ctx.state.withLock(() => {
-    b = readBinding(ctx.root);
+    b = readBinding(ctx.state);
     if (b.state === 'active') return b;
     b.boundaryCommit = parent; b.state = 'active';
-    ctx.state.writeJson(bindingFile(ctx.root), b);
+    ctx.state.writeJson(bindingFile(ctx.state), b);
     return b;
   });
 }
 
 export function registerIdentities(ctx, { installationId, registrations }) {
   return ctx.state.withLock(() => {
-    const b = readBinding(ctx.root);
+    const b = readBinding(ctx.state);
     const peer = b?.peers.find(p => p.installationId === installationId);
     if (!peer || b.state !== 'active') fail('Установка не подключена к этому чату');
     for (const row of registrations) {
@@ -199,7 +203,7 @@ export function registerIdentities(ctx, { installationId, registrations }) {
       if (!old || row.revision > old.revision)
         b.registry[row.participantId] = { installationId, participantId: row.participantId, revision: row.revision };
     }
-    ctx.state.writeJson(bindingFile(ctx.root), b);
+    ctx.state.writeJson(bindingFile(ctx.state), b);
     return b;
   });
 }

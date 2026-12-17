@@ -1,6 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { rmSync } from 'node:fs';
+import fs, { rmSync } from 'node:fs';
+import { syncBuiltinESMExports } from 'node:module';
 import path from 'node:path';
 import { initChat, openChat, join, leave, send, reply, statusOf, ChatError, EXIT } from '../../src/core/chat.mjs';
 import { inbox, notify, markInline, read, ack, wait } from '../../src/core/delivery.mjs';
@@ -109,6 +110,572 @@ test('T8: a batch is announced a limited number of times and never twice in a ro
     const repeat = notify(second.ctx, { me: 'bob', session: 'sb' });
     assert.deepEqual([repeat.notify, repeat.reason], [false, 'recently-announced']);
   } finally { cleanup(second.dir); }
+});
+
+for (const stage of ['first','inbox','reminder']) test(`two CLI pickups charge the chain once for the same ${stage} announcement`, t => {
+  const {dir,ctx} = chat();
+  t.after(()=>cleanup(dir));
+  const {id} = ask(ctx,'one question');
+  const other = openChat(dir), opts = {me:'bob',session:'sb',chain:'one'};
+  if (stage === 'inbox') inbox(ctx,opts);
+  if (stage === 'reminder') {
+    const prior = notify(ctx,{...opts,chain:null});
+    const batch = ctx.state.batch('bob',prior.token);
+    ctx.state.writeJson(ctx.state.batchPath('bob',prior.token),{...batch,announcedAt:new Date(0).toISOString()});
+  }
+  const save = ctx.state.saveBatch;
+  let winner;
+  // The other caller publishes after this one selected the same question.
+  t.mock.method(ctx.state,'saveBatch',function(...args) {
+    winner = notify(other,opts);
+    return save.apply(this,args);
+  },{times:1});
+  const late = notify(ctx,opts);
+  assert.equal(winner.notify,true);
+  assert.equal(winner.reminder,stage === 'reminder' ? 1 : 0);
+  assert.equal(late.notify,false);
+  assert.deepEqual(ctx.state.activeBatches('bob').map(b=>b.token),[winner.token]);
+  assert.equal(ctx.state.participant('bob').chains['sb|one'].count,1);
+  const result = read(ctx,{...opts,token:winner.token});
+  assert.deepEqual(result.messages.map(m=>m.id),[id]);
+  result.commit();
+});
+
+for (const first of ['inbox','notify']) test(`concurrent initial inbox and notify share one token when ${first} goes first`, t => {
+  const {dir,ctx} = chat();
+  t.after(()=>cleanup(dir));
+  ask(ctx,'one');
+  const other = openChat(dir), opts = {me:'bob',session:'sb',chain:'one'};
+  const save = ctx.state.saveBatch;
+  let early;
+  t.mock.method(ctx.state,'saveBatch',function(...args) {
+    early = (first==='inbox' ? inbox : notify)(other,opts);
+    return save.apply(this,args);
+  },{times:1});
+  const late = (first==='inbox' ? notify : inbox)(ctx,opts);
+  assert.equal(late.token,early.token);
+  assert.deepEqual(ctx.state.activeBatches('bob').map(b=>b.token),[early.token]);
+  assert.equal(notify(ctx,opts).notify,false);
+  assert.equal(ctx.state.participant('bob').chains['sb|one'].count,1);
+});
+
+for (const chain of [null,'one']) test(`an inline receipt beats a stale selection even after settlement (chain ${chain})`, t => {
+  const {dir,ctx} = chat({chainNotifications:5});
+  t.after(()=>cleanup(dir));
+  const {id} = ask(ctx,'inline');
+  if (chain) ctx.state.updateParticipant('bob',p=>({...p,chains:{'sb|one':{count:4}}}));
+  const other = openChat(dir), opts = {me:'bob',session:'sb',chain,inlineChars:3000};
+  const save = ctx.state.saveBatch;
+  let early;
+  t.mock.method(ctx.state,'saveBatch',function(...args) {
+    early = notify(other,opts);
+    assert.equal(early.inline,true);
+    markInline(other,{...opts,token:early.token});
+    assert.deepEqual(other.state.activeBatches('bob'),[]);
+    return save.apply(this,args);
+  },{times:1});
+  const late = notify(ctx,opts);
+  assert.equal(late.notify,false);
+  assert.equal(ctx.state.batches('bob').length,1);
+  const p = ctx.state.participant('bob');
+  assert.equal(p.read[id].token,early.token);
+  if (chain) assert.equal(p.chains['sb|one'].count,5);
+});
+
+test('a tool pickup rechecks a mixed idle list even if the urgent subset differs', t => {
+  const {dir,ctx} = chat();
+  t.after(()=>cleanup(dir));
+  const q = ask(ctx,'ordinary'), u = ask(ctx,'urgent',{urgent:true});
+  const other = openChat(dir), opts = {me:'bob',session:'sb',chain:'one'};
+  const save = ctx.state.saveBatch;
+  t.mock.method(ctx.state,'saveBatch',function(...args) {
+    const idle = notify(other,{...opts,boundary:'idle'});
+    assert.deepEqual(idle.messages.map(m=>m.id),[u.id,q.id]);
+    return save.apply(this,args);
+  },{times:1});
+  assert.equal(notify(ctx,{...opts,boundary:'tool'}).notify,false);
+  assert.equal(ctx.state.activeBatches('bob').length,1);
+  assert.equal(ctx.state.participant('bob').chains['sb|one'].count,1);
+});
+
+test('a mixed inbox that wins a race with tool pickup stays readable without announcing ordinary text', t => {
+  const {dir,ctx} = chat();
+  t.after(()=>cleanup(dir));
+  const q = ask(ctx,'ordinary'), u = ask(ctx,'urgent',{urgent:true});
+  const other = openChat(dir), opts = {me:'bob',session:'sb'};
+  const save = ctx.state.saveBatch;
+  let list;
+  t.mock.method(ctx.state,'saveBatch',function(...args) {
+    list = inbox(other,opts);
+    return save.apply(this,args);
+  },{times:1});
+  const note = notify(ctx,{...opts,boundary:'tool',inlineChars:3000});
+  assert.equal(note.inline,true);
+  assert.equal(list.count,2);
+  assert.deepEqual(note.messages.map(m=>m.id),[u.id]);
+  markInline(ctx,{...opts,token:note.token});
+  const rest = read(ctx,{...opts,token:list.token,unreadOnly:true});
+  assert.deepEqual(rest.messages.map(m=>m.id),[q.id]);
+  rest.commit();
+});
+
+test('an idle CLI can deliver the ordinary text without duplicating a pending urgent inline output', t => {
+  const {dir,ctx} = chat();
+  t.after(()=>cleanup(dir));
+  const q = ask(ctx,'ordinary'), u = ask(ctx,'urgent',{urgent:true});
+  const other = openChat(dir), opts = {me:'bob',session:'sb',chain:'one',inlineChars:3000};
+  const tool = notify(ctx,{...opts,boundary:'tool'});
+  assert.deepEqual(tool.messages.map(m=>m.id),[u.id]);
+  const idle = notify(other,{...opts,boundary:'idle'});
+  assert.equal(idle.inline,true);
+  assert.deepEqual(idle.messages.map(m=>m.id),[q.id]);
+  assert.ok(!idle.text.includes(u.id));
+  assert.equal(notify(ctx,opts).notify,false);
+  markInline(other,{...opts,token:idle.token});
+  assert.equal(notify(ctx,opts).notify,false);
+  markInline(ctx,{...opts,token:tool.token});
+  const p = ctx.state.participant('bob');
+  assert.equal(p.read[u.id].token,tool.token);
+  assert.equal(p.read[q.id].token,idle.token);
+  assert.equal(p.chains['sb|one'].count,2);
+});
+
+test('a partial manual read keeps the remaining inline text reserved, including through a new inbox', t => {
+  const {dir,ctx} = chat();
+  t.after(()=>cleanup(dir));
+  const other = openChat(dir), opts = {me:'bob',session:'sb',chain:'one',inlineChars:6000};
+  const a = ask(ctx,'first'), b = ask(ctx,'second',{urgent:true});
+  const first = notify(ctx,opts);
+  assert.equal(first.inline,true);
+  assert.equal(first.count,2);
+  read(other,{...opts,id:a.id}).commit();
+  for (const boundary of ['tool','idle']) {
+    assert.equal(notify(other,{...opts,boundary}).reason,'recently-announced');
+  }
+  assert.equal(other.state.participant('bob').chains['sb|one'].count,1);
+  const c = ask(ctx,'third');
+  const list = inbox(other,opts);
+  assert.deepEqual(list.messages.map(m=>m.id),[b.id,c.id]);
+  const next = notify(other,opts);
+  assert.deepEqual(next.messages.map(m=>m.id),[c.id]);
+  assert.ok(!next.text.includes(b.id));
+  markInline(other,{...opts,token:next.token});
+  assert.equal(notify(other,opts).reason,'recently-announced');
+  markInline(ctx,{...opts,token:first.token});
+  const p = other.state.participant('bob');
+  assert.equal(p.read[a.id].token,null);
+  assert.equal(p.read[b.id].token,first.token);
+  assert.equal(p.read[c.id].token,next.token);
+  assert.equal(p.chains['sb|one'].count,2);
+});
+
+test('a partially read inline offer allows the remaining message at the reminder boundary', t => {
+  const {dir,ctx} = chat();
+  t.after(()=>cleanup(dir));
+  const opts = {me:'bob',session:'sb',inlineChars:6000};
+  const a = ask(ctx,'first'), b = ask(ctx,'second');
+  const first = notify(ctx,opts);
+  read(ctx,{...opts,id:a.id}).commit();
+  assert.equal(notify(ctx,opts).reason,'recently-announced');
+  ctx.limits.reminderIntervalSeconds = 0;
+  const next = notify(ctx,opts);
+  assert.deepEqual(next.messages.map(m=>m.id),[b.id]);
+  assert.deepEqual(read(ctx,{...opts,token:first.token}).messages.map(m=>m.id),[b.id]);
+  markInline(ctx,{...opts,token:next.token});
+  assert.equal(read(ctx,{...opts,token:first.token}).printed,2);
+});
+
+for (const stale of ['inbox','notify']) test(`a stale ${stale} snapshot cannot retire a newer pending urgent output`, t => {
+  const {dir,ctx} = chat();
+  t.after(()=>cleanup(dir));
+  const other = openChat(dir), opts = {me:'bob',session:'sb',inlineChars:6000,chain:'one'};
+  const q = ask(ctx,'ordinary');
+  let u, first;
+  const active = ctx.state.activeBatches;
+  t.mock.method(ctx.state,'activeBatches',function(...args) {
+    u = ask(other,'urgent',{urgent:true});
+    first = notify(other,{...opts,boundary:'tool'});
+    return active.apply(this,args);
+  },{times:1});
+  const result = stale==='inbox' ? inbox(ctx,opts) : notify(ctx,opts);
+  assert.deepEqual(first.messages.map(m=>m.id),[u.id]);
+  assert.deepEqual(result.messages.map(m=>m.id),[q.id]);
+  assert.equal(other.state.batch('bob',first.token).state,'offered');
+  assert.equal(notify(other,{...opts,boundary:'tool'}).notify,false);
+  markInline(other,{...opts,token:first.token});
+  if (stale==='inbox') read(ctx,{...opts,token:result.token}).commit();
+  else markInline(ctx,{...opts,token:result.token});
+  assert.equal(notify(ctx,opts).notify,false);
+});
+
+for (const stale of ['inbox','idle','stop','manual','promoted']) test(`a stale ${stale} pickup cannot retire or obscure a newer urgent list`, t => {
+  const {dir,ctx} = chat({chainNotifications:3});
+  t.after(()=>cleanup(dir));
+  const other = openChat(dir), opts = {me:'bob',session:'sb',chain:'one',inlineChars:3000};
+  const tool = {...opts,boundary:'tool'};
+  const q = ask(ctx,'ordinary');
+  let u, first;
+  const active = ctx.state.activeBatches;
+  t.mock.method(ctx.state,'activeBatches',function(...args) {
+    u = ask(other,'u'.repeat(3300),{urgent:true});
+    first = stale==='manual' || stale==='promoted' ? inbox(other,{...opts,limit:1}) : notify(other,tool);
+    const offers = active.apply(this,args);
+    if (stale==='promoted') assert.equal(notify(other,tool).token,first.token);
+    return offers;
+  },{times:1});
+  const manual = stale!=='idle' && stale!=='stop';
+  const picked = manual ? inbox(ctx,opts) : notify(ctx,{...opts,boundary:stale});
+  assert.deepEqual(first.messages.map(m=>m.id),[u.id]);
+  if (manual) {
+    assert.equal(picked.token,first.token);
+    if (stale==='manual') assert.equal(notify(other,tool).token,first.token);
+  } else {
+    assert.deepEqual(picked.messages.map(m=>m.id),[u.id,q.id]);
+  }
+  assert.equal(notify(other,tool).notify,false);
+  assert.equal(other.state.participant('bob').chains['sb|one'].count,manual ? 1 : 2);
+  const reading = read(other,{...opts,token:first.token,unreadOnly:true});
+  assert.deepEqual(reading.messages.map(m=>m.id),[u.id]);
+  reading.commit();
+  if (manual) {
+    assert.deepEqual(notify(other,opts).messages.map(m=>m.id),[q.id]);
+  }
+});
+
+test('a late expiry cannot undo a full reminder prepared under the same token', t => {
+  const {dir,ctx} = chat();
+  t.after(()=>cleanup(dir));
+  const other = openChat(dir), opts = {me:'bob',session:'sb',boundary:'tool',inlineChars:6000};
+  const ordinary = ask(ctx,'ordinary');
+  const urgent = ask(other,'urgent',{urgent:true});
+  const list = notify(other,{...opts,inlineChars:0});
+  const older = ctx.state.batch('bob',list.token);
+  other.limits.reminderIntervalSeconds = 0;
+  const reminder = notify(other,opts);
+  other.limits.reminderIntervalSeconds = 120;
+  const retained = ctx.state.saveBatch({...older,state:'expired'});
+  assert.deepEqual([list.inline,reminder.inline,reminder.token],[false,true,list.token]);
+  assert.deepEqual(reminder.messages.map(m=>m.id),[urgent.id]);
+  const current = ctx.state.batch('bob',list.token);
+  assert.deepEqual(retained,current);
+  assert.deepEqual([current.state,current.inline,current.announcements],['offered',true,2]);
+  markInline(other,{...opts,token:list.token});
+  assert.equal(ctx.state.participant('bob').read[urgent.id].token,list.token);
+  assert.equal(notify(other,opts).notify,false);
+  assert.deepEqual(inbox(ctx,opts).messages.map(m=>m.id),[ordinary.id]);
+});
+
+test('a late inline receipt remains valid after a list reminder of that token only', t => {
+  const {dir,ctx} = chat({reminderIntervalSeconds:0});
+  t.after(()=>cleanup(dir));
+  const opts = {me:'bob',session:'sb'};
+  const q = ask(ctx,'first');
+  const first = notify(ctx,{...opts,inlineChars:6000});
+  const list = notify(ctx,{...opts,inlineChars:0});
+  assert.deepEqual([list.inline,list.token,list.reminder],[false,first.token,1]);
+  markInline(ctx,{...opts,token:first.token});
+  assert.equal(ctx.state.participant('bob').read[q.id].token,first.token);
+  assert.equal(read(ctx,{...opts,token:list.token,unreadOnly:true}).printed,0);
+  ask(ctx,'another');
+  const plain = notify(ctx,{...opts,inlineChars:0});
+  assert.throws(()=>markInline(ctx,{...opts,token:plain.token}),{kind:'not-inline'});
+});
+
+test('a bounded inline offer holds its existing overflow until receipt even after a partial read', t => {
+  const {dir,ctx} = chat({batchMessages:2});
+  t.after(()=>cleanup(dir));
+  const opts = {me:'bob',session:'sb',boundary:'idle',chain:'one',inlineChars:6000};
+  const a = ask(ctx,'first'), b = ask(ctx,'second'), c = ask(ctx,'third');
+  const first = notify(ctx,opts), other = openChat(dir);
+  assert.deepEqual(first.messages.map(m=>m.id),[a.id,b.id]);
+  assert.equal(first.more,1);
+  assert.equal(notify(other,opts).reason,'recently-announced');
+  read(other,{...opts,id:a.id}).commit();
+  assert.equal(notify(other,opts).reason,'recently-announced');
+  assert.equal(other.state.participant('bob').chains['sb|one'].count,1);
+  markInline(ctx,{...opts,token:first.token});
+  const next = notify(other,opts);
+  assert.deepEqual(next.messages.map(m=>m.id),[c.id]);
+  markInline(other,{...opts,token:next.token});
+  assert.equal(notify(ctx,opts).notify,false);
+});
+
+test('a bounded inline offer admits growth once, without repeating any pending output', t => {
+  const {dir,ctx} = chat({batchMessages:1});
+  t.after(()=>cleanup(dir));
+  const opts = {me:'bob',session:'sb',boundary:'idle',inlineChars:6000};
+  ask(ctx,'first');
+  const b = ask(ctx,'second');
+  const first = notify(ctx,opts);
+  const c = ask(ctx,'third');
+  const second = notify(ctx,opts);
+  assert.deepEqual(second.messages.map(m=>m.id),[b.id]);
+  assert.equal(notify(ctx,opts).notify,false);
+  markInline(ctx,{...opts,token:first.token});
+  assert.equal(notify(ctx,opts).notify,false);
+  markInline(ctx,{...opts,token:second.token});
+  assert.deepEqual(notify(ctx,opts).messages.map(m=>m.id),[c.id]);
+});
+
+test('a bounded inline tool offer holds old urgency while allowing ordinary mail at idle', t => {
+  const {dir,ctx} = chat({batchMessages:1});
+  t.after(()=>cleanup(dir));
+  const opts = {me:'bob',session:'sb',boundary:'tool',inlineChars:6000};
+  const q = ask(ctx,'ordinary');
+  const u = ask(ctx,'first',{urgent:true}), v = ask(ctx,'second',{urgent:true});
+  const first = notify(ctx,opts);
+  assert.deepEqual(first.messages.map(m=>m.id),[u.id]);
+  assert.equal(notify(ctx,opts).notify,false);
+  const other = notify(ctx,{...opts,boundary:'idle'});
+  assert.deepEqual(other.messages.map(m=>m.id),[q.id]);
+  markInline(ctx,{...opts,token:first.token});
+  assert.deepEqual(notify(ctx,opts).messages.map(m=>m.id),[v.id]);
+});
+
+for (const boundary of ['idle','stop']) test(`urgent growth after a full tool output advances once at ${boundary}`, t => {
+  const {dir,ctx} = chat({batchMessages:1});
+  t.after(()=>cleanup(dir));
+  const opts = {me:'bob',session:'sb',boundary,inlineChars:6000,chain:'one'};
+  const tool = {...opts,boundary:'tool'};
+  const a = ask(ctx,'first',{urgent:true}), b = ask(ctx,'second',{urgent:true});
+  const first = notify(ctx,tool);
+  assert.deepEqual(first.messages.map(m=>m.id),[a.id]);
+  assert.equal(notify(ctx,opts).notify,false);
+  const c = ask(ctx,'third',{urgent:true});
+  assert.equal(notify(ctx,tool).notify,false);
+  const second = notify(ctx,opts);
+  assert.equal(second.inline,true);
+  assert.deepEqual(second.messages.map(m=>m.id),[b.id]);
+  assert.equal(notify(ctx,opts).notify,false);
+  markInline(ctx,{...opts,token:second.token});
+  assert.equal(notify(ctx,opts).notify,false);
+  markInline(ctx,{...opts,token:first.token});
+  const third = notify(ctx,opts);
+  assert.deepEqual(third.messages.map(m=>m.id),[c.id]);
+  markInline(ctx,{...opts,token:third.token});
+  assert.equal(ctx.state.participant('bob').chains['sb|one'].count,3);
+});
+
+test('a fresh tool output does not take ownership of an older bounded idle offer', t => {
+  const {dir,ctx} = chat({batchMessages:1});
+  t.after(()=>cleanup(dir));
+  const opts = {me:'bob',session:'sb',boundary:'idle',inlineChars:6000};
+  ask(ctx,'first');
+  const q = ask(ctx,'next');
+  const first = notify(ctx,opts);
+  const u = ask(ctx,'urgent',{urgent:true});
+  const tool = notify(ctx,{...opts,boundary:'tool'});
+  assert.deepEqual(tool.messages.map(m=>m.id),[u.id]);
+  assert.equal(notify(ctx,opts).notify,false);
+  markInline(ctx,{...opts,token:tool.token});
+  assert.equal(notify(ctx,opts).notify,false);
+  markInline(ctx,{...opts,token:first.token});
+  assert.deepEqual(notify(ctx,opts).messages.map(m=>m.id),[q.id]);
+});
+
+test('a pending inline output still gets its own reminder after the interval', t => {
+  const {dir,ctx} = chat();
+  t.after(()=>cleanup(dir));
+  ask(ctx,'first');
+  const opts = {me:'bob',session:'sb',inlineChars:3000};
+  const first = notify(ctx,opts);
+  ask(ctx,'second');
+  const second = notify(ctx,opts);
+  assert.equal(second.count,1);
+  markInline(ctx,{...opts,token:second.token});
+  assert.equal(notify(ctx,opts).reason,'recently-announced');
+  ctx.limits.reminderIntervalSeconds = 0;
+  const reminder = notify(ctx,opts);
+  assert.deepEqual([reminder.token,reminder.reminder],[first.token,1]);
+});
+
+test('an unversioned read mark or a spent chain stops publication even with an empty offer index', t => {
+  const {dir,ctx} = chat({chainNotifications:1});
+  t.after(()=>cleanup(dir));
+  const {id} = ask(ctx,'ordinary');
+  const other = openChat(dir), opts = {me:'bob',session:'sb'};
+  const save = ctx.state.saveBatch;
+  let step = 0;
+  t.mock.method(ctx.state,'saveBatch',function(...args) {
+    if (!step++) other.state.updateParticipant('bob',p=>({...p,chains:{'sb|one':{count:1}}}));
+    else other.state.updateParticipant('bob',p=>({...p,read:{...p.read,[id]:{by:'manual'}}}));
+    return save.apply(this,args);
+  },{times:2});
+  assert.equal(notify(ctx,{...opts,chain:'one'}).reason,'chain-limit');
+  assert.equal(notify(ctx,opts).notify,false);
+  assert.equal(step,2);
+  assert.deepEqual(ctx.state.batches('bob'),[]);
+  assert.equal(ctx.state.participant('bob').chains['sb|one'].count,1);
+});
+
+function failParticipantRename(t, file, after, run) {
+  const rename = fs.renameSync;
+  const fault = t.mock.method(fs,'renameSync',(from,to)=>{
+    if (to!==file) return rename(from,to);
+    if (after) rename(from,to);
+    throw Object.assign(new Error('synthetic participant rename failure'),{code:'EBUSY'});
+  });
+  syncBuiltinESMExports();
+  try { return run(); }
+  finally {
+    fault.mock.restore();
+    syncBuiltinESMExports();
+  }
+}
+
+for (const target of ['checkpoint','primary']) test(`an unprinted CLI offer cannot spend the last charge on a failed ${target} rename`, t => {
+  const {dir,ctx} = chat({chainNotifications:1});
+  t.after(()=>cleanup(dir));
+  const q = ask(ctx,'one chance');
+  const opts = {me:'bob',session:'sb',chain:'one',inlineChars:6000};
+  const file = ctx.state.participantPath('bob')+(target==='checkpoint'?'.checkpoint':'');
+  const before = ctx.state.participant('bob');
+  assert.throws(()=>failParticipantRename(t,file,false,()=>notify(ctx,opts)),{code:'EBUSY'});
+  const other = openChat(dir);
+  assert.deepEqual(other.state.participant('bob',{repair:false}),before);
+  assert.deepEqual(other.state.activeBatches('bob'),[]);
+  const next = notify(other,opts);
+  assert.deepEqual(next.messages.map(m=>m.id),[q.id]);
+  assert.match(next.text,/one chance/);
+  markInline(other,{...opts,token:next.token});
+  const p = ctx.state.participant('bob');
+  assert.equal(p.read[q.id].token,next.token);
+  assert.equal(p.chains['sb|one'].count,1);
+});
+
+test('a full disk after checkpoint publication cannot spend the last unprinted CLI charge', t => {
+  const {dir,ctx} = chat({chainNotifications:5});
+  t.after(()=>cleanup(dir));
+  const q = ask(ctx,'last chance');
+  const opts = {me:'bob',session:'sb',chain:'one',inlineChars:6000};
+  const file = ctx.state.participantPath('bob');
+  ctx.state.updateParticipant('bob',p=>({...p,chains:{'sb|one':{count:4}}}));
+  fs.unlinkSync(file+'.checkpoint'); // Valid legacy primary without a sidecar.
+  const before = fs.readFileSync(file);
+  const open = fs.openSync, rename = fs.renameSync;
+  let published = false, denied = 0;
+  const track = t.mock.method(fs,'renameSync',(from,to)=>{
+    rename(from,to);
+    if (to === file+'.checkpoint') published = true;
+  });
+  const block = t.mock.method(fs,'openSync',(name,flags,...args)=>{
+    if (published && flags === 'wx' && name.startsWith(file+'.')) {
+      denied++;
+      throw Object.assign(new Error('participant storage full'),{code:'ENOSPC'});
+    }
+    return open(name,flags,...args);
+  });
+  syncBuiltinESMExports();
+  try {
+    assert.throws(()=>notify(ctx,opts),{code:'ENOSPC'});
+    assert.deepEqual(fs.readFileSync(file),before);
+    assert.equal(ctx.state.participant('bob',{repair:false}).chains['sb|one'].count,4);
+    assert.deepEqual(ctx.state.activeBatches('bob'),[]);
+    assert.equal(denied,1);
+  } finally {
+    track.mock.restore();
+    block.mock.restore();
+    syncBuiltinESMExports();
+  }
+  const fresh = openChat(dir);
+  const retry = notify(fresh,opts);
+  assert.equal(retry.inline,true);
+  assert.match(retry.text,/last chance/);
+  markInline(fresh,{...opts,token:retry.token});
+  const p = fresh.state.participant('bob');
+  assert.equal(p.chains['sb|one'].count,5);
+  assert.equal(p.read[q.id].token,retry.token);
+  assert.deepEqual(JSON.parse(fs.readFileSync(file+'.checkpoint','utf8')).value,p);
+  assert.equal(notify(fresh,opts).notify,false);
+});
+
+test('a CLI offer with both participant copies published retains its token and charge', t => {
+  const {dir,ctx} = chat({chainNotifications:1});
+  t.after(()=>cleanup(dir));
+  const q = ask(ctx,'one chance');
+  const opts = {me:'bob',session:'sb',chain:'one',inlineChars:6000};
+  const result = failParticipantRename(t,ctx.state.participantPath('bob'),true,()=>notify(ctx,opts));
+  assert.equal(result.inline,true);
+  const other = openChat(dir);
+  assert.deepEqual(other.state.activeBatches('bob').map(b=>b.token),[result.token]);
+  assert.equal(notify(other,opts).notify,false);
+  markInline(ctx,{...opts,token:result.token});
+  const p = other.state.participant('bob');
+  assert.equal(p.read[q.id].token,result.token);
+  assert.equal(p.chains['sb|one'].count,1);
+});
+
+test('a failed CLI charge preserves the earlier offer when new mail would replace it', t => {
+  const {dir,ctx} = chat({chainNotifications:2});
+  t.after(()=>cleanup(dir));
+  const opts = {me:'bob',session:'sb',chain:'one',inlineChars:0};
+  ask(ctx,'first');
+  const first = notify(ctx,opts);
+  ask(ctx,'next');
+  const before = ctx.state.activeBatches('bob');
+  assert.throws(()=>failParticipantRename(t,ctx.state.participantPath('bob'),false,()=>notify(ctx,opts)),{code:'EBUSY'});
+  const other = openChat(dir);
+  assert.deepEqual(other.state.activeBatches('bob'),before);
+  assert.equal(other.state.participant('bob').chains['sb|one'].count,1);
+  const next = notify(other,opts);
+  assert.notEqual(next.token,first.token);
+  assert.equal(next.count,2);
+  assert.equal(other.state.participant('bob').chains['sb|one'].count,2);
+});
+
+for (const phase of ['existing','retire','index','new']) test(`a late ${phase} rename error restores the old CLI offers`, t => {
+  const {dir,ctx} = chat({chainNotifications:1});
+  t.after(()=>cleanup(dir));
+  const opts = {me:'bob',session:'sb',chain:'one',inlineChars:6000};
+  const q = ask(ctx,'ordinary'), u = ask(ctx,'urgent',{urgent:true});
+  const previous = phase === 'existing' ? inbox(ctx,opts)
+    : notify(ctx,{...opts,boundary:'tool',chain:null,inlineChars:0});
+  const file = ctx.state.batchPath('bob',previous.token), index = path.join(path.dirname(file),'.offered');
+  const original = fs.readFileSync(file), tokens = fs.readFileSync(index);
+  const rename = fs.renameSync;
+  let failed = false;
+  const fault = t.mock.method(fs,'renameSync',(from,to)=>{
+    rename(from,to);
+    if (failed || path.dirname(to) !== path.dirname(file)) return;
+    const hit = phase === 'index' ? to === index : phase === 'new' ? to !== index && to !== file : to === file;
+    if (!hit) return;
+    failed = true;
+    throw Object.assign(new Error('synthetic error after rename'),{code:'EIO'});
+  });
+  syncBuiltinESMExports();
+  try { assert.throws(()=>notify(ctx,opts),{code:'EIO'}); }
+  finally { fault.mock.restore(); syncBuiltinESMExports(); }
+  assert.ok(failed);
+  const other = openChat(dir);
+  assert.deepEqual(fs.readFileSync(file),original);
+  assert.deepEqual(fs.readFileSync(index),tokens);
+  assert.deepEqual(other.state.batches('bob').filter(b=>b.state==='offered').map(b=>b.token),[previous.token]);
+  const retry = notify(other,opts);
+  assert.equal(retry.inline,true);
+  assert.deepEqual(retry.messages.map(m=>m.id),[u.id,q.id]);
+  markInline(other,{...opts,token:retry.token});
+  assert.equal(other.state.participant('bob').chains['sb|one'].count,1);
+});
+
+test('the chain charge is visible at publication even to a disjoint urgent pickup', t => {
+  const {dir,ctx} = chat({chainNotifications:1});
+  t.after(()=>cleanup(dir));
+  const q = ask(ctx,'ordinary');
+  const other = openChat(dir), opts = {me:'bob',session:'sb',chain:'one'};
+  const save = ctx.state.saveBatch;
+  let spent, next, urgent;
+  t.mock.method(ctx.state,'saveBatch',function(...args) {
+    const result = save.apply(this,args);
+    spent = other.state.participant('bob').chains?.['sb|one']?.count;
+    urgent = ask(other,'urgent',{urgent:true});
+    next = notify(other,{...opts,boundary:'tool'});
+    return result;
+  },{times:1});
+  assert.deepEqual(notify(ctx,opts).messages.map(m=>m.id),[q.id]);
+  assert.equal(spent,1);
+  assert.equal(next.reason,'chain-limit');
+  assert.equal(ctx.state.participant('bob').chains['sb|one'].count,1);
+  assert.deepEqual(notify(ctx,{...opts,boundary:'tool',chain:'two'}).messages.map(m=>m.id),[urgent.id]);
 });
 
 test('T8: total cap per session and chain is not reset by anything but a new chain', () => {
@@ -231,6 +798,47 @@ test('an urgent message is not hidden behind a backlog of requests; alternating 
   } finally { cleanup(dir); }
 });
 
+test('a mixed reminder waits for idle while a wholly urgent batch can be repeated at a tool boundary', () => {
+  const { dir, ctx } = chat({ reminderIntervalSeconds: 0 });
+  try {
+    const next = boundary => notify(ctx, { me: 'bob', session: 'sb', boundary });
+    ask(ctx, 'ordinary');
+    ask(ctx, 'urgent', { urgent: true });
+    const mixed = next('idle');
+    assert.deepEqual([mixed.count, mixed.urgent], [2, 1]);
+    assert.equal(next('tool').notify, false);
+    const idle = next('idle');
+    assert.deepEqual([idle.token, idle.reminder], [mixed.token, 1]);
+    read(ctx, { me: 'bob', token: mixed.token }).commit();
+    ask(ctx, 'urgent alone', { urgent: true });
+    const urgent = next('tool'), repeated = next('tool');
+    assert.deepEqual([repeated.token, repeated.reminder, repeated.urgent], [urgent.token, 1, 1]);
+  } finally { cleanup(dir); }
+});
+
+test('an oversized list skips a second body read and a short message still renders in full', () => {
+  const { dir, ctx } = chat();
+  try {
+    const long = ask(ctx, 'длинное\n'+'я'.repeat(3000));
+    const blob = ctx.store.load().find(m=>m.id===long.id).blob;
+    const readBlobs = ctx.store.readBlobs.bind(ctx.store);
+    let reads=0;
+    ctx.store.readBlobs = ids=>{
+      if (ids.includes(blob)) reads++;
+      return readBlobs(ids);
+    };
+    const pick=()=>notify(ctx,{me:'bob',session:'sb',inlineChars:2000});
+    const list=pick();
+    assert.equal(list.inline,false);
+    assert.ok(reads<=1,'no retry to render an impossible inline prompt');
+    const result = read(ctx,{me:'bob',token:list.token});
+    assert.ok(result.text.includes('я'.repeat(3000)));
+    result.commit();
+    ask(ctx, 'привет');
+    assert.equal(pick().inline,true);
+  } finally { cleanup(dir); }
+});
+
 test('an arrival beyond a full batch is announced once, even after the reminder cap', () => {
   const { dir, ctx } = chat({ batchMessages: 3, reminderIntervalSeconds: 0 });
   const next = (boundary = 'stop') => notify(ctx, { me: 'bob', session: 'sb', boundary });
@@ -318,6 +926,39 @@ test('0.2: a batch that does not fit falls back to the list and the read command
     assert.throws(() => markInline(ctx, { me: 'bob', token: notice.token }), error => error.kind === 'not-inline');
     assert.equal(notify(ctx, { me: 'alice', session: 'sa' }).notify, false, 'without a budget the behaviour is as before');
   } finally { cleanup(dir); }
+});
+
+test('wait checks a due mailbox once and charges one announcement', async t => {
+  const {dir,ctx} = chat();
+  t.after(()=>cleanup(dir));
+  const opts = {me:'bob',session:'sb',chain:'one',inlineChars:3000,timeoutMs:1};
+  const q = ask(ctx,'wake');
+  const head = t.mock.method(ctx.store,'head');
+  const offers = t.mock.method(ctx.state,'activeBatches');
+  const lock = t.mock.method(ctx.state,'acquireLock');
+  const result = await wait(ctx,opts);
+  assert.deepEqual(result.notify.messages.map(m=>m.id),[q.id]);
+  assert.deepEqual([head,offers,lock].map(mock=>mock.mock.callCount()),[1,1,1]);
+  assert.equal(ctx.state.participant('bob').chains['sb|one'].count,1);
+  assert.equal((await wait(ctx,opts)).wake,false);
+  markInline(ctx,{...opts,token:result.notify.token});
+  assert.equal(ctx.state.participant('bob').read[q.id].token,result.notify.token);
+});
+
+test('wait refreshes activity when quiet and rechecks mail even after a missed signal', async t => {
+  const {dir,ctx} = chat();
+  t.after(()=>cleanup(dir));
+  const opts = {me:'bob',session:'sb',timeoutMs:1};
+  const epoch = new Date(0).toISOString();
+  ctx.state.updateParticipant('bob',p=>({...p,session:{...p.session,lastActive:epoch}}));
+  assert.equal((await wait(ctx,opts)).wake,false);
+  assert.notEqual(ctx.state.participant('bob').session.lastActive,epoch);
+  const q = ask(ctx,'wake without a new signal');
+  const signal = fs.readFileSync(ctx.state.signalFile,'utf8');
+  ctx.state.updateParticipant('bob',p=>({...p,quiet:{signal,at:Date.now(),reasons:{idle:'nothing-unread'}}}));
+  const result = await wait(ctx,opts);
+  assert.equal(result.wake,true);
+  assert.deepEqual(result.notify.messages.map(m=>m.id),[q.id]);
 });
 
 test('0.2: wait hands over the notification itself', async () => {

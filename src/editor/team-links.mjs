@@ -11,11 +11,11 @@ export const emptyTeam = () => ({ messages: {}, turns: {} });
 export function importMessages(data, rows, changes) {
   const team = data.team ??= emptyTeam();
   for (const row of rows) {
-    const { claim, ...message } = row;
+    const { claim, createdHere, ...message } = row;
     const old = team.messages[row.id];
     if (old && old.sha !== row.sha) throw Error('Message changed');
     if (claim) {
-      const issue = data.issues?.[row.id];
+      const issue = data.issues?.[row.id] ?? (createdHere && { mode:'new', at:row.at, claim });
       if (issue && !row.bad && !row.sources.length && equal(issue.claim, claim)) {
         const id = claim.taskId;
         if (issue.mode === 'new' && !data.tasks[id] && !data.flow?.closed[id]) {
@@ -61,8 +61,12 @@ export function resolveMessages(data) {
   return resolved;
 }
 
-function confirmed(input, agent) {
-  if (input.batch.member !== (agent.generation ?? null)) return null;
+function confirmed(input, agent, history) {
+  // Only the checked journal can attribute a past run to its original
+  // member. A live context always requires the current generation.
+  if (input.batch.member !== (agent.generation ?? null) &&
+      (!input.modern || !input.id || history?.byId.get(input.id) !== input ||
+       !Object.hasOwn(input.batch,'member'))) return null;
   const proofs = input.history.filter(h => h.status === 'accepted' && h.key && h.attempt);
   const h = proofs[0];
   if (!h || proofs.some(p => p.key !== h.key || p.delivery !== h.delivery)) return null;
@@ -123,18 +127,22 @@ export function trackInputs(data, chat, agent, journal, changes) {
   const index = journal.dialogue.state;
   const byKey = new Map();
   for (const input of journal.dialogue.team) {
-    const h = confirmed(input, agent);
+    const h = confirmed(input, agent, journal.dialogue);
     if (!h) continue;
-    if (!byKey.has(h.key)) byKey.set(h.key, []);
-    byKey.get(h.key).push(evidence(input, h));
+    const member = input.batch.member;
+    if (!byKey.has(h.key)) byKey.set(h.key, {member,deliveries:[]});
+    const group = byKey.get(h.key);
+    if (group.member !== member) group.mixed = true;
+    group.deliveries.push(evidence(input, h));
   }
   if (!byKey.size) return;
   const team = data.team ??= emptyTeam();
   index.rows.forEach((row, i) => {
-    const deliveries = byKey.get(row.key);
-    if (!deliveries || !row.started) return;
+    const group = byKey.get(row.key);
+    if (!group || group.mixed || !row.started) return;
+    const {member,deliveries} = group;
     const ref = ids(chat, agent, index, row), key = digest(ref);
-    const member = agent.generation ?? null;
+    if (data.facts[key] && data.facts[key].member !== member) return;
     if (!data.facts[key]) {
       data.sources[key] = member;
       data.facts[key] = { ref, number: i + 1, name: agent.name, member, provider: row.provider ?? null,

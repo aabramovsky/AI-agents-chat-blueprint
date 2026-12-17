@@ -1,16 +1,19 @@
 // One installed chat: opening, creating, joining, sending, status.
 import { existsSync, readFileSync } from 'node:fs';
-import { randomBytes } from 'node:crypto';
+import { randomBytes, randomUUID } from 'node:crypto';
 import os from 'node:os';
 import path from 'node:path';
 import { Store, StoreError, sha256 } from './store.mjs';
 import { bodyBytes, fileProofs, intentOf, receipt, sameReceipt, signature, validReceipt } from './message-intent.mjs';
 import { State } from './state.mjs';
-import { isAssignment, buildMessage, validateNew, parseMessage, localTimestamp, nameProblem } from './format.mjs';
+import { MAX_MESSAGE_BYTES, buildMessage, validateNew, parseMessage, localTimestamp, nameProblem } from './format.mjs';
 import { makeId, resolveRef, slugify, isValidNewId, parseId, PARTICIPANT_RE, RefError, normalizeThread } from './ids.mjs';
 import { buildIndex, owedBy, owedTo, isAddressedTo, requiresAction, currentSummaries, roster, withdrawnByAuthor,
   PARTICIPANTS_THREAD, RULES_THREAD } from './views.mjs';
-import { readBinding, normalizeSnapshot, wireId, participantIdentity, ensureLocalIdentity, resumeActivation } from './identity.mjs';
+import { readBinding, wireId, participantIdentity, ensureLocalIdentity, resumeActivation } from './identity.mjs';
+import { conversationFiles } from './conversation-files.mjs';
+import { fullHeaders, mailHeaders } from './mail-index.mjs';
+import { readMark } from './keyed-participants.mjs';
 
 export const EXIT = { OK: 0, USAGE: 1, NOTHING: 3, CONFLICT: 4, TRANSPORT: 5, INTERNAL: 10 };
 
@@ -25,18 +28,23 @@ export const DEFAULT_LIMITS = {
   chainNotifications: 5, sessionAliveSeconds: 900, readOutputBytes: 60000, noticeChars: 3000, inlineChars: 0,
 };
 
-export function openChat(root) {
+export function openChat(root, { verifyStore } = {}) {
   const chatRoot = path.resolve(root);
-  const gitDir = path.join(chatRoot, 'store.git');
-  if (!Store.exists(gitDir)) throw new ChatError(`not an agents-chat installation: ${chatRoot} (no store.git)`, EXIT.USAGE, 'no-chat');
-  const state = new State(path.join(chatRoot, '.local'));
-  state.ensure();
+  const files = conversationFiles(chatRoot);
+  const { gitDir, localDir } = files;
+  verifyStore?.(gitDir, files);
+  if (!Store.exists(gitDir)) {
+    if (files.isolated) throw new ChatError(`Cannot open ${path.join(gitDir,'HEAD')}`, EXIT.INTERNAL, 'store-unreadable');
+    throw new ChatError(`not an agents-chat installation: ${chatRoot} (no store.git)`, EXIT.USAGE, 'no-chat');
+  }
+  const state = new State(localDir, files);
   const config = state.config();
+  state.ensure();
   const ctx = { root: chatRoot, state, store: new Store(gitDir, { signalFile: state.signalFile }), config,
     limits: { ...DEFAULT_LIMITS, ...(config.limits ?? {}) } };
-  if (readBinding(chatRoot)?.state === 'activating') {
+  if (readBinding(state)?.state === 'activating') {
     try { resumeActivation(ctx); }
-    catch (error) { error.message = `Соединение не завершено (${path.join(chatRoot, '.local', 'bridge.json')}). Повторное открытие продолжит ту же операцию; файл привязки не удаляйте. ${error.message}`; throw error; }
+    catch (error) { error.message = `Соединение не завершено (${path.join(localDir, 'bridge.json')}). Повторное открытие продолжит ту же операцию; файл привязки не удаляйте. ${error.message}`; throw error; }
   }
   return ctx;
 }
@@ -44,12 +52,11 @@ export function openChat(root) {
 /** Create the installation data. `adoptRemote(store)` fetches an existing chat and returns its head. */
 export function initChat(root, { chatId, remote = null, adoptRemote = null } = {}) {
   const chatRoot = path.resolve(root);
-  const gitDir = path.join(chatRoot, 'store.git');
-  const state = new State(path.join(chatRoot, '.local'));
-  if (Store.exists(gitDir)) {
-    state.ensure();
+  const { gitDir, localDir, isolated } = conversationFiles(chatRoot);
+  if (isolated || Store.exists(gitDir)) {
     return { created: false, ...openChat(chatRoot) };
   }
+  const state = new State(localDir);
   state.ensure();
   if (adoptRemote) Store.adopt(gitDir, adoptRemote, { signalFile: state.signalFile });
   else Store.create(gitDir, { chatId, signalFile: state.signalFile });
@@ -60,18 +67,19 @@ export function initChat(root, { chatId, remote = null, adoptRemote = null } = {
   return { created: true, adopted: Boolean(adoptRemote), ...openChat(chatRoot) };
 }
 
-/** Messages and derived index at the current head. Header parsing is cached by blob id. */
-export function snapshot(ctx) {
+// Public full view and narrow command views share the same pinned index.
+export function snapshot(ctx, query) {
   for (let attempt = 0; attempt < 3; attempt++) {
-  const binding = readBinding(ctx.root);
-  const head = ctx.store.head();
-  const cache = ctx.state.loadCache();
-  const before = cache.size;
-  const raw = ctx.store.load(head, cache);
-  if (cache.size !== before) ctx.state.saveCache(cache);
-  if (JSON.stringify(binding) !== JSON.stringify(readBinding(ctx.root))) continue;
-  const messages = normalizeSnapshot(ctx, head, raw, binding);
-  return { head, messages, index: buildIndex(messages), binding };
+    const binding = readBinding(ctx.state);
+    const head = ctx.readHead ? ctx.readHead() : ctx.store.head();
+    if (!head) throw new StoreError('Cannot read the conversation head','corrupt');
+    const scope = query && {...query};
+    const messages = mailHeaders(ctx,head,binding,scope);
+    if (JSON.stringify(binding) !== JSON.stringify(readBinding(ctx.state))) continue;
+    return { head, messages, index:scope?.index ?? buildIndex(messages), binding,
+      ...(scope?.partialRoster && {partialRoster:true}),
+      ...(scope?.candidates && {candidates:scope.candidates}),
+      ...(scope?.afterBaseline && {afterBaseline:scope.afterBaseline}), ...(scope?.total!=null && {total:scope.total}) };
   }
   throw new ChatError('Связь чата меняется; повторите чтение', EXIT.CONFLICT, 'busy');
 }
@@ -81,9 +89,9 @@ export function sessionAlive(session, limits, now = Date.now()) {
 }
 
 /** Participant state for a command; verifies the session binding and records activity. */
-export function requireParticipant(ctx, me, session = null, { touch = true } = {}) {
+export function requireParticipant(ctx, me, session = null, { touch = true, activity = true } = {}) {
   if (!PARTICIPANT_RE.test(me ?? '')) throw new ChatError('a participant id is required: --as <id>', EXIT.USAGE, 'no-participant');
-  const current = ctx.state.participant(me);
+  const current = ctx.state.participant(me,{activity,shared:true});
   if (!current?.baseline) throw new ChatError(`participant ${me} has not completed joining on this machine: run join --as ${me}`, EXIT.CONFLICT, 'not-joined');
   if (session && !current.session?.sid) {
     throw new ChatError(`participant ${me} has no session bound: run join --as ${me} --session ${session}`, EXIT.CONFLICT, 'not-bound');
@@ -93,7 +101,12 @@ export function requireParticipant(ctx, me, session = null, { touch = true } = {
       + `${sessionAlive(current.session, ctx.limits) ? ' --takeover' : ''}`, EXIT.CONFLICT, 'session-mismatch');
   }
   if (!touch) return current;
-  return ctx.state.updateParticipant(me, p => ({ ...p, session: { ...(p.session ?? {}), lastActive: new Date().toISOString() } }));
+  return ctx.state.updateParticipant(me, p => {
+    if (p?.session?.sid !== current.session?.sid || p?.session?.run !== current.session?.run ||
+        p?.session?.joinedAt !== current.session?.joinedAt)
+      throw new ChatError('session binding changed', EXIT.CONFLICT, 'session-mismatch');
+    return { ...p, session: { ...(p.session ?? {}), lastActive: new Date().toISOString() } };
+  });
 }
 
 const ageOf = (message, now = Date.now()) => {
@@ -104,14 +117,68 @@ const ageOf = (message, now = Date.now()) => {
 export const brief = (m, extra = {}) => ({ id: m.id, from: m.fields.from, thread: m.fields.thread, type: m.fields.type,
   needs_reply: m.fields.needsReply, urgent: m.fields.urgent, bytes: m.bytes, first_line: m.firstLine, ...extra });
 
-/** Unread messages of a participant in arrival order, after the sifting of section 8.2. */
-export function unreadOf(ctx, snap, me, participantState) {
+export function mailboxQuery(me, state) {
+  return {me,read:state.read,baseline:state.baseline,version:state.markVersion,previous:state.previousMark};
+}
+
+function unreadCandidates(snap, me, participantState, {excludeCards=false, messages=snap.messages} = {}) {
   me = wireId(snap.binding, me);
-  const history = new Set(participantState.baseline ? ctx.store.listMessages(participantState.baseline).map(e => e.id) : []);
   const read = participantState.read ?? {};
-  return snap.messages.filter(m => isAddressedTo(m, me, snap.index) && !history.has(m.id) && !read[m.id]
+  // A guest count already checked every ordinary candidate against this
+  // exact reader. Cards, full views and new readers still need their checks.
+  const checked = excludeCards && snap.candidates && snap.checkedRead===read;
+  return messages.filter(m => (m.fields?.type === 'participant'
+      ? !excludeCards : !snap.candidates || snap.candidates.has(m.id))
+    && isAddressedTo(m, me, snap.index) && (checked || !readMark(read,m.id))
     && !snap.index.supersededBy.has(m.id)
     && !(m.fields.needsReply && withdrawnByAuthor(m, snap.index)));
+}
+
+function sinceJoin(ctx, snap, baseline, candidates) {
+  const old = ctx.store.presentAt(baseline,
+    candidates.filter(m=>!snap.afterBaseline?.has(m.id)).map(m=>m.id));
+  return candidates.filter(m => !old.has(m.id));
+}
+
+export function unreadOf(ctx, snap, me, participantState, options) {
+  return sinceJoin(ctx,snap,participantState.baseline,unreadCandidates(snap,me,participantState,options));
+}
+
+/** Load fresh readers inside each receipt snapshot. Null asks for a fresh roster. */
+export function unreadCounts(ctx, roster, loadReaders) {
+  if (typeof loadReaders !== 'function') throw new TypeError('Expected a guest reader factory');
+  // The header index has its own transaction. Pin registrations and all
+  // receipt lookups together even if the index is disabled.
+  const collect = source => {
+    const states = loadReaders();
+    let views;
+    if (states.size && source.partialRoster) {
+      const query = {rosterIds:roster.index.rosterIds,
+        mailboxes:Array.from(states,([me,state])=>({...mailboxQuery(me,state),countOnly:true}))};
+      if (mailHeaders(ctx,roster.head,roster.binding,query) === null) return {missingIndex:true};
+      if (query.stale) return null;
+      views = query.views;
+    }
+    const selected = Array.from(states,([me,state])=>{
+      const snap = views?.get(me) ?? source;
+      return {me,snap,baseline:state.baseline,candidates:unreadCandidates(snap,me,state,{excludeCards:true})};
+    });
+    return {selected};
+  };
+  const page = source => ctx.state.keyed ? ctx.state.keyed.readPage(()=>collect(source)) : collect(source);
+  let result = page(roster);
+  if (result?.missingIndex) {
+    // Release the first snapshot before Git, then start with fresh readers.
+    const messages = fullHeaders(ctx,roster.head,roster.binding);
+    result = page({messages,binding:roster.binding,index:buildIndex(messages)});
+  }
+  if (!result) return null;
+  if (roster.partialRoster && result.selected.length &&
+      JSON.stringify(roster.binding) !== JSON.stringify(readBinding(ctx.state))) return null;
+  const counts = new Map();
+  for (const {me,snap,baseline,candidates} of result.selected)
+    counts.set(me,sinceJoin(ctx,snap,baseline,candidates).length);
+  return counts;
 }
 
 /**
@@ -122,14 +189,14 @@ export function join(ctx, { me, session = 'manual', harness = null, roleFile = n
   if (name !== null && nameProblem(name)) throw new ChatError(nameProblem(name), EXIT.USAGE, 'invalid-name');
   if (name !== null) name = name.trim().normalize('NFC');
   const sender = ensureLocalIdentity(ctx, me);
-  const joinedAt = new Date().toISOString();
+  const joinedAt = new Date().toISOString(), run = randomUUID();
   let existing;
   ctx.state.updateParticipant(me, p => {
     if (p?.session?.sid && p.session.sid !== session && sessionAlive(p.session, ctx.limits) && !takeover)
       throw new ChatError(`participant ${me} is already served by a live session (${p.session.sid}, ${p.session.harness ?? 'unknown harness'}); use --takeover to replace it`, EXIT.CONFLICT, 'occupied');
     existing = p;
     return { v: 1, participant: me, ...(p ?? {}),
-      session: { sid: session, harness, joinedAt, lastActive: joinedAt } };
+      session: { sid: session, run, harness, joinedAt, lastActive: joinedAt } };
   });
   try {
     let snap = snapshot(ctx);
@@ -151,7 +218,7 @@ export function join(ctx, { me, session = 'manual', harness = null, roleFile = n
     const firstTime = !existing?.baseline;
     const hadHistory = snap.messages.some(m => m.fields.type !== 'participant');
     const next = ctx.state.updateParticipant(me, p => {
-      if (p?.session?.sid !== session) throw new ChatError('session binding changed during join', EXIT.CONFLICT, 'occupied');
+      if (p?.session?.run !== run) throw new ChatError('session binding changed during join', EXIT.CONFLICT, 'occupied');
       return { v: 1, participant: me, read: {}, chains: {}, ...p,
         baseline: p.baseline ?? snap.head, baselineAt: p.baselineAt ?? new Date().toISOString() };
     });
@@ -160,7 +227,7 @@ export function join(ctx, { me, session = 'manual', harness = null, roleFile = n
     const rules = currentSummaries(snap.index, RULES_THREAD).at(-1);
     const now = Date.now();
     return {
-      participant: me, name: displayName ?? me, session, joined_first_time: firstTime, card: card?.id ?? null, card_published: published,
+      participant: me, name: displayName ?? me, session, run, joined_first_time: firstTime, card: card?.id ?? null, card_published: published,
       role: card ? parseMessage(ctx.store.readMessageBytes(card.id)).body.trim() : null,
       rules: rules ? parseMessage(ctx.store.readMessageBytes(rules.id)).body.trim() : null,
       unread: unread.length, action: unread.filter(m => requiresAction(m, sender, snap.index)).length,
@@ -176,7 +243,7 @@ export function join(ctx, { me, session = 'manual', harness = null, roleFile = n
       roster: snap.index.rosterIds,
     };
   } catch (error) {
-    ctx.state.updateParticipant(me, p => p?.session?.sid === session && p.session.joinedAt === joinedAt
+    ctx.state.updateParticipant(me, p => p?.session?.sid === session && p.session.run === run
       ? { ...p, session: existing?.session ?? null } : null);
     throw error;
   }
@@ -186,14 +253,14 @@ export function join(ctx, { me, session = 'manual', harness = null, roleFile = n
  * End the binding of a session that is closing. Only the bound session can do it; for any other
  * session this is a no-op. After it a new session may join without --takeover.
  */
-export function leave(ctx, { me, session } = {}) {
+export function leave(ctx, { me, session, run } = {}) {
   if (!PARTICIPANT_RE.test(me ?? '')) throw new ChatError('a valid participant id is required: --as <id>', EXIT.USAGE, 'no-participant');
   if (!session) throw new ChatError('leave needs the id of the session that is ending: --session <sid>', EXIT.USAGE, 'no-session');
   // The check and the change happen under one lock: a late SessionEnd must not wipe a binding that
   // another session took in the meantime.
   let left = false;
   ctx.state.updateParticipant(me, p => {
-    if (!p?.session?.sid || p.session.sid !== session) return null;
+    if (!p?.session?.sid || p.session.sid !== session || (run && p.session.run !== run)) return null;
     left = true;
     return { ...p, session: null, lastSession: { ...p.session, endedAt: new Date().toISOString() } };
   });
@@ -243,7 +310,8 @@ function sentReceipt(ctx, id) {
 function checkDraft(draft) {
   const { id, intent, bytes, attachments } = draft;
   if (intent === undefined) return; // Only a missing field is legacy.
-  if (!sameReceipt(intent, receipt(id, intent?.hash, bytes, attachments))) collision(id);
+  if (!sameReceipt(intent, receipt(id, intent?.hash, bytes, attachments,
+    intent?.v === 2 ? parseMessage(bytes).fields.taskId : undefined))) collision(id);
 }
 
 // Called with the per-ID lock held. Check the actual published attachments even
@@ -255,7 +323,7 @@ function verifyPublished(ctx, id, bytes, head, proof) {
     if (!content || sha256(content) !== hash) collision(id);
     return { name, bytes: content };
   });
-  if (proof && !sameReceipt(proof, receipt(id, proof.hash, bytes, files))) collision(id);
+  if (proof && !sameReceipt(proof, receipt(id, proof.hash, bytes, files, proof.v === 2 ? parsed.fields.taskId : undefined))) collision(id);
   return parsed;
 }
 
@@ -264,10 +332,18 @@ function publishDraft(ctx, draft) {
   checkDraft(draft);
   const parsed = parseMessage(bytes);
   try {
-    const result = ctx.store.publish({ id, bytes, attachments, author: parsed.fields.from,
+    const check = () => {
+      const origin = draft.origin;
+      if (!origin) return; // previously prepared by a legacy client
+      const current = ctx.state.inspectSession(origin.me);
+      if ((current?.run ?? current?.joinedAt ?? null) !== origin.run ||
+          wireId(readBinding(ctx.state),origin.me) !== parsed.fields.from)
+        throw new ChatError('participant session changed before publication',EXIT.CONFLICT,'session-mismatch');
+    };
+    const result = ctx.store.publish({ id, bytes, attachments, author: parsed.fields.from, check,
       subject: parsed.fields.from + ': ' + (parsed.fields.thread || parseId(id)?.slug || 'message'), bridgeRevision });
     ctx.state.withOutgoing(id, () => {
-      const head = ctx.store.head();
+      const head = parsed.fields.attachments.length ? ctx.store.head() : undefined;
       const actual = ctx.store.readMessageBytes(id, head);
       if (!actual?.equals(bytes)) collision(id);
       verifyPublished(ctx, id, actual, head, intent);
@@ -320,10 +396,14 @@ export function retryOutgoing(ctx) {
  * The exact bytes are stored as a draft before publication, so a repeated call with the same id
  * republishes the same message instead of creating another one.
  */
-function prepare(ctx, options) {
+function prepare(ctx, options, pinned) {
   const { me, id: givenId = null } = options;
-  requireParticipant(ctx, me, options.session ?? null);
-  const snap = snapshot(ctx), sender = wireId(snap.binding, me);
+  const participant = requireParticipant(ctx, me, options.session ?? null);
+  const originSession = {me, run:participant.session?.run ?? participant.session?.joinedAt ?? null};
+  const refs = [givenId,options.replyTo,options.taskFrom,options.supersedes,
+    ...(options.closes ?? []).flatMap(v=>String(v).split(','))];
+  const suffix = givenId ? null : pinned?.suffix ?? randomBytes(6).toString('hex');
+  const snap = pinned?.snap ?? snapshot(ctx,{refs:[...refs,suffix]}), sender = wireId(snap.binding, me);
   if (givenId) {
     if (!isValidNewId(givenId) || parseId(givenId).from !== sender) throw new ChatError(`--id must be a message id of ${sender}`, EXIT.USAGE, 'bad-id');
   }
@@ -370,17 +450,15 @@ function prepare(ctx, options) {
   fields.thread = normalizeThread(fields.thread);
 
   const id = givenId ?? makeId({ from: sender, slug: options.slug ? slugify(options.slug) : slugify(normalizeBody(body).split('\n')[0] || fields.type),
-    now: options.now ?? new Date(), existingIds: ids });
+    now: options.now ?? new Date(), existingIds: ids, suffix });
   const bridgeRevision = snap.binding?.revision ?? null;
   const request = { id, fields, mode, all, machine: ctx.config.machine, bridgeRevision,
     body: signature(bodyBytes(body)), files: fileProofs(attachments) };
   const hash = intentOf(request);
-  const known = givenId && (snap.index.byId.has(id) || existsSync(ctx.state.outgoingDir(id)) || existsSync(ctx.state.sentPath(id)));
-  const ask = !known && (mode === 'new' || mode === 'auto' && isAssignment(fields));
-  return { request, hash, ask, attachments, body, snap };
+  return { request, hash, attachments, body, snap, me, originSession };
 }
 
-function finish(ctx, prepared, grant) {
+function finish(ctx, prepared) {
   const { request, hash, attachments, body, snap } = prepared;
   const { id, mode, fields, bridgeRevision } = request;
   const chosen = ctx.state.withOutgoing(id, () => {
@@ -400,36 +478,25 @@ function finish(ctx, prepared, grant) {
       if (draft) return { draft, retried: true };
       return { id, commit: snap.index.byId.get(id)?.arrival.commit ?? head, duplicate: true, retried: true };
     }
-    if (grant?.conflict) collision(id);
-    if (grant?.tooLarge && mode === 'new') throw new ChatError('message with task metadata is too large', EXIT.USAGE, 'too-large');
-    if (!grant?.fields && mode === 'new') throw new ChatError('Cannot verify this session for --task new');
-    if ((readBinding(ctx.root)?.revision ?? null) !== bridgeRevision) collision(id);
-    let final = fields;
-    if (grant?.fields) {
-      final = grant.fields;
-      if (grant.hash !== hash || intentOf({ ...request, fields: final }) !== hash ||
-          validateNew(final, body).length || !final.taskId) collision(id);
-    }
+    if ((readBinding(ctx.state)?.revision ?? null) !== bridgeRevision) collision(id);
+    // The first draft wins, including its timestamp and task ID. No Editor,
+    // report, or per-platform credential service participates in publication.
+    if (mode === 'new' && !ctx.state.participant(prepared.me)?.session?.joinedAt)
+      throw new ChatError('Join before starting a task', EXIT.CONFLICT, 'not-bound');
+    const final = mode === 'new' ? { ...fields, taskId: randomUUID() } : fields;
     const bytes = Buffer.from(buildMessage(final, body));
-    const intent = receipt(id, hash, bytes, attachments);
-    ctx.state.saveOutgoing(id, bytes, attachments, bridgeRevision, intent);
-    return { draft: { id, bytes, attachments, bridgeRevision, intent }, retried: false };
+    if (bytes.length > MAX_MESSAGE_BYTES) throw new ChatError('message too large', EXIT.USAGE, 'too-large');
+    const intent = receipt(id, hash, bytes, attachments, final.taskId);
+    const origin = prepared.originSession;
+    ctx.state.saveOutgoing(id,bytes,attachments,bridgeRevision,intent,origin);
+    return { draft:{ id,bytes,attachments,bridgeRevision,intent,origin }, retried:false };
   });
   if (!chosen.draft) return chosen;
-  return { id, ...publishDraft(ctx, chosen.draft), retried: chosen.retried,
-    ...(!chosen.retried && grant?.tooLarge && { taskSkipped: 'too-large' }) };
+  return { id, ...publishDraft(ctx, chosen.draft), retried: chosen.retried };
 }
 
 export function send(ctx, options) {
-  return finish(ctx, prepare(ctx, options), null);
-}
-
-export async function sendWithContext(ctx, options, invoke) {
-  const prepared = prepare(ctx, options);
-  const request = prepared.request;
-  let grant;
-  if (prepared.ask && invoke) grant = await invoke(ctx.root, options.me, request);
-  return finish(ctx, prepared, grant);
+  return finish(ctx, prepare(ctx, options));
 }
 
 /**
@@ -438,12 +505,13 @@ export async function sendWithContext(ctx, options, invoke) {
  */
 export function reply(ctx, { me, ref, type = null, body, session = null, needsReply = false, urgent = false, closes = [], attach = [], taskStage } = {}) {
   requireParticipant(ctx, me, session, { touch: false });
-  const snap = snapshot(ctx);
+  const suffix = randomBytes(6).toString('hex');
+  const snap = snapshot(ctx,{refs:[ref,suffix,...closes.flatMap(v=>String(v).split(','))]});
   const id = resolveOrThrow(ref, snap.messages.map(m => m.id), 'reply');
   const original = snap.index.byId.get(id);
   if (original.fields.from === wireId(snap.binding, me)) throw new ChatError('this is your own message: use send to follow up on it', EXIT.USAGE, 'own-message');
-  return send(ctx, { me, session, to: [original.fields.from], thread: original.fields.thread,
-    type: type ?? (original.fields.type === 'review-request' ? 'review' : 'answer'), replyTo: id, needsReply, urgent, closes, attach, body, taskStage });
+  return finish(ctx,prepare(ctx, { me, session, to: [original.fields.from], thread: original.fields.thread,
+    type: type ?? (original.fields.type === 'review-request' ? 'review' : 'answer'), replyTo: id, needsReply, urgent, closes, attach, body, taskStage },{suffix,snap}));
 }
 
 /** Counters and warnings for one participant. */
@@ -479,14 +547,12 @@ export function statusOf(ctx, me, session = null) {
   };
 }
 
-export function who(ctx) {
-  const snap = snapshot(ctx);
-  const local = new Map(ctx.state.participants().map(id => [id, ctx.state.participant(id)]));
+export function who(ctx, snap = snapshot(ctx,{roster:true}), readLocal = id => ctx.state.participant(id,{shared:true})) {
   return roster(snap.index).map(row => {
     const identity = participantIdentity(snap.binding, row.id);
     const machine = identity.installationId === snap.binding?.installationId ? snap.binding
       : snap.binding?.peers.find(p => p.installationId === identity.installationId);
-    const state = identity.localAgentId ? local.get(identity.localAgentId) : null;
+    const state = identity.localAgentId ? readLocal(identity.localAgentId) : null;
     const card = row.cards.filter(c => c.fields.from === row.id).at(-1);
     return { id: row.id, ...identity, machineAddress: machine?.address ?? null, machineName: machine?.displayName ?? machine?.address ?? null,
       name: card?.fields.displayName ?? row.id, cards: row.cards.map(c => c.id), last_message_at: row.lastMessageAt,

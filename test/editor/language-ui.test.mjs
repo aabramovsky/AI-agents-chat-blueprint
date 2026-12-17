@@ -121,6 +121,44 @@ test('language switch: English window without Russian labels; draft, attachments
   check(group.scrollWidth<=group.clientWidth+1&&[...group.children].every(n=>{const r=n.getBoundingClientRect();return r.width>0&&r.left>=sidebar.left-1&&r.right<=sidebar.right+1;}),'the switch fits in the sidebar at '+width);
  }
  shell.style.width='';
+ {
+  const previous=api,updates=[],perm=()=>document.querySelector('#agent-permissions');
+  api=async(path,method,body)=>{updates.push({path,method,body});};
+  check(perm().textContent==='Permissions: ?'&&perm().title.includes('not reported'),'unconfirmed permissions stay unknown');
+  member.permissionState={effective:'full'};
+  renderMain();
+  const button=perm(),model=document.querySelector('.model-settings-trigger');
+  check(button.textContent==='Permissions: FA'&&button.title.startsWith('The provider confirmed')&&button.title.includes('run commands'),'confirmed access and its meaning');
+  check(button.getAttribute('aria-haspopup')==='dialog'&&button.querySelector('svg')&&
+   button.getBoundingClientRect().right<=model.getBoundingClientRect().left,'permissions before model');
+  button.click();
+  const choice=mode=>d().querySelector('input[name=permissions][value="'+mode+'"]');
+  const applyPermission=()=>d().querySelector('.dialog-footer .primary');
+  check(d().open&&choice('full').checked&&applyPermission().disabled&&leftovers(d()).length===0,'English picker with current mode');
+  choice('ask').click();renderMain();
+  check(choice('ask').checked&&updates.length===0,'refresh preserves unapplied choice');
+  d().querySelector('.dialog-footer button').click();
+  check(!d().open&&updates.length===0,'cancelling keeps original mode');
+  perm().click();choice('manual').click();applyPermission().click();await settle();
+  check(!d().open&&updates.length===1&&updates[0].method==='POST'&&updates[0].path==='/api/chats/c1/agents/lead/permissions'&&
+   updates[0].body.permissions==='manual','only Apply changes the selected agent');
+  api=async()=>{renderMain();throw Error('provider refused');};
+  perm().click();choice('ask').click();applyPermission().click();await settle();
+  check(d().open&&d().querySelector('.form-error').textContent==='provider refused'&&
+   !perm().disabled&&!choice('ask').disabled&&perm().textContent==='Permissions: FA','refusal preserves confirmed mode and allows retry');
+  d().close();
+  member.permissionState={effective:'full',pending:'manual'};member.permissions='manual';renderMain();
+  check(perm().textContent==='Permissions: FA → SA'&&perm().title.includes('next turn'),'show both current and scheduled mode');
+  member.provider='claude';member.permissions='full';member.permissionState={effective:'auto'};
+  member.permissionOptions=permissionOptions('claude',{full:'Blocked by local policy'});renderMain();
+  check(perm().textContent==='Permissions: A!'&&perm().title.includes('Full access')&&perm().title.includes('Blocked by local policy'),'actual Claude mode, request and reason');
+  perm().click();
+  check(choice('auto').checked&&choice('full').disabled&&d().innerText.includes('Blocked by local policy'),'unavailable mode explained in dialog');
+  d().close();delete member.permissionOptions;
+  member.provider='opencode';member.permissions='ask';member.state='stopped';delete member.permissionState;renderMain();
+  check(perm().textContent==='Permissions: CA'&&perm().title.includes('next start'),'stopped agent shows the saved mode');
+  member.provider='codex';member.permissions='full';member.state='idle';api=previous;renderMain();
+ }
  editChat(null,'p1');found=leftovers(d());check(d().open&&found.length===0,'new team form in English: '+ascii(found.slice(0,8)));d().close();
  selectedChat=null;renderMain();document.querySelector('.topbar-actions').lastElementChild.click();
  found=leftovers(d());check(d().open&&found.length===0,'project settings in English: '+ascii(found.slice(0,8)));d().close();
@@ -243,6 +281,30 @@ test('language switch: English window without Russian labels; draft, attachments
  sent=await save();check(sent.method==='POST'&&sent.path==='/api/chats'&&sent.body.agents[0].defaultName===undefined,'a copy carries no mark');
  const savedBefore=saved.length;await changeLanguage('ru');await changeLanguage('en');check(saved.length===savedBefore,'a language switch saves no team');
  check(requests.every(r=>r.path==='/api/settings/language'||r.path==='/api/command'||teamPaths.includes(r.path)||r.path==='/api/chats/cc/delivery'&&r.method==='GET'),'the window sent only the language, the machine status, the saved forms and delivery reads');
+ const previousApi=api, resumes=[];
+ api=async(path,method,body)=>{
+  if(path==='/api/chats/cc/delivery'&&method==='POST'){
+   resumes.push(body);delete delivery.pickupFailures;
+   delivery.messages[0].recipients[0].reason='due';
+   return {checking:true};
+  }
+  return previousApi(path,method,body);
+ };
+ for(const [lang,name,action] of [['ru','Управляющий агент','Возобновить доставку'],['en','Control agent','Resume delivery']]){
+  await changeLanguage(lang);
+  const request={agentId:'controller',resume:true,key:'failure-'+lang};
+  delivery.pickupFailures=[{agentId:'controller',code:'EPERM',retry:request}];
+  delivery.messages[0].recipients[0].reason='pickupFailed';
+  openDelivery(cc);await deliveryNames(2);
+  const warning=box().querySelector('.delivery-paused');
+  check(warning?.textContent.includes(name)&&warning.textContent.includes('EPERM')&&warning.querySelector('button').textContent===action,'delivery warning and action in '+lang);
+  check(box().querySelector('.delivery-recipient.pending').textContent.includes(t('ui.delivery.pickupFailed')),'pending row explains the write error');
+  warning.querySelector('button').click();
+  for(let n=0;n<100&&warning.isConnected;n++)await sleep(10);
+  check(!warning.isConnected&&same(resumes.at(-1),request),'resume submits the exact current failure and refreshes');
+  box().close();
+ }
+ check(resumes.length===2,'one request per click');
  const samples=[[0,0],[100,100],[900,0],[200,25]];
  const usageReads=[];
  let unavailable=false;

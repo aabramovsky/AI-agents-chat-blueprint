@@ -16,13 +16,13 @@ export class StorageHealth {
   }
   view() { return this.fault ? { ...this.fault, buffered: this.buffer.length, dropped: [...this.gaps.values()].reduce((a, b) => a + b, 0) } : null; }
   error() { return editorError('storage-unavailable', 'errors.storage.unavailable', {}, this.view()); }
-  probe() {
-    try { return this.check(); }
+  probe(recordFor) {
+    try { return this.check(recordFor); }
     catch (error) { return failedProbe(error); }
   }
-  require() {
+  require(recordFor) {
     if (this.fault) throw this.error();
-    const result = this.probe();
+    const result = this.probe(recordFor);
     if (!result.ok) { this.fail(result); throw this.error(); }
   }
   fail(reason) {
@@ -45,9 +45,12 @@ export class StorageHealth {
   }
   record(agentId, type, data, { required = false } = {}) {
     const at = new Date().toISOString();
-    try { this.require(); return this.append(agentId, type, data, at); }
+    try { this.require(agentId); return this.append(agentId, type, data, at); }
     catch (error) {
-      this.fail(this.probe().ok ? failedProbe(error) : this.probe());
+      if (!this.fault) {
+        const result = this.probe();
+        this.fail(result.ok ? failedProbe(error) : result);
+      }
       if (required) throw this.error();
       this.enqueue(agentId, type, data, at); return null;
     }
