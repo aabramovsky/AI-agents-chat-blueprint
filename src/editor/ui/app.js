@@ -137,7 +137,8 @@ let state = { projects: [], chats: [], providers: [] },
   tokenRefresh = null,
   modalBusy = false;
 const limits = createLimits({ el, button, api, selected: () => currentAgent()?.provider });
-const renderTools = createToolRail({ rail: $("#tool-rail"), el, icon });
+const chatRun = createChatRun();
+const renderTools = createToolRail({ rail: $("#tool-rail"), el, icon, onShow: chatRun.hide });
 const sidebar = createSidebar({
   tools: $("#tool-rail"),
   shell: $("#app"), panel: $("#sidebar"), content: $("#sidebar-content"),
@@ -317,8 +318,50 @@ function compareTool(project, chat) {
     run: () => showComparison({ el, button, api, messageText, state, chat, project, limits }) };
 }
 
-function openTasks(c, source) {
-  return showTasks({ el, button, api, messageText, chat: c, source });
+function openTasks(c, { source, initial } = {}) {
+  return showTasks({ el, button, api, messageText, chat: c, source, initial });
+}
+
+// One bubble for the whole dialog, including older rows appended on demand.
+function tokenHints(dialog) {
+  const hint = el("div", { class: "token-hint", hidden: "", "aria-hidden": "true" });
+  dialog.append(hint);
+  let target, timer, x;
+  function hide() {
+    if (!target) return;
+    clearTimeout(timer);
+    target = null;
+    hint.hidden = true;
+  }
+  dialog.onpointerover = event => {
+    if (event.pointerType === "touch") return;
+    const node = event.target.closest("[aria-description], [data-cost-source]");
+    x = event.clientX;
+    if (node === target) return;
+    hide();
+    if (!node) return;
+    target = node;
+    timer = setTimeout(() => {
+      if (!dialog.open || !node.isConnected) return hide();
+      const source = node.dataset.costSource;
+      const text = node.closest("[aria-description]").getAttribute("aria-description");
+      hint.textContent = source ? text + "\n" + t("ui.tokenHelp.costSource", { source }) : text;
+      hint.hidden = false;
+      const rect = node.getBoundingClientRect();
+      const { width, height } = hint.getBoundingClientRect();
+      const top = rect.bottom + height + 16 <= innerHeight ? rect.bottom + 8 : rect.top - height - 8;
+      hint.style.left = Math.max(8, Math.min(x - width / 2, innerWidth - width - 8)) + "px";
+      hint.style.top = Math.max(8, top) + "px";
+    }, 400);
+  };
+  dialog.onpointerdown = dialog.onpointerleave = dialog.onkeydown = hide;
+  dialog.addEventListener("scroll", hide, true);
+  window.addEventListener("resize", hide);
+  dialog.addEventListener("close", () => {
+    hide();
+    window.removeEventListener("resize", hide);
+  }, { once: true });
+  return hide;
 }
 
 function openTokenUsage(c, agent) {
@@ -328,26 +371,37 @@ function openTokenUsage(c, agent) {
   const context = el("p", { class: "token-context" }, contextLabel(agent.tokenUsage?.contextWindow).detail);
   const note = el("p", { class: "token-note", role: "status" }, t("ui.tokens.loading"));
   const rows = el("tbody");
-  const columns = [t("ui.tokens.turn"), t("ui.tokens.finished"), t("ui.tokens.input"), t("ui.tokens.cached"), t("ui.tokens.cacheShare"),
-    t("ui.tokens.output"), t("ui.tokens.reasoning"), t("ui.tokens.fresh"), t("ui.tokens.total"),
-    t("ui.limits.cost"), t("ui.limits.model"), t("ui.tasks.task")];
+  const columns = [
+    [t("ui.tokens.turn"), t("ui.tokenHelp.turn")], [t("ui.tokens.finished"), t("ui.tokenHelp.finished")],
+    [t("ui.tokens.input"), t("ui.tokenHelp.input")], [t("ui.tokens.cached"), t("ui.tokenHelp.cached")],
+    [t("ui.tokens.cacheShare"), t("ui.tokenHelp.cacheShare")], [t("ui.tokens.output"), t("ui.tokenHelp.output")],
+    [t("ui.tokens.reasoning"), t("ui.tokenHelp.reasoning")], [t("ui.tokens.fresh"), t("ui.tokenHelp.fresh")],
+    [t("ui.tokens.total"), t("ui.tokenHelp.total")], [t("ui.limits.cost"), t("ui.tokenHelp.cost")],
+    [t("ui.limits.model"), t("ui.tokenHelp.model")], [t("ui.tasks.task"), t("ui.tokenHelp.task")],
+  ];
   const list = el("div", { class: "token-list", hidden: "" }, el("table", {},
-    el("thead", {}, el("tr", {}, columns.map(label => el("th", { scope: "col" }, label)))), rows));
+    el("thead", {}, el("tr", {}, columns.map(([label, hint]) =>
+      el("th", { scope: "col", "aria-description": hint }, label)))), rows));
   let selected, viewer;
   const all = el("input", { type: "checkbox", onchange: () => load() });
   const unassigned = el("input", { type: "checkbox", onchange: () => load() });
-  const assign = source => openTasks(c, source);
+  const assign = source => openTasks(c, { source });
   const open = button(t("ui.turn.open"), () => showSelected(), "primary small");
   open.disabled = true;
   const current = () => d.open && chat()?.id === c.id && currentAgent()?.id === agent.id &&
     currentAgent()?.generation === agent.generation;
   function select(tr, row) {
-    selected = { tr, row };
-    open.disabled = !row.turnRef;
+    if (selected?.tr !== tr) {
+      selected?.tr.removeAttribute("aria-current");
+      tr.setAttribute("aria-current", "true");
+      selected = { tr, row };
+      open.disabled = !row.turnRef;
+    }
     tr.focus({ preventScroll: true });
   }
-  function showSelected() {
+  function showSelected(preferTask = false) {
     if (!current() || !selected?.row.turnRef || viewer) return;
+    if (preferTask && selected.row.task?.id) return openTasks(c, { initial: selected.row.task.id });
     const top = list.scrollTop, left = list.scrollLeft;
     viewer = showTurn({ el, button, api, messageText, assign, ref: selected.row.turnRef, all: all.checked,
       onClose() {
@@ -376,7 +430,7 @@ function openTokenUsage(c, agent) {
     });
   }
   const selection = turnSelection({ el, button, api, messageText, dialog: d, rows, current, assign,
-    openOne: showSelected, focus: select, endpoint: url.replace(/token-usage$/, "turn-selections") });
+    openOne: () => showSelected(true), focus: select, endpoint: url.replace(/token-usage$/, "turn-selections") });
   const more = button(t("ui.tokens.older"), () => load(before), "small");
   more.hidden = true;
   const number = new Intl.NumberFormat(currentLanguage());
@@ -390,13 +444,15 @@ function openTokenUsage(c, agent) {
     if (cached < input && share > 0.999) return ">" + percent.format(0.999);
     return percent.format(share);
   };
-  const stat = (label, value) => el("div", {}, el("span", {}, label), el("strong", {}, value));
+  const stat = (label, value, hint) => el("div", { "aria-description": hint },
+    el("span", {}, label), el("strong", {}, value));
   let before, loaded = agent.tokenUsage?.turns ?? 0, request, taskRevision;
   watchTasks(d, c.id, revision => {
     if (revision == null || taskRevision == null || revision > taskRevision) load();
     selection.changed(revision);
   });
   async function load(cursor) {
+    hideHint();
     request?.abort();
     const controller = request = new AbortController();
     if (!cursor) {
@@ -414,6 +470,7 @@ function openTokenUsage(c, agent) {
       }
       const data = await api(url + "?" + query, "GET", undefined, { signal: controller.signal });
       if (controller.signal.aborted || !d.open) return;
+      hideHint();
       if (!cursor) {
         taskRevision = data.taskRevision;
         unassigned.disabled = taskRevision == null;
@@ -423,9 +480,12 @@ function openTokenUsage(c, agent) {
       }
       const total = data.input + data.output;
       summary.replaceChildren(...(data.measured ? [
-        stat(t("ui.tokens.total"), numeric(total)), stat(t("ui.tokens.cached"), numeric(data.cached)),
-        stat(t("ui.tokens.cacheShare"), cacheShare(data)), stat(t("ui.tokens.fresh"), numeric(total - data.cached)),
-        ...(data.costs ?? []).map(cost => stat(t("ui.limits.coverage", { n: cost.measured, total: data.turns }), displayCost(cost))),
+        stat(t("ui.tokens.total"), numeric(total), t("ui.tokenHelp.total")),
+        stat(t("ui.tokens.cached"), numeric(data.cached), t("ui.tokenHelp.cached")),
+        stat(t("ui.tokens.cacheShare"), cacheShare(data), t("ui.tokenHelp.shareSummary")),
+        stat(t("ui.tokens.fresh"), numeric(total - data.cached), t("ui.tokenHelp.fresh")),
+        ...(data.costs ?? []).map(cost => stat(t("ui.limits.coverage", { n: cost.measured, total: data.turns }),
+          displayCost(cost), t("ui.tokenHelp.costSummary"))),
       ] : []));
       const coverage = data.turns
         ? t("ui.tokens.coverage", { measured: numeric(data.measured), turns: numeric(data.turns) })
@@ -440,7 +500,7 @@ function openTokenUsage(c, agent) {
           el("td", {}, Number.isFinite(end.getTime()) ? date.format(end) : "—"),
           el("td", {}, numeric(row.input)), el("td", {}, numeric(row.cached)), el("td", {}, cacheShare(row)),
           values.map(n => el("td", {}, numeric(n))),
-          el("td", { title: row.cost?.source ?? "" }, displayCost(row.cost)), el("td", {}, row.model || "—"),
+          el("td", { "data-cost-source": row.cost?.source }, displayCost(row.cost)), el("td", {}, row.model || "—"),
           el("td", { class: "task-badge" }, row.task ? [row.task.title, row.task.mixed && t("ui.tasks.mixed"),
             row.task.extra && "+" + row.task.extra].filter(Boolean).join(" · ") :
             row.taskUnconfirmed ? t('ui.marker.unconfirmed') : "—"));
@@ -472,6 +532,7 @@ function openTokenUsage(c, agent) {
     context, summary, el("div", { class: "token-tools" }, note,
       el("label", {}, all, t("ui.turn.all")), el("label", {}, unassigned, t("ui.tasks.none"))), list, selection.panel, el("div", { class: "dialog-footer" }, el("p", { class: "dialog-note" },
       t("ui.tokens.explain"), " ", t("ui.limits.estimate")), more, open));
+  const hideHint = tokenHints(d);
   document.body.append(d);
   d.addEventListener("close", () => { tokenRefresh = null; viewer?.close(); request?.abort(); d.remove(); }, { once: true });
   d.showModal();
@@ -1055,14 +1116,16 @@ function renderMain() {
   if (state.problems?.length) next.append(el('details', { class: 'offline-banner' },
     el('summary', {}, t("ui.main.problems", { count: state.problems.length })),
     state.problems.map(problem => el('p', {}, el('strong', {}, problem.path), el('br'), problem.detail))));
-  if (!chat() || !currentAgent()) clearTurnFocus();
-  if (chat()) renderChat(next);
+  const current = chat();
+  if (!current || !currentAgent()) clearTurnFocus();
+  if (current) renderChat(next, current);
   else if (project()) renderProject(next);
   else renderHome(next);
-  const key = chat() ? draftKey(selectedChat, currentAgent()) : '';
+  const key = current ? draftKey(selectedChat, currentAgent()) : '';
   if (!key || main.dataset.composerKey !== key || !retainComposer(main, next)) main.replaceChildren(...next.childNodes);
   main.dataset.composerKey = key;
   mountAgentTabs(main, tabPosition, focus);
+  chatRun.mounted(current, tabPosition?.chat !== selectedChat, focus);
   composerResize.mount();
   for (const node of main.querySelectorAll("details[data-item]"))
     if (expanded.has(node.dataset.item)) node.open = true;
@@ -1227,6 +1290,105 @@ function renderProject(main) {
     );
   main.append(page);
 }
+// Both start buttons share one command and one hint across tab and transcript updates.
+function createChatRun() {
+  const control = el("button", { type: "button", class: "chat-run-button" });
+  const startLabel = el("span");
+  const start = button(startLabel, null, "start-agents", "play");
+  const center = el("div", { class: "session-start" }, start);
+  const hint = el("div", { class: "chat-run-hint", role: "tooltip", hidden: "" });
+  const box = el("div", { class: "chat-run" }, control, hint);
+  let timer, path;
+  function hide() {
+    if (hint.hidden) return;
+    clearTimeout(timer);
+    timer = undefined;
+    hint.hidden = true;
+    if (hint.parentElement !== box) box.append(hint);
+  }
+  function positionHint() {
+    // A banner above the tabs can disappear before the hint expires.
+    const target = hint.parentElement === center ? start : control;
+    hint.classList.toggle("above", target.getBoundingClientRect().top >= hint.offsetHeight + 16);
+  }
+  function show(target = control) {
+    if (document.querySelector("dialog[open]")) return;
+    // Transfer the same explanation, cancelling the automatic hint at the top.
+    if (hint.parentElement !== target.parentElement) {
+      hide();
+      target.parentElement.append(hint);
+    }
+    hint.hidden = false;
+    positionHint();
+  }
+  function transcriptMounted(focus) {
+    if (!center.parentElement) return;
+    if (!center.isConnected) {
+      center.remove();
+      if (hint.parentElement === center) hide();
+    } else if (focus === start) start.focus({ preventScroll: true });
+  }
+  for (const target of [control, start]) {
+    target.onpointerenter = event => { if (event.pointerType !== "touch") show(target); };
+    target.onfocus = event => { if (event.relatedTarget && target.matches(":focus-visible")) show(target); };
+    target.onpointerleave = target.onblur = () => {
+      if (!timer && hint.parentElement === target.parentElement) hide();
+    };
+    target.onclick = () => {
+      if (!target.isConnected || (target === start && control.dataset.tool !== "play")) return;
+      hide();
+      act(path);
+    };
+  }
+  document.addEventListener("keydown", event => { if (event.key === "Escape") hide(); });
+  return {
+    hide,
+    transcriptMounted,
+    emptyStart() {
+      const label = t("ui.chat.startAgents");
+      if (startLabel.textContent !== label) startLabel.textContent = label;
+      return center;
+    },
+    render(c, retry) {
+      const stop = ["running", "starting", "stopping"].includes(c.state);
+      const resume = !stop && c.agents.some(agent => agent.session?.id);
+      const [label, description] = stop
+        ? retry ? [t("ui.chat.retryStop"), t("ui.chat.retryStopHint")] : [t("ui.chat.stop"), t("ui.chat.stopHint")]
+        : resume ? [t("ui.chat.continue"), t("ui.chat.continueHint")] : [t("ui.chat.start"), t("ui.chat.startHint")];
+      const glyph = stop ? "stop" : "play";
+      if (control.dataset.tool !== glyph) {
+        hide();
+        control.dataset.tool = glyph;
+        control.replaceChildren(icon(glyph));
+      }
+      if (control.getAttribute("aria-label") !== label) {
+        control.setAttribute("aria-label", label);
+        control.setAttribute("aria-description", description);
+        start.setAttribute("aria-description", description);
+        hint.replaceChildren(el("strong", {}, label), description);
+      }
+      path = `/api/chats/${c.id}/${stop ? "stop" : "start"}`;
+      return box;
+    },
+    mounted(current, entering, focus) {
+      transcriptMounted(entering ? null : focus);
+      if (!box.isConnected) {
+        box.remove(); // Release the detached tab row when leaving a chat.
+        return hide();
+      }
+      if (focus === control) control.focus({ preventScroll: true });
+      if (!entering) {
+        if (!hint.hidden) positionHint();
+        return;
+      }
+      hide();
+      if (current.state === "stopped") {
+        show();
+        if (!hint.hidden) timer = setTimeout(hide, 3500);
+      }
+    },
+  };
+}
 let tabResize;
 function mountAgentTabs(main, previous, focus) {
   tabResize?.disconnect();
@@ -1291,15 +1453,12 @@ function mountAgentTabs(main, previous, focus) {
   tabResize = new ResizeObserver(layout);
   tabResize.observe(strip.parentElement);
 }
-function renderChat(main) {
-  const c = chat(),
-    p = project(),
+function renderChat(main, c) {
+  const p = project(),
     a = currentAgent();
   if (!a) return renderTools([]);
   selectedAgent = a.id;
-  const running = ["running", "starting", "stopping"].includes(c.state);
   const unconfirmed = c.agents.filter(x => x.stopUnconfirmed);
-  const hasContext = c.agents.some((x) => agentState(x, c).sessionId);
   renderTools([
     { id: "tasks", label: t("ui.tasks.title"), hint: t("ui.rail.tasks"), run: () => openTasks(c) },
     !c.control && compareTool(p, c),
@@ -1313,11 +1472,6 @@ function renderChat(main) {
       run: () => editChat(null, c.projectId, c) },
     !c.control && { id: "telegram", label: "Telegram", hint: t("ui.rail.telegram"), run: () => mapTelegramChat(c) },
     machineChatTool(c),
-    !c.removing && (running
-      ? { id: "run", icon: "stop", label: unconfirmed.length ? t("ui.chat.retryStop") : t("ui.chat.stop"),
-          hint: unconfirmed.length ? t("ui.rail.retryStop") : t("ui.rail.stop"), run: () => act(`/api/chats/${c.id}/stop`) }
-      : { id: "run", icon: "play", label: hasContext ? t("ui.chat.continue") : t("ui.chat.start"),
-          hint: hasContext ? t("ui.rail.continue") : t("ui.rail.start"), run: () => act(`/api/chats/${c.id}/start`) }),
     { id: "gear", label: t("ui.chat.settings"), hint: c.control ? t("ui.rail.appearance") : t("ui.rail.chat"),
       run: () => editChatSettings(c) },
   ]);
@@ -1375,6 +1529,7 @@ function renderChat(main) {
   add.title = t("ui.chat.addAgent");
   add.disabled = !!c.removing || !!c.storageFault || !["running", "stopped"].includes(c.state);
   if (!c.control) tabRow.append(add);
+  if (!c.removing) tabRow.append(chatRun.render(c, unconfirmed.length));
   const s = agentState(a, c);
   let session = el("section", {
     class: "session",
@@ -1708,8 +1863,7 @@ function openDelivery(c) {
             message.truncated ? el("p", { class: "help" }, t("ui.delivery.truncated")) : null,
             el("div", { class: "delivery-message-footer" },
               el("span", {}, t("ui.delivery.thread", { thread: message.thread })),
-              message.task && button(message.task.title, () => showTasks({ el, button, api, messageText,
-                chat: c, initial: message.task.id }), "small quiet"),
+              message.task && button(message.task.title, () => openTasks(c, { initial: message.task.id }), "small quiet"),
               message.needsReply ? el("span", {}, t("ui.delivery.needsReply")) : null,
               message.urgent ? el("span", {}, t("ui.delivery.urgent")) : null,
             ),
@@ -1765,6 +1919,7 @@ function fillTranscript(transcript, c, a) {
             : t("ui.session.emptyText"),
         ),
         a.prompt ? el("div", { class: "role-preview" }, a.prompt) : null,
+        c.state === "stopped" && !c.removing ? chatRun.emptyStart() : null,
       ),
     );
   else for (const e of groupEvents(log)) transcript.append(renderEvent(e, a));
@@ -1790,8 +1945,10 @@ function renderTranscript() {
       (node) => node.dataset.item,
     ),
   );
+  const focus = document.activeElement;
   transcript.replaceChildren();
   fillTranscript(transcript, c, a);
+  chatRun.transcriptMounted(focus);
   for (const node of transcript.querySelectorAll("details[data-item]"))
     if (expanded.has(node.dataset.item)) node.open = true;
   transcript.scrollTop = bottom ? transcript.scrollHeight : top;
@@ -3191,7 +3348,8 @@ function machineChatTool(c) {
   const link = linkOf(c.id);
   if (!link && !hasReadyPeer()) return null;
   return { id: "link", label: link ? t("ui.chatLink.button", { state: linkState(link) }) : t("ui.chatLink.connectButton"),
-    status: link?.reconciling ? "preparing" : link?.state, hint: t("ui.rail.link"), run: () => showChatLink(c) };
+    status: link?.reconciling ? "preparing" : link?.state,
+    hint: link ? t("ui.rail.linkExisting") : t("ui.rail.link"), run: () => showChatLink(c) };
 }
 
 async function showChatLink(c) {

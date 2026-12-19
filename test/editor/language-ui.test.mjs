@@ -309,15 +309,16 @@ test('language switch: English window without Russian labels; draft, attachments
  }
  check(resumes.length===2,'one request per click');
  const samples=[[0,0],[100,100],[900,0],[200,25]];
- const usageReads=[];
+ const usageReads=[],otherReads=[];
  let unavailable=false;
  api=async path=>{
-  if(!path.includes('/token-usage?'))throw Error('unexpected request '+path);
+  if(!path.includes('/token-usage?')){otherReads.push(path);throw Error('unexpected request '+path);}
   const filtered=path.includes('unassigned=1');
   usageReads.push(filtered);
   if(filtered&&unavailable)throw Object.assign(Error('storage unavailable'),{code:'conflict'});
-  const rows=samples.map(([input,cached],i)=>({number:4-i,input,cached,output:100,turnRef:{endSeq:4-i},
-   task:i||unavailable?undefined:{title:'QA',mixed:true,extra:1}}));
+  const rows=samples.map(([input,cached],i)=>({number:4-i,input,cached,output:100,turnRef:i===3?null:{endSeq:4-i},
+   cost:i===0?{source:'standard-20261213',unit:'credits',amount:1}:null,
+   task:i||unavailable?undefined:{id:'qa',title:'QA',mixed:true,extra:1}}));
   return {turns:4,measured:4,taskRevision:unavailable?null:0,input:1200,cached:125,output:400,rows:filtered?rows.slice(1):rows};
  };
  openTokenUsage(cc,cc.agents[0]);await sleep(10);
@@ -325,6 +326,49 @@ test('language switch: English window without Russian labels; draft, attachments
  check(stats.querySelector('.task-badge').textContent==='QA · Mixed · +1'&&stats.textContent.includes('Unassigned')&&stats.textContent.includes('Add to task'),'task badge, filter and action use English');
  check(stats.querySelector('.token-summary > :nth-child(3)').textContent==='Cache share10.4%','cache share uses total cached divided by total input');
  check(same([...stats.querySelectorAll('tbody tr')].map(row=>row.cells[4].textContent),['—','100%','0%','12.5%']),'per-turn cache shares include zero input and exclude output');
+ const headers=[...stats.querySelectorAll('thead th')],tip=stats.querySelector('.token-hint');
+ const helpKeys=['turn','finished','input','cached','cacheShare','output','reasoning','fresh','total','cost','model','task'];
+ check(headers.length===helpKeys.length&&headers.every((h,i)=>h.getAttribute('aria-description')===t('ui.tokenHelp.'+helpKeys[i])),
+   'each column explains its own metric');
+ const hover=async(node,key,x,extra='')=>{
+   node.dispatchEvent(new PointerEvent('pointerover',{bubbles:true,pointerType:'mouse',clientX:x}));
+   await sleep(460);
+   const r=tip.getBoundingClientRect();
+   check(!tip.hidden&&tip.textContent===t('ui.tokenHelp.'+key)+extra&&r.left>=0&&r.right<=innerWidth&&r.top>=0&&r.bottom<=innerHeight,
+     'visible token help for '+key);
+ };
+ const [linked,free,last,unreadable]=stats.querySelectorAll('tbody tr');
+ await hover(headers[0],'turn',5);
+ await hover(headers[11],'task',innerWidth-5);
+ await hover(linked.cells[2],'openTask',500);
+ await hover(linked.cells[9],'openTask',800,'\\n'+t('ui.tokenHelp.costSource',{source:'standard-20261213'}));
+ await hover(free.cells[3],'openTurn',500);
+ stats.querySelector('.token-list').dispatchEvent(new Event('scroll'));
+ check(tip.hidden,'scroll dismisses the row hint');
+ const marked=()=>[...stats.querySelectorAll('tbody input')].map(b=>b.checked);
+ const here=row=>stats.querySelectorAll('tr[aria-current=true]').length===1&&row.matches('[aria-current=true]');
+ unreadable.cells[1].click();
+ check(here(unreadable)&&unreadable.getAttribute('aria-description')===t('ui.tokenHelp.unavailable')&&
+   stats.querySelector('.dialog-footer .primary').disabled&&unreadable.querySelector('input').disabled,'unavailable rows do not promise a dialogue');
+ linked.cells[4].click();
+ check(here(linked)&&!marked().some(Boolean)&&!stats.querySelector('.dialog-footer .primary').disabled,'ordinary click highlights only');
+ free.cells[0].dispatchEvent(new MouseEvent('click',{bubbles:true,ctrlKey:true,shiftKey:true}));
+ await sleep(160);
+ check(here(free)&&!marked().some(Boolean)&&!otherReads.length&&usageReads.length===1,'hover and modified row clicks never request a selection');
+ const checkbox=row=>row.querySelector('input');
+ checkbox(linked).click();checkbox(last).click();
+ free.cells[1].click();
+ check(here(free)&&same(marked(),[true,false,true,false]),'checked rows stay checked when the highlight moves');
+ checkbox(linked).click();
+ check(here(linked)&&same(marked(),[false,false,true,false]),'unchecking also highlights the clicked row');
+ checkbox(last).dispatchEvent(new MouseEvent('click',{bubbles:true,shiftKey:true}));
+ check(here(last)&&same(marked(),[true,true,true,false]),'shift-click on a checkbox selects a range');
+ last.dispatchEvent(new KeyboardEvent('keydown',{key:'ArrowUp',bubbles:true}));
+ check(here(free)&&same(marked(),[true,true,true,false]),'moving by keyboard leaves checks intact');
+ free.dispatchEvent(new KeyboardEvent('keydown',{key:' ',bubbles:true}));
+ check(same(marked(),[true,false,true,false]),'space toggles just the current row');
+ stats.querySelector('.selection-bar button:last-child').click();
+ check(here(free)&&!marked().some(Boolean),'clearing the selection keeps the active row');
  const filter=stats.querySelector('.token-tools label:last-child input');
  filter.click();await sleep(10);
  check(stats.querySelectorAll('tbody tr').length===3,'unassigned filter is active');
@@ -343,6 +387,36 @@ test('language switch: English window without Russian labels; draft, attachments
  rejectOld(Error('late error'));await sleep(10);
  check(filter.checked&&stats.querySelectorAll('tbody tr').length===3,'an obsolete failure does not clear the recovered filter');
  stats.close();
+ // A task revision can arrive before the very GET that triggered it returns.
+ const taskCalls=[];
+ const entry={id:'qa',title:'QA',parent:'top',decision:'unrated',created:'2026-12-19T12:00:00Z'};
+ const totals={selected:0,measured:0,outcomes:{},costs:[]};
+ const page={revision:2,task:entry,titles:{top:'Parent task'},rows:[],summary:totals,own:totals,groups:[]};
+ let releaseFirst;
+ api=async path=>{
+   const q=new URL(path,'http://localhost').searchParams;
+   if(q.has('taskId')&&q.get('card')!=='1')throw Error('missing card metadata');
+   taskCalls.push(q.get('taskId'));
+   if(taskCalls.length===1)return new Promise(resolve=>{releaseFirst=resolve;});
+   if(q.get('taskId')==='qa')return page;
+   if(q.get('revision')!=='2')throw Error('missing revision');
+   return {revision:2,summary:totals,unassigned:totals,rows:[
+     {...entry,summary:totals},{id:'top',title:'Parent task',parent:null,summary:totals,decision:'unrated'}]};
+ };
+ const cardWindow=openTasks(cc,{initial:'qa'});
+ tasksChanged(cc.id,2);await sleep(30);
+ releaseFirst({...page,revision:1,task:{...entry,title:'Outdated'}});await sleep(30);
+ check(same(taskCalls,['qa','qa'])&&cardWindow.querySelector('h2').textContent==='QA · qa'&&
+   cardWindow.textContent.includes('Parent task · top'),'a refresh during direct open preserves the ID without listing tasks');
+ const cardButton=label=>[...cardWindow.querySelectorAll('button')].find(b=>b.textContent===label);
+ cardButton('Edit task').click();await sleep(30);
+ const editWindow=document.querySelector('.task-short');
+ check(same(taskCalls,['qa','qa',null])&&editWindow.querySelector('select').value==='top',
+   'edit obtains the complete directory for the displayed revision on demand');
+ editWindow.close();await sleep(10);
+ cardButton('All tasks').click();await sleep(30);
+ check(taskCalls.length===3&&cardWindow.querySelectorAll('.task-name').length===2,'back uses the already loaded directory');
+ cardWindow.close();
  }catch(error){out.error=String(error.stack);}
  window.__result=JSON.stringify(out);document.title='done';
 })();`;

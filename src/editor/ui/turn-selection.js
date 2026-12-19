@@ -61,7 +61,6 @@ export function turnSelection({ el, button, api, messageText, dialog, rows, curr
 
   function schedule() {
     const version = ++epoch;
-    clearTimeout(single);
     clearTimeout(timer);
     request?.abort();
     if (set) api(set.url + '/release', 'POST', {}).catch(() => {});
@@ -107,65 +106,53 @@ export function turnSelection({ el, button, api, messageText, dialog, rows, curr
     }, 100);
   }
 
-  function select(tr, event, toggle = false) {
+  function select(tr, event) {
     const ctrl = event.ctrlKey || event.metaKey;
     const range = event.shiftKey && anchor && rows.contains(anchor);
     if (range) {
       const i = anchor.sectionRowIndex, j = tr.sectionRowIndex;
       if (!ctrl) chosen.clear();
-      for (const item of [...rows.children].slice(Math.min(i, j), Math.max(i, j) + 1))
+      for (let index = Math.min(i, j); index <= Math.max(i, j); index++) {
+        const item = rows.children[index];
         if (item.dataset.key) chosen.set(item.dataset.key, item.turnRow);
+      }
     } else {
       anchor = tr;
       const id = tr.dataset.key;
-      if (ctrl || toggle) {
-        if (chosen.has(id)) chosen.delete(id);
-        else chosen.set(id, tr.turnRow);
-      } else if (!chosen.has(id) || chosen.size === 1) {
-        chosen.clear();
-        chosen.set(id, tr.turnRow);
-      } else if (event.detail === 1) {
-        // Wait briefly before collapsing a selection. The second click opens
-        // just this row and must leave the other selected turns intact.
-        clearTimeout(single);
-        single = setTimeout(() => {
-          if (rows.contains(tr) && !popup && current()) {
-            chosen.clear(); chosen.set(id, tr.turnRow); schedule();
-          }
-        }, 500);
-        return;
-      }
+      if (chosen.has(id)) chosen.delete(id);
+      else chosen.set(id, tr.turnRow);
     }
     schedule();
   }
-  let single;
+  const taskHint = t('ui.tokenHelp.openTask'), turnHint = t('ui.tokenHelp.openTurn');
+  const unavailable = t('ui.tokenHelp.unavailable'), checkHint = t('ui.tokenHelp.check');
   function bind(tr, row) {
     tr.turnRow = row;
     if (row.turnRef) tr.dataset.key = key(row.turnRef);
-    const box = el('input', { type: 'checkbox', disabled: !row.turnRef,
+    const box = el('input', { type: 'checkbox', disabled: !row.turnRef, 'aria-description': row.turnRef && checkHint,
       'aria-label': t('ui.selection.choose', { n: row.number }) });
     tr.firstElementChild.prepend(box);
+    let hint = !row.turnRef ? unavailable : row.task?.id ? taskHint : turnHint;
     if (row.excludedFromTotal) {
-      tr.title = t('ui.selection.overflow');
-      tr.firstElementChild.append(el('span', { 'aria-label': tr.title }, ' *'));
+      const overflow = t('ui.selection.overflow');
+      hint += ' ' + overflow;
+      tr.firstElementChild.append(el('span', { 'aria-label': overflow }, ' *'));
     }
+    tr.setAttribute('aria-description', hint);
     tr.onclick = e => {
-      clearTimeout(single);
       focus(tr, row);
-      if (row.turnRef && (e.detail < 2 || e.target === box)) select(tr, e, e.target === box);
+      if (row.turnRef && e.target === box) select(tr, e);
     };
     tr.ondblclick = e => {
-      clearTimeout(single);
       if (e.target !== box) { focus(tr, row); openOne(); }
     };
     tr.onkeydown = e => {
       if (!['ArrowUp', 'ArrowDown', 'Enter', ' '].includes(e.key)) return;
       e.preventDefault();
-      clearTimeout(single);
       if (e.key === 'Enter') { focus(tr, row); openOne(); return; }
       if (e.key === ' ') {
         focus(tr, row);
-        if (row.turnRef) select(tr, e, true);
+        if (row.turnRef) select(tr, e);
         return;
       }
       const target = e.key === 'ArrowUp' ? tr.previousElementSibling : tr.nextElementSibling;
@@ -179,14 +166,12 @@ export function turnSelection({ el, button, api, messageText, dialog, rows, curr
 
   function show(exporting) {
     if (!set || popup || !current()) return;
-    clearTimeout(single);
     const options = { el, button, api, messageText, set };
     popup = exporting ? exportDialog(options) : selectionDialog(options);
     popup.addEventListener('close', () => { popup = null; }, { once: true });
   }
 
   dialog.addEventListener('close', () => {
-    clearTimeout(single);
     clearTimeout(timer);
     request?.abort();
     popup?.close();

@@ -171,7 +171,8 @@ export class Accounting {
           this.endPage(page,null,result.pageError === 'invalid' ? editorError('invalid','errors.tasks.invalid') : changed());
         } else if (page) {
           rt.readyReport = {revision:result.page.revision,version:page.version,teamRevision};
-          this.endPage(page,Object.keys(page.options).length ? result.page :
+          const first = !Object.keys(page.options).length || (page.options.card === '1' && page.options.revision === undefined);
+          this.endPage(page,!first ? result.page :
             {...result.page,calculatedAt:rt.calculatedAt,updating:this.dirty.has(id) && this.pending.has(id)});
         }
       }

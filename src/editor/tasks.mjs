@@ -193,8 +193,10 @@ export class Tasks {
   }
 
   get(chat, data, options, owner) {
-    fields(options, ['taskId', 'revision', 'offset', 'previewId', 'section', 'messageId']);
+    fields(options, ['taskId', 'revision', 'offset', 'previewId', 'section', 'messageId', 'card']);
     const { taskId, revision, previewId, section = 'own' } = options;
+    if (options.card !== undefined && (options.card !== '1' || !taskId || previewId !== undefined ||
+        !['own', 'branch', 'secondary', 'history'].includes(section))) invalid();
     const offset = Number(options.offset ?? 0);
     if (!Number.isSafeInteger(offset) || offset < 0 || (offset && revision === undefined)) invalid();
     if (revision !== undefined && String(data.revision) !== revision) conflict();
@@ -219,11 +221,16 @@ export class Tasks {
         ...page(tasks, offset, task => ({ ...task, acceptance:accepted.get(task.id), summary: summary(data, tree.get(task.id) ?? []) })) };
     }
     if (!uuid(taskId) || !data.tasks[taskId]) conflict();
+    // A direct link opens a single page. Include just the names used on it.
+    const task = data.tasks[taskId];
+    if (options.card) {
+      result.titles = {};
+      if (task.parent) result.titles[task.parent] = data.tasks[task.parent].title;
+    }
+    if (section === 'history') return { ...result, task, ...page(historyFor(data, taskId), offset) };
     const branch = tree.get(taskId) ?? [];
     const own = branch.filter(k => data.links[k].main.taskId === taskId);
     const secondary = Object.keys(data.links).filter(k => data.links[k].others.some(o => o.taskId === taskId));
-    const task = data.tasks[taskId];
-    if (section === 'history') return { ...result, task, ...page(historyFor(data, taskId), offset) };
     if (!['own','branch','secondary'].includes(section)) invalid();
     const available = availability(this.manager, chat, data);
     const list = (section === 'secondary' ? secondary : section === 'branch' ? branch : own).slice()
@@ -231,8 +238,14 @@ export class Tasks {
     const pending = Object.values(data.flow?.starts ?? {}).filter(s => !s.end && s.taskId === taskId).length;
     return { ...result, task, pending, summary: summary(data, branch), own: summary(data, own),
       groups: breakdown(data, section === 'own' ? own : branch), secondary: secondary.length,
-      ...page(list, offset, key => ({ key, ...data.facts[key], ...data.links[key],
-        available: available(key) })) };
+      ...page(list, offset, key => {
+        const link = data.links[key];
+        if (result.titles) {
+          if (link.main.taskId !== taskId) result.titles[link.main.taskId] = data.tasks[link.main.taskId].title;
+          for (const other of link.others) result.titles[other.taskId] = data.tasks[other.taskId].title;
+        }
+        return { key, ...data.facts[key], ...link, available: available(key) };
+      }) };
   }
 
   async message(chat, options) {

@@ -67,7 +67,7 @@ export function usagePage(journal, chat, agent, before, all, language, tasks, un
     const item = index.rows[row.number - 1];
     if (!item || journal.initializationFault && !journal.readableTail) return { ...row };
     const turnRef = ids(chat, agent, index, item), link = tasks?.links[digest(turnRef)];
-    const task = link && { title: tasks.tasks[link.main.taskId].title, mixed: link.mixed, extra: link.others.length };
+    const task = link && { id: link.main.taskId, title: tasks.tasks[link.main.taskId].title, mixed: link.mixed, extra: link.others.length };
     const unresolved = !task && tasks && marked.has(item.key) && !tasks.facts[digest(turnRef)];
     return { ...row, turnRef, ...(task && { task }), ...(unresolved && { taskUnconfirmed: true }) };
   });

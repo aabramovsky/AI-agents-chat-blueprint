@@ -1,7 +1,7 @@
 import { t } from "./i18n.js";
 
 // The rail lives outside #main so streamed messages don't reset hover, focus or scroll.
-export function createToolRail({ rail, el, icon }) {
+export function createToolRail({ rail, el, icon, onShow }) {
   const actions = el("div", { class: "rail-actions" });
   const hint = el("div", { class: "rail-hint", hidden: "", "aria-hidden": "true" });
   const toggle = makeButton("chevronLeft");
@@ -22,6 +22,7 @@ export function createToolRail({ rail, el, icon }) {
     target = button;
     timer = setTimeout(() => {
       if (document.querySelector("dialog[open]")) return hide();
+      onShow?.();
       const rect = button.getBoundingClientRect();
       hint.replaceChildren(el("strong", {}, button.getAttribute("aria-label")), button.getAttribute("aria-description"));
       hint.hidden = false;
@@ -66,7 +67,8 @@ export function createToolRail({ rail, el, icon }) {
   function updateToggle() {
     const expanded = rail.classList.contains("expanded");
     toggle.setAttribute("aria-expanded", String(expanded));
-    describe(toggle, expanded ? t("ui.rail.collapse") : t("ui.rail.expand"), t("ui.rail.labels"));
+    describe(toggle, expanded ? t("ui.rail.collapse") : t("ui.rail.expand"),
+      expanded ? t("ui.rail.collapseHint") : t("ui.rail.expandHint"));
   }
   return tools => {
     const title = t("ui.rail.title");
@@ -82,8 +84,7 @@ export function createToolRail({ rail, el, icon }) {
       return;
     }
     if (rail.hidden) rail.hidden = false;
-    // Keep the same button for start/stop. Remove departed tools before positioning
-    // the remaining ones so a disappearing neighbour does not move a focused node.
+    // Remove departed tools first so a disappearing neighbour does not move a focused node.
     const old = new Map([...actions.children].map(button => [button.dataset.key, button]));
     const next = [];
     for (const tool of tools) {

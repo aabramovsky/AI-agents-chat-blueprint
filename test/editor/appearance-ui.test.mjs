@@ -40,6 +40,7 @@ test('appearance window: actual WebView2 previews, cancels, saves, resets, renam
  if(path.startsWith('/api/chats/')&&method==='PATCH'){if(failRename)throw new Error('chat folder unavailable');const c=state.chats.find(c=>path==='/api/chats/'+c.id);Object.assign(c,body);return {chat:c};}
  throw new Error('unexpected '+path);};
  refresh=async()=>{renderSidebar();renderMain();}; connectEvents=()=>{};
+ remember=()=>{}; // The off-screen about:blank page has no sessionStorage.
  selectedProject='p1';selectedChat='c1';selectedAgent='lead';connected=true;renderSidebar();renderMain();
  check(document.querySelector('.rail-actions').lastElementChild.getAttribute('aria-label')==='Настройки чата','chat gear is last action');
  const rail=document.querySelector('#tool-rail'), actions=rail.querySelector('.rail-actions');
@@ -181,21 +182,113 @@ test('appearance window: actual WebView2 previews, cancels, saves, resets, renam
  const kbdStyle=getComputedStyle(document.querySelector('.composer-hint .kbd'));
  check(contrast(hexRgb(kbdStyle.color),hexRgb(kbdStyle.backgroundColor))>=4.5,'keyboard hint readable on dark background');
  const requestsBeforeTeam=requests.length;editChat(state.chats[0]);click('Готово');await settle();check(requests.length===requestsBeforeTeam,'running team has no empty save request');
- selectedChat='c2';selectedAgent='lead';renderMain();
- check(actions.querySelector('[data-tool="play"]')&&!actions.querySelector('[data-tool="stop"]'),'stopped chat offers start');
+ const run=document.querySelector('.agent-tabs-row .chat-run-button');
+ const help=document.querySelector('.chat-run-hint');
+ check(run.dataset.tool==='stop'&&help.hidden&&!run.closest('[role=tablist]')&&!document.querySelector('.start-agents')&&
+   !actions.querySelector('[data-tool=play],[data-tool=stop]'),'running chat has one stop outside the tab list');
+ const schedule=window.setTimeout, cancel=window.clearTimeout, hints=new Set();
+ let scheduled=0;
+ try {
+   window.setTimeout=(fn,ms,...args)=>{
+     if(ms<3000||ms>4000)return schedule(fn,ms,...args);
+     const job={fn};
+     hints.add(job);scheduled++;return job;
+   };
+   window.clearTimeout=id=>{if(!hints.delete(id))cancel(id);};
+   await openChat('c2');
+   const [first]=hints;
+   const start=document.querySelector('.session-empty .start-agents');
+   check(start.textContent==='Запустить агентов'&&start.parentElement.previousElementSibling.matches('p')&&
+     start.getAttribute('aria-description')===run.getAttribute('aria-description'),'empty chat offers the same start after the instructions');
+   const style=getComputedStyle(start);
+   check(contrast(hexRgb(style.backgroundColor),hexRgb(style.color))>=4.5,'start label is readable against its own background');
+   check(run.dataset.tool==='play'&&run.getAttribute('aria-label')==='Запустить чат'&&
+     help.textContent.includes('сессии')&&!help.hidden&&hints.size===1,'selecting a stopped chat explains first start');
+   const bg=getComputedStyle(run).backgroundColor;
+   const [red,green,blue]=bg.match(/\\d+/g).map(Number);
+   check(green>red&&green>blue&&contrast(hexRgb(bg),hexRgb(getComputedStyle(run).color))>=4.5,'muted green start with contrasting glyph');
+   const bubble=help.getBoundingClientRect(),play=run.getBoundingClientRect();
+   check(bubble.top>=play.bottom&&bubble.left>=0&&bubble.right<=play.right+1,'top edge moves help below the action');
+   renderMain();await openChat('c2');
+   check(scheduled===1&&hints.has(first),'refresh and reselect do not extend the hint');
+   first.fn();renderMain();
+   check(help.hidden&&scheduled===1,'hint expires and stays closed');
+   state.chats[1].agents[0].session={id:'saved'};
+   await openChat('c1');await openChat('c2');
+   check(!help.hidden&&help.textContent.includes('возобновить')&&run.getAttribute('aria-label')==='Продолжить чат',
+     'return to saved team explains resume');
+   setLanguage('en');renderMain();
+   check(help.textContent.includes('resume saved sessions')&&hints.size===1&&start.textContent==='Start agents'&&
+     start.getAttribute('aria-description')===run.getAttribute('aria-description'),'both starts follow language without a new timer');
+   setLanguage('ru');delete state.chats[1].agents[0].session;
+   await openChat('cc');
+   check(!help.hidden&&hints.size===1&&scheduled===3,'second stopped chat replaces the old deadline');
+   document.dispatchEvent(new KeyboardEvent('keydown',{key:'Escape'}));
+   check(help.hidden&&!hints.size,'escape dismisses start hint');
+   const pane=document.querySelector('#main');
+   pane.style.paddingTop='150px';
+   await openChat('c2');
+   check(help.getBoundingClientRect().bottom<=run.getBoundingClientRect().top&&help.getBoundingClientRect().top>=0,
+     'hint above the control when there is room');
+   const pending=scheduled;
+   pane.style.paddingTop='';renderMain();
+   check(!help.hidden&&help.getBoundingClientRect().top>=run.getBoundingClientRect().bottom&&scheduled===pending,
+     'losing headroom moves the visible hint without resetting its timer');
+   state.chats[1].state='starting';renderMain();
+   check(help.hidden&&!hints.size&&run.dataset.tool==='stop'&&!start.isConnected,'external start clears the hint and the middle button');
+   state.chats[1].state='stopped';renderMain();
+   check(help.hidden,'stopping without a chat switch does not trigger a hint');
+   state.chats[1].removing=true;renderMain();
+   check(!run.isConnected&&!start.isConnected,'no start while removing a chat');
+   delete state.chats[1].removing;
+ } finally { window.setTimeout=schedule;window.clearTimeout=cancel; }
+ await openChat('c1');await openChat('c2');
  const originalAct=act, paths=[];act=path=>paths.push(path);
- const run=actions.querySelector('[data-tool="play"]');
+ const stopped=state.chats[1].agents[0];
+ stopped.prompt='Role '+ 'x'.repeat(150);
+ renderMain();
+ const center=document.querySelector('.session-empty .start-agents');
+ check(center.parentElement.previousElementSibling.matches('.role-preview')&&
+   center.getBoundingClientRect().top>document.querySelector('.role-preview').getBoundingClientRect().bottom&&
+   document.querySelector('#transcript').scrollWidth===document.querySelector('#transcript').clientWidth,'center start follows even a long prompt');
+ const explanation=help.textContent;
+ const hoverStart=()=>center.dispatchEvent(new PointerEvent('pointerenter',{pointerType:'mouse'}));
+ hoverStart();
+ const tipRect=help.getBoundingClientRect(),centerRect=center.getBoundingClientRect();
+ check(!help.hidden&&help.closest('.session-start')&&help.textContent===explanation&&
+   document.querySelectorAll('.chat-run-hint').length===1&&tipRect.top>=0&&tipRect.bottom<=centerRect.top&&
+   Math.abs(tipRect.left+tipRect.width/2-centerRect.left-centerRect.width/2)<2,'hover transfers the same hint above the center button');
+ center.dispatchEvent(new PointerEvent('pointerleave',{pointerType:'mouse'}));
+ check(help.hidden,'leaving center closes its hint');
+ center.matches=selector=>selector===':focus-visible'||Element.prototype.matches.call(center,selector);
+ center.focus();center.dispatchEvent(new FocusEvent('focus',{relatedTarget:run}));
+ check(!help.hidden&&help.textContent===explanation,'keyboard help matches hover');
+ delete center.matches;
+ renderMain();renderTranscript();
+ check(document.activeElement===center,'focus survives full and transcript-only updates');
+ center.click();
+ check(help.hidden&&paths.join()==='/api/chats/c2/start','one click starts the whole chat once');
+ hoverStart();
+ events=[{chatId:'c2',agentId:'lead',type:'user',text:'Existing message'}];
+ renderTranscript();
+ check(!center.isConnected&&help.hidden&&help.closest('.chat-run'),'first message releases the empty state and restores the top hint');
+ events=[];delete stopped.prompt;renderTranscript();
  run.focus();run.click();
+ check(help.hidden,'start dismisses the hint without waiting for a reply');
  selectedChat='c1';renderMain();
  check(document.activeElement===run&&run.dataset.tool==='stop','run button keeps focus when it becomes stop');
  run.click();
+ member.stopUnconfirmed=true;renderMain();
+ check(run.getAttribute('aria-label')==='Повторить остановку'&&run.dataset.tool==='stop','retry stop remains available');
+ delete member.stopUnconfirmed;
  const previousMachines=machines;
  machines={peers:[{state:'ready'}]};renderMain();
- check(actions.querySelector('[data-tool="link"]'),'link appears before run');
+ check(actions.querySelector('[data-tool="link"]'),'link appears on the rail');
  machines=previousMachines;renderMain();
  check(!actions.querySelector('[data-tool="link"]')&&document.activeElement===run,'removing an earlier tool preserves focus');
+ center.click();
+ check(paths.join()==='/api/chats/c2/start,/api/chats/c2/start,/api/chats/c1/stop','both starts target the same team and a stale button cannot stop it');
  act=originalAct;
- check(paths.join()==='/api/chats/c2/start,/api/chats/c1/stop','run and stop target the current chat');
  selectedChat='c2';renderMain();
  check(getComputedStyle(document.querySelector('#message-input')).fontSize==='20px','second chat shares preferences');
  editChat(state.chats[1]);check(!d().textContent.includes('Название чата')&&!d().querySelector('.sidebar-delete,.confirm-delete'),'existing team form is only team');d().close();
@@ -217,12 +310,50 @@ test('appearance window: actual WebView2 previews, cancels, saves, resets, renam
  const appearanceWrites=requests.filter(r=>r.path==='/api/settings/appearance').length;failRename=false;click('Сохранить');await settle();
  check(!d().open&&requests.filter(r=>r.path==='/api/settings/appearance').length===appearanceWrites,'retry does not repeat successful appearance save');
  selectedProject='pc';selectedChat='cc';selectedAgent='lead';renderMain();control('Настройки чата').click();
- check([...actions.children].map(n=>n.dataset.tool).join()==='tasks,chat,team,play,gear','control chat restricts tools');
+ check([...actions.children].map(n=>n.dataset.tool).join()==='tasks,chat,team,gear'&&run.isConnected&&
+   !document.querySelector('.agent-tab-add'),'control chat keeps run without add');
  check(!control('Название чата')&&!d().querySelector('.sidebar-delete,.confirm-delete'),'control settings offer no local operations');
  check(d().textContent.includes('Оформление — для всех чатов'),'control can change shared appearance');d().close();
  selectedProject='p1';selectedChat=null;renderMain();check(document.querySelector('.rail-actions').lastElementChild.getAttribute('aria-label')==='Настройки проекта','project gear same right-hand position');
+ check(!run.isConnected&&help.hidden,'project view removes run and its hint');
  check(!document.querySelector('.topbar')&&document.querySelector('.page-heading .limits-button'),'project limits share its heading');
  control('Настройки проекта').click();check(d().textContent.includes('Название проекта')&&!d().textContent.includes('Оформление — для всех чатов'),'project gear opens project settings');d().close();
+ // The same icons have different meanings in a project, a team and Telegram Control.
+ async function checkHint(button,key){
+   button.dispatchEvent(new PointerEvent('pointerenter',{pointerType:'mouse'}));
+   for(let i=0;i<50&&tip.hidden;i++)await sleep(15);
+   const rect=tip.getBoundingClientRect(),text=t('ui.rail.'+key);
+   check(!tip.hidden&&help.hidden&&button.getAttribute('aria-description')===text&&
+     tip.textContent===button.getAttribute('aria-label')+text&&
+     rect.left>=0&&rect.right<=rail.getBoundingClientRect().left&&rect.top>=0&&rect.bottom<=innerHeight,
+     'visible, accessible tool help for '+key+' in '+currentLanguage());
+   button.dispatchEvent(new PointerEvent('pointerleave',{pointerType:'mouse'}));
+ }
+ async function checkTools(expected){
+   renderMain();
+   if(selectedChat)check(!help.hidden,'start hint visible before hovering a tool in a stopped chat');
+   check(actions.childElementCount===expected.length,'all tools accounted for');
+   for(const [i,key] of expected.entries())await checkHint(actions.children[i],key);
+ }
+ const requestsBeforeHelp=requests.length;
+ for(const [language,toggleKey] of [['en','expandHint'],['ru','collapseHint']]){
+   setLanguage(language);
+   selectedProject='p1';selectedChat=null;
+   await checkTools(['compare','new','project']);
+   await checkHint(toggle,toggleKey);
+   selectedChat='c2';machines={peers:[{state:'ready'}]};
+   await checkTools(['tasks','compare','history','delivery','team','invite','copy','telegram','link','chat']);
+   machines.links=[{chatId:'c2',state:'active'}];renderMain();
+   await checkHint(actions.querySelector('[data-tool="link"]'),'linkExisting');
+   machines=previousMachines;selectedProject='pc';selectedChat=null;
+   await checkTools(['telegramSettings']);
+   selectedChat='cc';
+   await checkTools(['tasks','delivery','agent','appearance']);
+   toggle.click();
+   await checkHint(toggle,toggleKey==='expandHint'?'collapseHint':'expandHint');
+ }
+ check(requests.length===requestsBeforeHelp,'reading tool help sends no requests');
+ selectedProject='p1';
  selectedChat='c2';selectedAgent='lead';renderMain();control('Настройки чата').click();
  input('Размер шрифта','999');control('Размер шрифта').dispatchEvent(new FocusEvent('blur'));check(control('Размер шрифта').value==='24','size clamps on blur');
  input('Код цвета фона','#bad');click('Сохранить');await settle();check(d().open&&control('Код цвета фона').getAttribute('aria-invalid')==='true','invalid color remains visible and unsaved');

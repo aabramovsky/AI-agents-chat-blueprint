@@ -1,6 +1,7 @@
 import test from 'node:test';
 import { promisify } from 'node:util';
 import { execFile } from 'node:child_process';
+import { randomUUID } from 'node:crypto';
 import { fileURLToPath } from 'node:url';
 import { prepareDesktop } from '../../src/editor/native/desktop.mjs';
 import assert from 'node:assert/strict';
@@ -576,7 +577,13 @@ test('dialogue: a truncated tail leaves completed history visible with a warning
 test('dialogue: native WebView2 opens a stopped turn and saves a server-side file', {
   skip: process.platform !== 'win32' || process.arch !== 'x64', timeout: 80000,
 }, async t => {
-  const { host, chat, record, home } = await setup(t);
+  const { host, chat, record, home, json, turn } = await setup(t);
+  record('turn-started', { turnId: 'assigned' });
+  record('turn-completed', { outcome: 'ok', turnId: 'assigned', usage });
+  const { snapshotId } = await json(turn((await json('/token-usage')).rows[0].turnRef));
+  const { revision, previewId } = await json('/../../tasks/preview',
+    { revision: 0, kind: 'assign', title: 'Linked task', snapshotId });
+  const { focus } = await json('/../../tasks/commit', { revision, previewId, operationId: randomUUID() });
   record('input', { delivery: 'turn', source: 'owner', text: 'Original question' });
   record('turn-started', { turnId: '1' });
   record('text', { done: true, text: '**Test response**', channel: 'answer' });
@@ -600,7 +607,22 @@ test('dialogue: native WebView2 opens a stopped turn and saves a server-side fil
         };
         try {
           (await wait('.token-control')).click();
-          (await wait('.token-list tbody input')).click();
+          const checked = await wait('.token-list tbody input');
+          checked.click();
+          const linked = await wait('.token-list tbody tr:nth-child(2)');
+          for (const [type, detail] of [['click', 1], ['click', 2], ['dblclick', 2]])
+            linked.cells[2].dispatchEvent(new MouseEvent(type, { bubbles: true, detail }));
+          await wait('.task-dialog .task-sums');
+          const task = document.querySelector('.task-dialog');
+          if (task.querySelector('h2').textContent !== 'Linked task · ${focus.slice(0, 6)}') throw Error('wrong task');
+          task.close();
+          if (!checked.checked || linked.querySelector('input').checked || !linked.matches('[aria-current=true]'))
+            throw Error('opening the linked task changed the checkboxes or lost the highlight');
+          (await wait('.token-dialog .dialog-footer .primary')).click();
+          await wait('.turn-dialog[aria-labelledby="turn-title"] .turn-values');
+          const title = document.querySelector('#turn-title');
+          if (!title.textContent.startsWith('Turn 1 ·')) throw Error('linked turn is not accessible');
+          title.closest('dialog').close();
           (await wait('.selection-bar button:not(:disabled):first-of-type')).click();
           if ((await wait('.selection-dialog .markdown strong')).textContent !== 'Test response') throw Error('group');
           await new Promise(resolve => {

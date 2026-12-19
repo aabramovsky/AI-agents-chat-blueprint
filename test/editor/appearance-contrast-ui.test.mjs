@@ -119,27 +119,28 @@ test('appearance probe: controls inside the chat area stay readable on user back
  const arrows=()=>[...pane.querySelectorAll('.agent-tab-scroll')];
  const tabs=()=>pane.querySelector('.agent-tabs');
  const plusX=()=>pane.querySelector('.agent-tab-add').getBoundingClientRect().x;
+ const runX=()=>pane.querySelector('.chat-run-button').getBoundingClientRect().x;
  const waitUntil=async ready=>{
   for(let i=0;i<80&&!ready();i++)await new Promise(resolve=>setTimeout(resolve,25));
   if(!ready())throw new Error('UI did not settle: '+ready);
  };
  state.chats[0].agents.push({...failed,id:'last',name:'Третий участник'});
  renderMain();
- out.tabs={wide:arrows().every(b=>!b.offsetWidth)};
+ out.tabs={wide:arrows().every(b=>!b.offsetWidth)&&runX()>plusX()+44&&pane.getBoundingClientRect().right-runX()<65};
  pane.style.width=(tabs().scrollWidth+50)+'px'; // Only the last tab is clipped.
  await waitUntil(()=>arrows()[1].offsetWidth>0);
- const addX=plusX();
+ const addX=plusX(),fixedX=runX();
  out.tabs.start=arrows()[0].disabled&&!arrows()[1].disabled;
  arrows()[1].click();
  renderMain(); // A state update during the scroll must keep the destination.
  await waitUntil(()=>arrows()[1].disabled);
- out.tabs.end=!arrows()[0].disabled&&tabs().scrollLeft>0&&selectedAgent==='lead'&&plusX()===addX;
+ out.tabs.end=!arrows()[0].disabled&&tabs().scrollLeft>0&&selectedAgent==='lead'&&plusX()===addX&&runX()===fixedX;
  tabs().lastElementChild.click();
  const selected=tabs().querySelector('[aria-selected=true]').getBoundingClientRect();
  out.tabs.selected=selectedAgent==='last'&&selected.right<=tabs().getBoundingClientRect().right+1;
  arrows()[0].click();
  await waitUntil(()=>arrows()[0].disabled);
- out.tabs.back=selectedAgent==='last'&&tabs().scrollLeft<1&&plusX()===addX;
+ out.tabs.back=selectedAgent==='last'&&tabs().scrollLeft<1&&plusX()===addX&&runX()===fixedX;
  pane.style.width='';
  await waitUntil(()=>arrows().every(b=>!b.offsetWidth));
  out.tabs.fits=tabs().scrollWidth===tabs().clientWidth;

@@ -58,10 +58,16 @@ test('whole team, single-turn and group assignments, exact totals, roles, move, 
   assert.equal(row.main.role, 'Architect');
   const keys = [row.key];
   await act(f, { kind: 'mixed', from: a, keys, mixed: true, secondary: b, role: 'QA' });
+  assert.deepEqual((await f.json('/token-usage')).rows[0].task, { id: a, title: 'A', mixed: true, extra: 1 });
+  const card = await detail(f, a, '&card=1');
+  assert.deepEqual(card.titles, { [parent]: 'Combined', [b]: 'B' });
+  assert.ok(Number.isFinite(Date.parse(card.calculatedAt)));
+  assert.equal(typeof card.updating, 'boolean');
   assert.equal((await detail(f, b, '&section=secondary')).rows[0].main.taskId, a);
   await act(f, { kind: 'assign', taskId: a, snapshotId });
   assert.equal((await detail(f, a)).rows[0].main.role, 'Architect');
-  const tree = await detail(f, parent, '&section=branch');
+  const tree = await detail(f, parent, '&section=branch&card=1');
+  assert.deepEqual(tree.titles, { [a]: 'A', [b]: 'B' });
   assert.equal(tree.own.selected, 0);
   assert.equal(tree.summary.total, 26559215);
   assert.equal(tree.summary.cached, 26360064);
@@ -178,6 +184,8 @@ test('a confirmed duplicate survives restart without changing spend, undo or ano
   turn(f, 'a', usage(8, 0, 2));
   const taskId = await assign(f, 'Existing');
   const before = await detail(f, taskId);
+  assert.equal(before.calculatedAt, undefined);
+  assert.equal(before.titles, undefined);
   const undo = request(await preview(f, { kind: 'undo', operationId: before.undo.id }));
   const { selectionId } = await select(f);
   const duplicate = request(await preview(f, { kind: 'assign', taskId, selectionId, role: 'other', stage: 'other' }));

@@ -104,7 +104,7 @@ export function showTasks({ el, button, api, messageText, chat, source, initial 
 
   const ui = windowFor(tr(source ? 'assign' : 'title'), Boolean(source));
   const { d, content, note, controls } = ui;
-  let version, epoch = 0, busy = false, form, viewer, section = 'own', current, search = '';
+  let version, epoch = 0, busy = false, form, viewer, section = 'own', current = initial, search = '';
   const selected = new Map(), groups = new Set();
   let tasks = new Map(), loaded;
   const name = id => id ? (tasks.get(id)?.title ?? '') + ' · ' + id.slice(0, 6) : tr('none');
@@ -140,12 +140,40 @@ export function showTasks({ el, button, api, messageText, chat, source, initial 
       ...link.others.map(a => tr('reference') + ' ' + format(a))].filter(Boolean).join(' / ');
   }
 
+  async function directory(serial, revision, owner = d) {
+    const all = await get(revision == null ? {} : { revision });
+    const entries = new Map();
+    let part = all;
+    while (d.open && owner.open && serial === epoch) {
+      for (const task of part.rows) entries.set(task.id, task);
+      if (part.next == null) return { all, entries };
+      part = await get({ offset: part.next, revision: all.revision });
+    }
+  }
+
+  // Editing and reviewing changes need the complete set of names and choices.
+  // Never mix these with a different revision of the open task.
+  async function ensureDirectory(caller) {
+    const serial = epoch;
+    try {
+      const result = await directory(serial, version, caller.d);
+      if (!result || serial !== epoch || !caller.d.open) return false;
+      loaded = result.all;
+      tasks = result.entries;
+      return true;
+    } catch (e) {
+      if (serial === epoch) caller.note.textContent = e.message;
+      return false;
+    }
+  }
+
   async function review(body, caller) {
     if (busy) return;
     busy = true;
     caller.note.textContent = '';
     const revision = version;
     try {
+      if (!loaded && current && !source && !await ensureDirectory(caller)) return;
       const preview = await api(url + '/preview', 'POST', { ...body, revision });
       if (!caller.d.open || !d.open) return;
       const confirm = windowFor(tr('review'));
@@ -204,8 +232,14 @@ export function showTasks({ el, button, api, messageText, chat, source, initial 
     finally { busy = false; }
   }
 
-  function edit(kind) {
+  async function edit(kind) {
     const x = form = windowFor(tr(kind), true);
+    x.d.addEventListener('close', () => { form = null; }, { once: true });
+    if (!loaded) {
+      x.note.textContent = t('ui.tasks.calculating');
+      if (!await ensureDirectory(x)) return;
+      x.note.textContent = '';
+    }
     const task = tasks.get(current);
     const keys = [...selected.keys()];
     const body = { kind, from: current, keys };
@@ -247,7 +281,6 @@ export function showTasks({ el, button, api, messageText, chat, source, initial 
     }
     x.controls.append(button(t('ui.common.cancel'), () => x.d.close(), 'quiet'), refreshButton(),
       small('review', () => review(build(), x), 'primary'));
-    x.d.addEventListener('close', () => { form = null; }, { once: true });
   }
 
   function assignment() {
@@ -384,6 +417,10 @@ export function showTasks({ el, button, api, messageText, chat, source, initial 
   }
 
   function detail(data, serial) {
+    function rememberTitles(chunk) {
+      if (chunk.titles && !loaded) for (const [id, title] of Object.entries(chunk.titles)) tasks.set(id, { id, title });
+    }
+    rememberTitles(data);
     for (const item of data.rows) if (item.key && selected.has(item.key)) selected.set(item.key, item);
     const task = data.task;
     const tabs = ['own', 'branch', 'secondary', 'history'].map(id =>
@@ -448,7 +485,12 @@ export function showTasks({ el, button, api, messageText, chat, source, initial 
       next.hidden = chunk.next == null;
       next.onclick = async () => {
         next.disabled = true;
-        try { append(await get({ taskId: current, revision: version, offset: chunk.next, section })); }
+        try {
+          const page = await get({ taskId: current, revision: version, offset: chunk.next, section, ...(!loaded && { card: 1 }) });
+          if (serial !== epoch || !d.open) return;
+          rememberTitles(page);
+          append(page);
+        }
         catch (e) { note.textContent = e.message; }
         finally { next.disabled = false; }
       };
@@ -464,32 +506,27 @@ export function showTasks({ el, button, api, messageText, chat, source, initial 
         content.dataset.section === section && version !== undefined;
       const top = content.scrollTop, focus = preservePosition && d.contains(document.activeElement)
         ? [...d.querySelectorAll('button,input,select')].indexOf(document.activeElement) : -1;
-      // The tree, search and assignment menu share a single directory for
-      // this revision. Moving between sections only needs the section page.
-      const previous = !explicit && loaded;
-      const all = previous || await get({});
-      const next = previous ? tasks : new Map();
-      if (!previous) {
-        let part = all;
-        while (true) {
-          if (!d.open || serial !== epoch) return;
-          for (const a of part.rows) next.set(a.id, a);
-          if (part.next == null) break;
-          part = await get({ offset: part.next, revision: all.revision });
-        }
-      }
-      if (!next.has(id)) id = null;
       const team = section === 'team' || section === 'unresolved';
-      const data = (team || id) && await get({ ...(id && { taskId: id }), revision: all.revision, section });
+      // A direct link needs only the card. Back, team and assignment views
+      // use the full directory and share it for the rest of this revision.
+      let catalog = !explicit && loaded ? { all: loaded, entries: tasks } : null;
+      if (!catalog && (!id || team || source)) {
+        catalog = await directory(serial);
+        if (!catalog || serial !== epoch || !d.open) return;
+      }
+      if (catalog && !catalog.entries.has(id)) id = null;
+      const data = (team || id) && await get({ ...(id && { taskId: id }), section,
+        ...(catalog ? { revision: catalog.all.revision } : { card: 1 }) });
       if (!d.open || serial !== epoch) return;
+      const all = catalog?.all ?? data;
       if (version !== undefined && all.revision < version) return;
       if (current !== id) selected.clear();
       const preserve = source && version !== undefined;
       const inputs = preserve ? [...content.querySelectorAll('input,select')].map(e => e.value) : [];
       version = all.revision;
-      loaded = all;
+      loaded = catalog?.all;
       current = id;
-      tasks = next;
+      tasks = catalog?.entries ?? new Map([[id, data.task]]);
       for (const key of groups) if (!tasks.has(key)) groups.delete(key);
       if (!team && !id && section !== 'own') section = 'own';
       ui.heading.textContent = source ? tr('assign') : id ? name(id) : tr('title');
@@ -521,7 +558,10 @@ export function showTasks({ el, button, api, messageText, chat, source, initial 
       if (serial !== epoch) return;
       loaded = null;
       note.textContent = e.message;
-      if (!controls.childElementCount) controls.append(refreshButton());
+      if (!controls.childElementCount) {
+        controls.append(refreshButton());
+        if (id && !source) controls.append(small('back', () => load(null)));
+      }
     }
   }
 
