@@ -97,12 +97,17 @@ test('pend settings behind a busy turn, preserve both live sessions and drain ow
   assert.equal(again.chat.teamRevision, change.chat.teamRevision);
 });
 
-test('the in-flight delivery finishes both pending and delivered before settings; future input waits', async t => {
+test('model change waits for an in-flight batch and its mark when owner input follows dispatch', t =>
+  checkDeliveryOrder(t, false));
+
+test('owner input queued during pickup runs on the new settings before the deferred batch', t =>
+  checkDeliveryOrder(t, true));
+
+async function checkDeliveryOrder(t, queuedDuringPickup) {
   const f = await fixture(t), { manager, chat, live } = f;
   const link = manager.chatRuntime(chat.id).link;
   const heldPending = Promise.withResolvers(), heldDelivered = Promise.withResolvers();
   const order = [];
-  t.after(() => { heldPending.resolve(); heldDelivered.resolve(); });
   const originalSend = live.session.send.bind(live.session);
   live.session.send = (text, files) => { order.push(text.includes('held chat batch') ? 'batch' : text.split('\n')[0]); originalSend(text, files); };
   const originalSet = live.session.setModelSettings.bind(live.session);
@@ -110,8 +115,8 @@ test('the in-flight delivery finishes both pending and delivered before settings
   const context = openChat(chat.store);
   const posted = send(context, { me: 'b', to: ['a'], thread: 'model-test', type: 'note', body: 'held chat batch' });
   const pending = link.pending.bind(link), delivered = link.delivered.bind(link);
-  link.pending = async (id, boundary) => {
-    const batch = await pending(id, boundary);
+  link.pending = async (id, ...args) => {
+    const batch = await pending(id, ...args);
     if (id === 'a' && batch) { order.push('pending'); await heldPending.promise; }
     return batch;
   };
@@ -120,23 +125,35 @@ test('the in-flight delivery finishes both pending and delivered before settings
     return delivered(id, batch);
   };
   const a = manager.chat(chat.id).agents[0];
-  const task = manager.checkChat(manager.chat(chat.id), a, true);
-  await until(() => order.includes('pending'), 'pending request');
-  await f.change();
-  assert.equal(manager.sendInput(chat.id, 'a', { text: 'owner' }).queued, true);
-  assert.deepEqual(order, ['pending']);
-  assert.equal(openChat(chat.store).state.participant('a').read[posted.id], undefined);
-  heldPending.resolve();
-  await until(() => order.includes('delivered') && live.state === 'idle', 'written batch before mark');
-  assert.deepEqual(order, ['pending', 'batch', 'delivered']);
-  link.pending = pending;
-  heldDelivered.resolve();
-  await task;
+  manager.checkChat(manager.chat(chat.id), a, true);
+  const queueOwner = () => assert.equal(manager.sendInput(chat.id, 'a', { text: 'owner' }).queued, true);
+  const beforeMark = queuedDuringPickup ? ['pending', 'controls', 'owner', 'batch', 'delivered']
+    : ['pending', 'batch', 'delivered'];
+  let marking;
+  try {
+    await until(() => order.includes('pending'), 'pending request');
+    await f.change();
+    if (queuedDuringPickup) queueOwner();
+    assert.deepEqual(order, ['pending']);
+    assert.equal(openChat(chat.store).state.participant('a').read[posted.id], undefined);
+    heldPending.resolve();
+    await until(() => order.includes('delivered') && live.state === 'idle', 'written batch before mark');
+    marking = live.deliveryTask;
+    if (!queuedDuringPickup) queueOwner();
+    assert.deepEqual(order, beforeMark);
+  } finally {
+    // Manager shutdown waits for the delivery, even when an assertion fails.
+    link.pending = pending;
+    link.delivered = delivered;
+    heldPending.resolve();
+    heldDelivered.resolve();
+  }
+  await marking;
   await until(() => order.includes('owner'), 'release queued input');
-  assert.deepEqual(order, ['pending', 'batch', 'delivered', 'controls', 'owner']);
+  assert.deepEqual(order, queuedDuringPickup ? beforeMark : [...beforeMark, 'controls', 'owner']);
   const marks = await manager.delivery(chat.id);
   assert.deepEqual(marks.messages.find(item => item.id === posted.id).recipients.map(item => [item.status, item.reason]), [['received', 'inline']]);
-});
+}
 
 test('next-start replaces a pure wait and continues the existing turn on its previous settings', async t => {
   const f = await fixture(t), { manager, chat, live } = f;
