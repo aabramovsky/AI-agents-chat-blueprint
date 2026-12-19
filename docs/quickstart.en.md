@@ -51,7 +51,7 @@ window: the agents keep working, and the next start connects to them again.
    The first folder becomes the agents' working folder.
 2. **New chat**: the team. For each member a name, provider, model, reasoning
    level and, if you like, a starting prompt. One member is the coordinator.
-3. **Start chat**. Write in the coordinator's tab: the coordinator hands out tasks
+3. Click **Start chat** to the right of the tabs or **Start agents** in the empty chat. Write in the coordinator's tab: the coordinator hands out tasks
    and collects the results. The field in another tab sends text only to that
    member. `Ctrl+Enter` sends a message.
 
@@ -66,15 +66,19 @@ chats from your phone.
 1. Create a bot with @BotFather.
 2. Click **Telegram** at the bottom of the sidebar, enter the bot token and a machine name,
    tick **Enable Telegram** and save.
-3. For groups created automatically, click **Open the local Telegram sign-in** and
-   sign in in the separate window with a QR code or your phone number. Enter the
-   password, codes and API pair only in that window and never send them to an AI chat.
-   Then click **Connect after local sign-in**.
-4. To link a working chat with Telegram, open it and click
-   **Telegram → Connect**. The chat gets a group, and each member a topic in it.
+3. For private control, click **Link Telegram without looking up the ID**.
+   Press **Start** in the bot within ten minutes. Send `/status`, then ask
+   “Which projects are open?” The first reply checks the connection. The
+   second checks the control agent and its provider. Keep the Manager running.
+4. For automatic groups, use **Open the local Telegram sign-in** and
+   **Connect after local sign-in**. Keep credentials in that local window.
+   You can restrict access to program chats. Open a chat and choose
+   **Telegram → Connect** to give each participant a topic.
+5. Voice recognition and Russian spoken answers are separate optional
+   downloads and settings. Try a short voice note in the paired chat.
 
-Telegram keeps these messages on its servers without end-to-end encryption.
-Details and the option without a personal sign-in are in the Telegram section of the guide.
+Bot messages are stored by Telegram without end-to-end encryption.
+[Detailed setup and voice options](editor.md#telegram-управление-и-выбранные-чаты)
 
 ## 6. Program language
 

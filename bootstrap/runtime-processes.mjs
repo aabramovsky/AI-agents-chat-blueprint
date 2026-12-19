@@ -2,7 +2,7 @@
 // final write. Look for the installation's own runtime, without reading command
 // lines or sending signals. This does not cover a separately supplied runtime.
 import { execFileSync } from 'node:child_process';
-import { readlinkSync, readdirSync, realpathSync, statSync } from 'node:fs';
+import { readFileSync, readlinkSync, readdirSync, realpathSync, statSync } from 'node:fs';
 import path from 'node:path';
 import { canonicalPath, installationEntry, sameInstallationPath } from '../src/editor/installation-context.mjs';
 
@@ -22,6 +22,19 @@ function windows() {
   return JSON.parse(execFileSync(shell, ['-NoProfile','-NonInteractive','-Command',query], options));
 }
 
+function linuxExecutable(dir) {
+  try { return readlinkSync(dir+'/exe'); }
+  catch (error) {
+    if (error.code!=='EACCES' && error.code!=='EPERM') throw error;
+    // Some same-user services disallow reading exe. Our bundled commands
+    // run as node and do not change their task name. Never infer a path
+    // from comm: a possible Node with an inaccessible exe must block.
+    const name = readFileSync(dir+'/comm','utf8').trim();
+    if (/^[\w.()+-]+$/.test(name) && !/node|^MainThread$/i.test(name)) return null;
+    throw error;
+  }
+}
+
 function linux() {
   const uid = process.getuid(), rows = [];
   for (const name of readdirSync('/proc')) {
@@ -29,10 +42,13 @@ function linux() {
     const dir = '/proc/'+name;
     try {
       if (statSync(dir).uid !== uid) continue;
-      const file = readlinkSync(dir+'/exe');
-      if (path.basename(file)==='node' || Number(name)===process.pid) rows.push({pid:Number(name),file});
+      const file = linuxExecutable(dir);
+      if (file && (path.basename(file)==='node' || Number(name)===process.pid)) rows.push({pid:Number(name),file});
     } catch (error) {
-      if (error.code!=='ENOENT' && error.code!=='ESRCH') throw error;
+      if (error.code!=='ENOENT' && error.code!=='ESRCH') {
+        error.runtimePid = Number(name);
+        throw error;
+      }
     }
   }
   return rows;
@@ -40,11 +56,33 @@ function linux() {
 
 function darwin() {
   const text = execFileSync('/bin/ps',['-ww','-U',String(process.getuid()),'-o','pid=,comm='],options);
-  return text.split('\n').flatMap(line=>{
+  const rows = text.split('\n').flatMap(line=>{
     const match = /^\s*(\d+)\s+(.+)$/.exec(line);
     return match && (path.basename(match[2])==='node' || Number(match[1])===process.pid)
       ? [{pid:Number(match[1]),file:match[2]}] : [];
   });
+  // ps may report just "node" for a launch via PATH. Ask only for text
+  // images of those PIDs, in one call. Do not guess using our own PATH.
+  const unknown = new Map(rows.filter(row=>!path.isAbsolute(row.file)).map(row=>[row.pid,row]));
+  if (unknown.size) {
+    const images = execFileSync('/usr/sbin/lsof',
+      ['-nP','-a','-p',[...unknown.keys()].join(','),'-d','txt','-F0pfn'],options);
+    let row;
+    for (const record of images.split('\0\n')) {
+      if (record.startsWith('p')) row = unknown.get(Number(record.slice(1)));
+      else if (row && record.startsWith('ftxt\0')) {
+        // Additional txt entries may be mapped libraries. Require the
+        // initial image to be Node and reject competing Node paths.
+        const file = record.startsWith('ftxt\0n') ? record.slice(6) : '';
+        if (path.isAbsolute(row.file) && path.basename(file)!=='node') continue;
+        if (!path.isAbsolute(file) || path.basename(file)!=='node' || (path.isAbsolute(row.file) && row.file!==file)) {
+          throw Object.assign(new Error('Missing or ambiguous Node image'),{runtimePid:row.pid});
+        }
+        row.file = file;
+      }
+    }
+  }
+  return rows;
 }
 
 export function assertRuntimeIdle(target, previous) {
@@ -71,6 +109,7 @@ export function assertRuntimeIdle(target, previous) {
       throw new Error('Incomplete process list');
     }
   } catch (cause) {
+    inspecting ??= cause.runtimePid;
     const detail = inspecting ? ' (PID '+inspecting+')' : '';
     throw new Error('Cannot verify that the previous Agents Chat runtime has stopped'+detail+'. Retry the update after checking local processes.',{cause});
   }

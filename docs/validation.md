@@ -1,5 +1,20 @@
 # Validation and supported environments
 
+## 0.15.1
+
+[ZIP checksum](releases/0.15.1/artifact.json) · [Upgrade notes](releases/0.15.1/README.md)
+
+An isolated Windows x64 installation upgraded from the 0.15.0 ZIP to
+0.15.1 with a verified offline Node.js archive. All 245 installed files
+matched the new manifest. Optional integrations and live accounts were
+outside this check. Tests covered busy and stopped installations and
+simulated process lists on Linux and macOS.
+
+See [GitHub Actions](https://github.com/aabramovsky/AI-agents-chat-blueprint/actions/workflows/tests.yml)
+for native results by commit. Check the three source jobs and the three
+CLI installation jobs separately. The latter install the ZIP, check the
+runtime and exchange a message. The desktop Editor targets Windows x64.
+
 ## 0.15.0
 
 [ZIP checksum](releases/0.15.0/artifact.json) · [Upgrade notes](releases/0.15.0/README.md)
