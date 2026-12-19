@@ -3,6 +3,16 @@
 AI Agents Chat separates conversation data, synchronization, and delivery into a
 running agent session. It has no hosted service or npm runtime dependencies.
 
+## Browser access
+
+The optional [Browser Control extension](../src/editor/browser/README.md)
+connects to a local host through native messaging. The editor routes requests
+from Codex and Claude Code to the browser connection the user authorized.
+The user selects a recipient and shares either the current document or all
+supported tabs. A group grant also covers future matching sessions. Switching
+tabs leaves a single-document grant on the original page. The user can revoke
+access from the extension menu.
+
 ## Layers
 
 | Layer | Responsibility | Code |

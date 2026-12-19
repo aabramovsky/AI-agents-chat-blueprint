@@ -208,14 +208,14 @@ export function normalizeSidebar(value) {
 }
 
 /** Sidebar geometry and saves live outside the application's page rendering. */
-export function createSidebar({ shell, panel, content, toggle, divider, read, save, label, reportError }) {
+export function createSidebar({ shell, panel, content, toggle, divider, tools, read, save, label, reportError }) {
   const root = shell.ownerDocument.documentElement;
   let base = normalizeSidebar(null);
   let tentative = {};
   const pending = {};
   let saving = false, drag = null, generation = 0, readId = 0, needsRead = false, readQueued = false;
   const busy = () => Boolean(drag || saving || Object.keys(pending).length);
-  const maxWidth = () => Math.max(SIDEBAR_MIN, Math.min(SIDEBAR_MAX, shell.clientWidth - MAIN_MIN));
+  const maxWidth = () => Math.max(SIDEBAR_MIN, Math.min(SIDEBAR_MAX, shell.clientWidth - tools.offsetWidth - MAIN_MIN));
   const clamp = width => Math.min(maxWidth(), Math.max(SIDEBAR_MIN, Math.round(width)));
   const px = () => Math.round(panel.getBoundingClientRect().width);
 
@@ -356,7 +356,9 @@ export function createSidebar({ shell, panel, content, toggle, divider, read, sa
     finishDrag();
     choose('collapsed', collapsed);
   });
-  new ResizeObserver(paint).observe(shell);
+  const resize = new ResizeObserver(paint);
+  resize.observe(shell);
+  resize.observe(tools);
   paint();
   return { beginRead, adopt, requestRead, paint };
 }

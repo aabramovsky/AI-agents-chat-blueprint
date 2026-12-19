@@ -49,8 +49,8 @@ test('appearance probe: controls inside the chat area stay readable on user back
  const ratio=(a,b)=>{const x=lum(a),y=lum(b);return (Math.max(x,y)+.05)/(Math.min(x,y)+.05);};
  const hex=c=>'#'+[c.r,c.g,c.b].map(v=>Math.round(v).toString(16).padStart(2,'0')).join('');
  const behind=node=>{for(let n=node;n;n=n.parentElement){const c=parse(getComputedStyle(n).backgroundColor);if(c.a>.99)return c;}return {r:255,g:255,b:255,a:1};};
- const targets=[['lead','.composer-footer .button.quiet','кнопка «Прикрепить»'],['lead','.agent-runtime > .button.quiet','кнопка «Прервать ход»'],
-  ['lead','.kbd','клавиши Ctrl/Enter в подсказке'],['lead','.model-effort','уровень рассуждения'],
+ const targets=[['lead','.composer-footer .button.quiet','кнопка «Прикрепить»'],['lead','.agent-runtime > .button.quiet:not(.limits-button)','кнопка «Прервать ход»'],
+  ['lead','.limits-button','кнопка «Лимиты»'],['lead','.kbd','клавиши Ctrl/Enter в подсказке'],['lead','.model-effort','уровень рассуждения'],
   ['lead','.model-name','название модели'],['lead','#agent-permissions','кнопка разрешений'],
   ['lead','#message-input','текст в поле ввода'],['lead','.composer-footer > span','подпись под полем ввода'],['lead','.composer-hint','подсказка под вводом'],
   ['lead','.session-empty h3','заголовок пустого чата'],['lead','.session-empty p','текст пустого чата'],

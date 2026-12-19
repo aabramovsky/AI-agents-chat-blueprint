@@ -6,6 +6,7 @@ import { mkdtempSync, readFileSync, rmSync, mkdirSync, writeFileSync } from "nod
 import { join } from "node:path";
 import { tmpdir } from "node:os";
 import { startServer, findHost } from "../../src/editor/server.mjs";
+import { describedError } from "../../src/editor/layout.mjs";
 import { AttachmentStore } from "../../src/editor/attachments.mjs";
 
 async function setup(t, options = {}) {
@@ -30,6 +31,11 @@ async function setup(t, options = {}) {
       projects: [{ id: "project-one", paths: [home] }],
       chats: [{ id: "chat-one", projectId: "project-one", agents: [{ id: "a" }, { id: "b" }] }],
     }),
+    chat(id) {
+      const chat = this.snapshot().chats.find(item => item.id === id);
+      if (!chat) throw describedError("not-found", `no such chat: ${id}`, "errors.lookup.noChat", { id });
+      return chat;
+    },
     discover: async () => [{ id: "test", ok: true, models: [] }],
     history(chat, agent, { after = 0, limit = 500, tail } = {}) {
       const all = log.filter((e) => e.chatId === chat && e.agentId === agent);
@@ -184,6 +190,10 @@ test("HTTP: one-use window key, HttpOnly cookie, cross-origin and host boundary"
   const composerResize = await x.request("/composer-resize.js");
   assert.equal(composerResize.status, 200);
   assert.match(composerResize.headers.get("content-type"), /javascript/);
+  const toolRail = await x.request("/tool-rail.js");
+  assert.equal(toolRail.status, 200);
+  assert.match(toolRail.headers.get("content-type"), /javascript/);
+  assert.match(await toolRail.text(), /export function createToolRail/);
   const bridge = await x.request("/desktop.js");
   assert.equal(bridge.status, 200);
   assert.match(bridge.headers.get("content-type"), /text\/javascript/);
@@ -473,7 +483,12 @@ test("HTTP: closing a window leaves the manager running; explicit shutdown stops
   assert.equal(await findHost(x.home), null);
 });
 
-test("HTTP: delivery is an authenticated read-only view with a bounded message count", async (t) => {
+test("HTTP: tasks preserve the Manager's not-found error for unknown chats", async t => {
+  const x = await setup(t);
+  assert.equal((await x.api("/api/chats/unknown/tasks")).status, 404);
+});
+
+test("HTTP: bounded delivery view and explicit retry both require authentication", async (t) => {
   const x = await setup(t);
   const result = { chatId: "chat-one", total: 1, messages: [{
     id: "message-1", from: "a", to: ["b"], text: "<script>not markup</script>",
@@ -484,9 +499,22 @@ test("HTTP: delivery is an authenticated read-only view with a bounded message c
     x.manager.calls.push(["delivery", chat, options]);
     return result;
   };
+  x.manager.retryDelivery = (chat, body) => {
+    if (!x.manager.chat(chat).agents.some(agent => agent.id === body.agentId))
+      throw Object.assign(new Error("Unknown agent"), { code: "not-found" });
+    x.manager.calls.push(["retryDelivery", chat, body]);
+    return { checking: true };
+  };
   assert.equal((await x.request("/api/chats/chat-one/delivery")).status, 401);
   assert.deepEqual(await (await x.api("/api/chats/chat-one/delivery?limit=999999")).json(), result);
   assert.deepEqual(x.manager.calls, [["delivery", "chat-one", { limit: 100 }]]);
   assert.equal((await x.api("/api/chats/unknown/delivery")).status, 404);
+  assert.equal((await x.api("/api/chats/unknown/delivery", "POST", { agentId: "a" })).status, 404);
   assert.equal((await x.api("/api/chats/chat-one/delivery", "POST", {})).status, 404);
+  const retry = { agentId: "b", key: "retry-1", resume: true };
+  assert.equal((await x.request("/api/chats/chat-one/delivery", "POST", retry)).status, 401);
+  const response = await x.api("/api/chats/chat-one/delivery", "POST", retry);
+  assert.equal(response.status, 202);
+  assert.deepEqual(await response.json(), { checking: true });
+  assert.deepEqual(x.manager.calls.slice(1), [["retryDelivery", "chat-one", retry]]);
 });

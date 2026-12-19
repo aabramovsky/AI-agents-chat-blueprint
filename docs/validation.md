@@ -1,5 +1,19 @@
 # Validation and supported environments
 
+## 0.15.0
+
+[ZIP checksum](releases/0.15.0/artifact.json) · [Upgrade notes](releases/0.15.0/README.md)
+
+An isolated Windows x64 installation upgraded from the published 0.14.0 ZIP
+to 0.15.0. The editor kept its data root ID. All 245 installed files matched
+the release manifest. This check used the offline Node.js archive and skipped
+optional integrations and live provider accounts.
+
+The screenshots show the editor and the extension menu with sample data.
+Browser Control requires a separate grant in each browser profile. Firefox
+loads the add-on temporarily. See the [browser guide](../src/editor/browser/README.md)
+for the supported agents and access modes.
+
 ## 0.14.0
 
 [Package and SHA-256](releases/0.14.0/artifact.json) · [Upgrade notes](releases/0.14.0/README.md)

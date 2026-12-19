@@ -99,8 +99,9 @@ h3 {
   font-weight: 600;
 }
 .app-shell {
+  position: relative;
   display: grid;
-  grid-template-columns: var(--sidebar-width, var(--sidebar-default)) minmax(0, 1fr);
+  grid-template-columns: var(--sidebar-width, var(--sidebar-default)) minmax(0, 1fr) auto;
   height: 100dvh;
   overflow: hidden;
 }
@@ -600,40 +601,102 @@ dialog:has(.remove-info) .dialog-head h2 { overflow-wrap: anywhere; }
   border-bottom: 1px solid var(--line);
   gap: 8px 18px;
 }
-.breadcrumb {
+.topbar strong { font-weight: 500; font-size: 12px; color: #515966; }
+.tool-rail:not([hidden]) {
   display: flex;
-  flex: 1 1 200px;
+  flex-direction: column;
+  align-items: stretch;
+  min-height: 0;
+  width: 48px;
+  border-left: 1px solid var(--line);
+  background: var(--sidebar);
+}
+.rail-actions {
+  display: flex;
+  flex: 1;
+  flex-direction: column;
+  gap: 6px;
+  padding: 8px 5px;
+  min-height: 0;
+  overflow-y: auto;
+  scrollbar-width: thin;
+}
+.rail-tool {
+  position: relative;
+  display: flex;
+  flex: none;
   align-items: center;
+  justify-content: center;
   gap: 10px;
+  min-height: 37px;
+  padding: 8px 0;
+  background: transparent;
   color: var(--muted);
-  font-size: 12px;
-  min-width: 0;
+  border: 0;
+  border-radius: 8px;
+  text-align: left;
+  font-size: 13px;
+  line-height: 1.35;
 }
-.breadcrumb span,
-.breadcrumb strong {
-  min-width: 0;
-  overflow: hidden;
-  white-space: nowrap;
-  text-overflow: ellipsis;
+.rail-tool svg { width: 19px; height: 19px; flex: none; }
+.rail-tool span { display: none; }
+.rail-tool:hover, .rail-tool:focus-visible { color: var(--accent); background: #e7ecfb; }
+.rail-tool:focus-visible { outline-offset: 0; }
+.rail-tool[data-tool="team"] { margin-top: 12px; }
+.rail-tool[data-tool="team"]::before {
+  content: "";
+  position: absolute;
+  inset: -10px 6px auto;
+  border-top: 1px solid var(--line);
 }
-.breadcrumb strong {
-  font-weight: 500;
-  color: #515966;
+.rail-tool[data-status]::after {
+  content: "";
+  position: absolute;
+  top: 6px;
+  left: 22px;
+  width: 7px;
+  height: 7px;
+  border-radius: 50%;
+  background: #c68217;
+  box-shadow: 0 0 0 2px var(--sidebar);
 }
-.breadcrumb .divider {
-  flex-shrink: 0;
-  color: #c8cdd5;
+.rail-tool[data-status="active"]::after { background: var(--green); }
+.rail-tool[data-status="error"]::after { background: var(--red); }
+.rail-tool[data-tool="play"], .rail-tool[data-tool="stop"] { margin-top: auto; }
+.rail-tool[data-tool="play"] { background: var(--accent); color: white; }
+.rail-tool[data-tool="play"]:hover { background: #3659ca; }
+.rail-tool[data-tool="stop"] { color: var(--red); }
+.rail-tool[data-tool="stop"]:hover { background: #fcebed; }
+.rail-tool[data-tool="play"] svg, .rail-tool[data-tool="stop"] svg { fill: currentColor; }
+.tool-rail > .rail-tool { margin: 0 5px 8px; }
+.tool-rail.expanded > .rail-tool svg { transform: rotate(180deg); }
+@media (min-width: 701px) {
+  .tool-rail.expanded { width: min(214px, 100vw - 530px); }
+  .tool-rail.expanded .rail-tool { justify-content: flex-start; padding-inline: 9px; }
+  .tool-rail.expanded .rail-tool span { display: block; overflow-wrap: anywhere; }
 }
-.topbar-actions {
-  display: flex;
-  flex-wrap: wrap;
-  align-items: center;
-  justify-content: flex-end;
-  gap: 9px;
-  flex-shrink: 0;
-  max-width: 100%;
-  margin-left: auto;
+@media (max-width: 700px) {
+  .tool-rail > .rail-tool { display: none; }
 }
+@media (max-height: 590px) {
+  .rail-actions { gap: 2px; }
+  .rail-tool { min-height: 32px; padding-block: 6px; }
+  .rail-tool[data-tool="team"]::before { top: -7px; }
+}
+.rail-hint {
+  position: fixed;
+  z-index: 30;
+  pointer-events: none;
+  width: min(268px, calc(100vw - 72px));
+  padding: 11px 14px;
+  color: #e1e5ec;
+  background: #252b36;
+  border-radius: 9px;
+  box-shadow: 0 4px 16px #141b2c26;
+  font-size: 13px;
+  line-height: 1.45;
+}
+.rail-hint strong { display: block; color: white; margin-bottom: 3px; font-weight: 600; }
 .button {
   display: inline-flex;
   align-items: center;
@@ -700,6 +763,7 @@ dialog:has(.remove-info) .dialog-head h2 { overflow-wrap: anywhere; }
 }
 .page-heading {
   display: flex;
+  flex-wrap: wrap;
   align-items: flex-start;
   justify-content: space-between;
   gap: 20px;
@@ -1760,8 +1824,9 @@ select[aria-invalid="true"] {
 }
 .toast {
   pointer-events: none;
-  position: fixed;
-  left: calc((100% + var(--sidebar-width, var(--sidebar-default))) / 2);
+  position: absolute;
+  grid-column: 2 / 3;
+  left: 50%;
   bottom: 25px;
   transform: translateX(-50%);
   background: #2e394a;
@@ -1771,7 +1836,7 @@ select[aria-invalid="true"] {
   box-shadow: 0 8px 30px #18202d22;
   font-size: 12px;
   z-index: 20;
-  max-width: calc(100vw - var(--sidebar-width, var(--sidebar-default)) - 24px);
+  max-width: calc(100% - 24px);
   overflow-wrap: anywhere;
 }
 .toast.error {
@@ -1880,9 +1945,6 @@ select[aria-invalid="true"] {
   .topbar {
     padding: 12px 16px;
     gap: 8px;
-  }
-  .topbar .breadcrumb {
-    font-size: 10px;
   }
   .topbar .button {
     font-size: 10px;
@@ -2055,7 +2117,8 @@ select[aria-invalid="true"] {
 }
 .token-context { margin: 16px 24px 0; font-size: 13px; }
 .limits-button { font-variant-numeric: tabular-nums; gap: 6px; }
-.limits-button strong { color: #344f9d; }
+.limits-button strong { color: var(--chat-web, #344f9d); }
+.limits-button .limit-time { color: inherit; }
 .limit-time, .limit-note, .limit-stale { color: var(--muted); font-size: 12px; }
 .limits-dialog { width: min(680px, calc(100vw - 24px)); font-variant-numeric: tabular-nums; }
 .limits-dialog[open] { display: flex; flex-direction: column; max-height: calc(100dvh - 24px); }
@@ -2348,8 +2411,6 @@ select[aria-invalid="true"] {
 /* Status/approval cards retain their semantic colours on their own light surface. */
 .chat-appearance .approval-card { color: var(--ink); color-scheme: light; font-size: .92em; }
 .chat-appearance .message.error .message-text { color: var(--red); }
-.context-settings { flex: 0 0 auto; padding: 10px; }
-.context-settings svg { width: 22px; height: 22px; }
 .appearance-section + .appearance-section { border-top: 1px solid var(--line); margin-top: 20px; padding-top: 20px; }
 .appearance-section h3 { margin: 0 0 12px; font-size: 15px; }
 .appearance-heading { display: flex; align-items: center; justify-content: space-between; gap: 16px; }

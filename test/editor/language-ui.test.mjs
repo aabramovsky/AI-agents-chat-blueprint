@@ -115,8 +115,8 @@ test('language switch: English window without Russian labels; draft, attachments
  const shell=document.querySelector('.app-shell');
  for(const width of [1280,1024,800]){
   shell.style.width=width+'px';
-  const header=document.querySelector('.topbar').getBoundingClientRect();
-  check([...document.querySelectorAll('.topbar-actions > *')].every(n=>{const r=n.getBoundingClientRect();return r.left>=header.left-1&&r.right<=header.right+1;}),'English header actions fit at '+width);
+  const header=document.querySelector('.tool-rail').getBoundingClientRect();
+  check([...document.querySelectorAll('.rail-actions > *')].every(n=>{const r=n.getBoundingClientRect();return r.left>=header.left-1&&r.right<=header.right+1;}),'English rail actions fit at '+width);
   const sidebar=document.querySelector('.sidebar').getBoundingClientRect(),group=document.querySelector('.language-switch');
   check(group.scrollWidth<=group.clientWidth+1&&[...group.children].every(n=>{const r=n.getBoundingClientRect();return r.width>0&&r.left>=sidebar.left-1&&r.right<=sidebar.right+1;}),'the switch fits in the sidebar at '+width);
  }
@@ -157,12 +157,15 @@ test('language switch: English window without Russian labels; draft, attachments
   d().close();delete member.permissionOptions;
   member.provider='opencode';member.permissions='ask';member.state='stopped';delete member.permissionState;renderMain();
   check(perm().textContent==='Permissions: CA'&&perm().title.includes('next start'),'stopped agent shows the saved mode');
+  member.coordinator=false;renderMain();
+  check(document.querySelector('.agent-tab small').textContent==='OpenCode','OpenCode tab names the provider');
+  member.coordinator=true;
   member.provider='codex';member.permissions='full';member.state='idle';api=previous;renderMain();
  }
  editChat(null,'p1');found=leftovers(d());check(d().open&&found.length===0,'new team form in English: '+ascii(found.slice(0,8)));d().close();
- selectedChat=null;renderMain();document.querySelector('.topbar-actions').lastElementChild.click();
+ selectedChat=null;renderMain();document.querySelector('.rail-actions').lastElementChild.click();
  found=leftovers(d());check(d().open&&found.length===0,'project settings in English: '+ascii(found.slice(0,8)));d().close();
- selectedChat='c1';renderMain();document.querySelector('.topbar-actions').lastElementChild.click();
+ selectedChat='c1';renderMain();document.querySelector('.rail-actions').lastElementChild.click();
  const name=d().querySelector('[aria-label="'+t('ui.chatSettings.name')+'"]');check(name&&name.value==='Чат один','chat settings open with the stored name');
  found=leftovers(d());check(found.length===0,'chat and appearance settings in English: '+ascii(found.slice(0,8)));
  name.value='Несохранённое имя';name.dispatchEvent(new Event('input',{bubbles:true}));

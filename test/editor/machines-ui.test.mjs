@@ -69,7 +69,7 @@ test('machines window and chat link: names not UUIDs, invitation only in its fie
  selectedProject='p1';selectedChat='c1';selectedAgent='lead';connected=true;renderSidebar();renderMain();
  const sidebarButton=document.querySelector('#machines-button');
  check(sidebarButton&&sidebarButton.textContent.includes('Машины')&&sidebarButton.closest('.sidebar-bottom'),'compact Machines button in the sidebar settings area');
- check(![...document.querySelectorAll('.topbar-actions button')].some(b=>b.textContent.includes('Соединить')),'no chat link button without a ready neighbour');
+ check(![...document.querySelectorAll('.rail-actions button')].some(b=>b.textContent.includes('Соединить')),'no chat link button without a ready neighbour');
 
  // Identity: name and address are separate; the address is checked before saving.
  sidebarButton.click();
@@ -119,7 +119,7 @@ test('machines window and chat link: names not UUIDs, invitation only in its fie
 
  // The neighbour confirmed: the chat gets its button.
  model.peers[1].state='ready';await loadMachines();
- const linkButton=[...document.querySelectorAll('.topbar-actions button')].find(b=>b.textContent==='Соединить с чатом');
+ const linkButton=[...document.querySelectorAll('.rail-actions button')].find(b=>b.textContent==='Соединить с чатом');
  check(linkButton,'a re-read that sees a ready neighbour shows the chat button by itself');
  linkButton.click();
  await waitFor(()=>d().open&&d().textContent.includes('Связь с другой машиной'),'link dialog');
@@ -155,7 +155,7 @@ test('machines window and chat link: names not UUIDs, invitation only in its fie
  await waitFor(()=>d().textContent.includes('подготовка'),'link preparing again');
  Object.assign(model.links[0],{state:'active'});model.operations.at(-1).state='done';
  await waitFor(()=>findButton('Пауза доставки'),'active after the timer re-read',5000);
- check([...document.querySelectorAll('.topbar-actions button')].some(b=>b.textContent==='Связь · активна'),'the dialog re-read updates the chat button');
+ check([...document.querySelectorAll('.rail-actions button')].some(b=>b.textContent==='Связь · активна'),'the dialog re-read updates the chat button');
 
  // Resuming starts a fresh reconciliation: no early "delivery resumed", a temporary re-read until it ends.
  click('Пауза доставки');
@@ -179,16 +179,16 @@ test('machines window and chat link: names not UUIDs, invitation only in its fie
  await waitFor(()=>!d().textContent.includes('Сверяем историю…')&&findButton('Пауза доставки'),'active again',5000);
  check(requests.filter(r=>/^bridge\.(pause|resume)$/.test(r.body?.operation)).map(r=>r.body.operation+':'+r.body.args.chatId).join(',')==='bridge.pause:c1,bridge.resume:c1,bridge.resume:c1','pause and resumes of this chat');
  renderMain();
- check([...document.querySelectorAll('.topbar-actions button')].some(b=>b.textContent==='Связь · активна'),'chat button shows the active link');
+ check([...document.querySelectorAll('.rail-actions button')].some(b=>b.textContent==='Связь · активна'),'chat button shows the active link');
  d().close();
  const idle=statusReads();await sleep(2800);
  check(statusReads()===idle,'no polling after the link dialog closed');
 
- // A control chat may be linked explicitly: its topbar has the button too.
+ // A control chat may be linked explicitly: its tool rail has the button too.
  state.projects.push({id:'pc',name:'Служебная',kind:'control',paths:[]});
  state.chats.push({id:'ctl',projectId:'pc',name:'Управление',state:'stopped',control:true,agents:[{...member,id:'ctl-lead'}]});
  selectedProject='pc';selectedChat='ctl';selectedAgent='ctl-lead';renderSidebar();renderMain();
- check([...document.querySelectorAll('.topbar-actions button')].some(b=>b.textContent==='Соединить с чатом'),'a control chat can be linked explicitly');
+ check([...document.querySelectorAll('.rail-actions button')].some(b=>b.textContent==='Соединить с чатом'),'a control chat can be linked explicitly');
  selectedProject='p1';selectedChat='c1';selectedAgent='lead';renderSidebar();renderMain();
 
  // An ordinary state event brings pairs and links: the chat button follows without a machine.status read,
@@ -196,7 +196,7 @@ test('machines window and chat link: names not UUIDs, invitation only in its fie
  const reads=statusReads(),commandApi=api;
  api=async(path,method,body)=>path==='/api/state'?JSON.parse(JSON.stringify({...state,machines:{identity:model.identity,peers:model.peers,links:[{...model.links[0],state:'paused'}],error:null}})):commandApi(path,method,body);
  await pageRefresh();
- check([...document.querySelectorAll('.topbar-actions button')].some(b=>b.textContent==='Связь · доставка на паузе'),'a state event updates the chat button');
+ check([...document.querySelectorAll('.rail-actions button')].some(b=>b.textContent==='Связь · доставка на паузе'),'a state event updates the chat button');
  check(statusReads()===reads&&machines.operations.length===model.operations.length,'no machine.status read; the operations stay');
  api=commandApi;
 

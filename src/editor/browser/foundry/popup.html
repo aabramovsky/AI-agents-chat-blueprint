@@ -1,0 +1,49 @@
+<!doctype html>
+<html lang="ru"><meta charset="utf-8"><title>Browser Control</title>
+<style>
+:root{color-scheme:light dark;font:14px/1.4 system-ui}body{margin:16px;width:288px}
+header{display:flex;align-items:center;justify-content:space-between}strong{font-size:16px}
+p{font-size:13px;overflow-wrap:anywhere;margin:9px 0 14px}
+input,summary,button{box-sizing:border-box;font:inherit;width:100%;border:1px solid #8886;border-radius:8px;padding:9px;text-align:left;margin-top:6px;background:transparent;color:inherit}
+#browser{font-size:12px;color:inherit;padding:3px 9px;background:#8297c422;border-radius:12px}
+#window{margin:3px 0;font-size:12px;opacity:.8}
+#profileHint{margin:4px 0 12px;font-size:12px}
+button:enabled,summary{cursor:pointer}button:hover:enabled,summary:hover{background:#8297c422}
+button.mode:disabled{opacity:.55;cursor:not-allowed}
+#picker{margin-bottom:8px}
+summary{display:flex;align-items:center;gap:4px;list-style:none}
+summary:after{content:"";margin-left:auto;width:6px;height:6px;border:solid currentColor;border-width:0 1.5px 1.5px 0;transform:rotate(45deg);flex:none}
+details[open] summary:after{transform:rotate(225deg)}
+#agent{overflow:hidden;text-overflow:ellipsis;white-space:nowrap;unicode-bidi:plaintext}
+#choices{max-height:185px;overflow:auto;margin:4px 0;padding:3px}
+#choices button{margin:0 0 3px;padding:7px 9px;overflow-wrap:anywhere;unicode-bidi:plaintext}
+#choices button[aria-pressed=true]{font-weight:600}
+#choices .provider:after{content:"All agents";float:right;font-size:12px;opacity:.75}
+:lang(ru) #choices .provider:after{content:"Все агенты"}
+#choices .any,summary.any{border:2px solid #dc414b}
+#choices .any[aria-pressed=true],summary.any{background:#dc414b19}
+#choices button:focus-visible{outline:2px solid Highlight;outline-offset:1px}
+#target{font-size:12px;margin:0 0 6px;unicode-bidi:plaintext}#status{unicode-bidi:plaintext}
+#notice:empty{display:none}
+button[aria-pressed=true]{border-color:#5584d5;background:#618bdb22}
+button.mode:before{content:"";display:inline-block;border-radius:50%;width:9px;height:9px;background:var(--dot);margin-right:10px}
+small{display:block;margin-top:13px;opacity:.8}#off{--dot:#c74e55}#one{--dot:#cb921f}#all{--dot:#24ab70}
+</style><body>
+<header><strong>Browser Control</strong><span id="browser"></span></header>
+<p id="window"></p>
+<p id="status" role="status">…</p>
+<p id="notice" role="alert"></p>
+<label id="profileLabel" for="profile">Метка профиля для агента</label>
+<input id="profile" type="text" maxlength="32" placeholder="Например, Рабочий" autocomplete="off" spellcheck="false" aria-describedby="profileHint" disabled>
+<small id="profileHint" role="status"></small>
+<span id="recipient">Агент</span>
+<details id="picker">
+<summary id="toggle" aria-labelledby="recipient agent"><span id="agent">…</span></summary>
+<div id="choices" role="group" aria-labelledby="recipient"></div>
+</details>
+<p id="target" aria-live="polite"></p>
+<button class="mode" id="off">Запретить доступ</button>
+<button class="mode" id="one" disabled>Только эта вкладка</button>
+<button class="mode" id="all" disabled>Все вкладки</button>
+<small id="hint">Агент сможет читать, нажимать и вводить текст от вашего имени. «Все вкладки» включает будущие вкладки и разрешает открывать, переключать, перемещать и закрывать вкладки без новых запросов. После запрета у расширения могут сохраниться права на сайты.</small>
+<script type="module" src="popup.mjs"></script></body></html>

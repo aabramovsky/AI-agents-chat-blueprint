@@ -7,6 +7,8 @@ param(
     [ValidateSet('keep','program','personal')][string]$TelegramAccess = 'keep',
     [ValidateSet('keep','yes','no')][string]$Voice = 'keep',
     [ValidateSet('ru','en')][string]$Language,
+    [string]$Browsers,
+    [string]$BrowserBundle,
     [string]$RuntimeArchive,
     [switch]$UpdateLaunchers
 )
@@ -99,6 +101,16 @@ try {
     $node = Join-Path $application $selection.node
     $release = Join-Path $application $selection.app
     $optional = @{}
+    if ($Browsers) {
+        $browserResults = @{}
+        try {
+            & (Join-Path $release 'src/editor/browser/install.ps1') -Root $installRoot -Browsers $Browsers -BrowserBundle $BrowserBundle -Results $browserResults
+        } catch {
+            if (-not $browserResults.Count) { $browserResults.setup = 'failed' }
+            Write-Warning ("Optional browser control failed. The editor remains available. " + $_.Exception.Message)
+        }
+        $optional.browsers = $browserResults
+    }
     if ($preferences.telegram -eq 'personal') {
         try {
             & powershell.exe -NoProfile -ExecutionPolicy Bypass -File (Join-Path $PSScriptRoot 'src/telegram-control/install.ps1') -Root (Join-Path $installRoot 'Telegram')

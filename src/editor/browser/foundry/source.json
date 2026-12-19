@@ -1,0 +1,24 @@
+{
+  "version": 1,
+  "commit": "1479482e23f3b3fb637d4781468a7b4d95b303d8",
+  "files": [
+    "ControlHost.cs",
+    "background.mjs",
+    "extension.mjs",
+    "identity.mjs",
+    "popup.html",
+    "popup.mjs",
+    "webview.mjs",
+    "operations.mjs",
+    "page.mjs",
+    "tabs.mjs",
+    "icon16.png",
+    "icon20.png",
+    "icon24.png",
+    "icon32.png",
+    "icon40.png",
+    "icon48.png",
+    "icon128.png",
+    "ICON-LICENSE.txt"
+  ]
+}

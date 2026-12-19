@@ -53,6 +53,7 @@ const assets = new Map([
   ["/sidebar.js", ["sidebar.js", "text/javascript; charset=utf-8"]],
   ["/limits.js", ["limits.js", "text/javascript; charset=utf-8"]],
   ["/composer-resize.js", ["composer-resize.js", "text/javascript; charset=utf-8"]],
+  ["/tool-rail.js", ["tool-rail.js", "text/javascript; charset=utf-8"]],
   ["/style.css", ["style.css", "text/css; charset=utf-8"]],
   ["/favicon.ico", ["icon.ico", "image/vnd.microsoft.icon"]],
   ["/icon.svg", ["icon.svg", "image/svg+xml"]],

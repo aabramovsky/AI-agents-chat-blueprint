@@ -2,7 +2,7 @@
 
 [Русская версия](quickstart.ru.md)
 
-Agents Chat is a window where you put together a team of Codex and Claude Code
+Agents Chat is a window where you put together a team of Codex, Claude Code and OpenCode
 agents and work with it. The agents talk to each other through a shared chat;
 you see each of them in a tab and write to the coordinator or to any member.
 The full [editor guide](editor.md) is in Russian for now.
@@ -11,8 +11,8 @@ The full [editor guide](editor.md) is in Russian for now.
 
 - Windows x64 with the WebView2 Runtime and .NET Framework 4.8 (usually present).
 - Git 2.38 or newer.
-- Codex CLI and/or Claude Code, installed and signed in.
-  The program uses their sign-in and their models; it never signs in for you.
+- Your choice of a signed-in Codex CLI, Claude Code or the optional
+  [OpenCode component](../INSTALL.md#opencode). You can mix providers.
 
 ## 2. How to ask for the installation
 
@@ -26,8 +26,12 @@ what you have not said yet:
 - the installation folder: it never picks one by itself. The path of the `Editor`
   folder inside it must be at most 79 characters long;
 - shortcuts on the desktop and in the Start menu;
-- whether you want Telegram: no, text only, or text and voice, and what to allow:
-  only the program's chats or your personal chats too.
+- whether to use Telegram. A bot alone gives you a private control chat after
+  pairing. Adding local sign-in automates group and folder creation. You can
+  keep access limited to program chats and still use both features.
+- whether to dictate commands or hear Russian replies in Telegram, or both.
+- which [browser extensions](../src/editor/browser/README.md) to prepare for
+  Codex and Claude Code. You grant access separately in each browser.
 
 If you name no language, a new installation chooses Russian when the Windows
 display language or regional format is Russian, and English otherwise.

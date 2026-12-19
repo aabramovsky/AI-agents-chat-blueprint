@@ -14,10 +14,16 @@ import { DEFAULT_APPEARANCE, COLOR_PRESETS, FONT_OPTIONS, FONT_MIN, FONT_MAX, no
 import { createSidebar, createSidebarReorder, orderedById, orderedProjectChats } from "./sidebar.js";
 import { createLimits, displayCost } from "./limits.js";
 import { createComposerResize } from "./composer-resize.js";
+import { createToolRail } from "./tool-rail.js";
 import { t, tNodes, tStored, currentLanguage, setLanguage, loadCatalogs, localizeStatic, formatDateTime, formatCount } from "./i18n.js";
 
 const $ = (selector) => document.querySelector(selector);
 const icons = {
+  tasks: '<path d="m3 6 2 2 3-4m-5 9 2 2 3-4m3-5h10m-10 7h10M3 20h18"/>',
+  compare: '<rect x="3" y="4" width="18" height="16" rx="2"/><path d="M12 4v16M6 9h3m6 0h3M6 13h2m7 0h3"/>',
+  history: '<path d="M3 11a9 9 0 1 1 2.3 7M3 5v6h6m3-4v5l3 2"/>',
+  invite: '<circle cx="9" cy="8" r="3.5"/><path d="M2 20a7 7 0 0 1 14 0m0-10h6m-3-3v6"/>',
+  telegram: '<path d="m3 10 17-7a1 1 0 0 1 1 1L18 20l-7-5 6-7-9 5-5-2a.55.55 0 0 1 0-1Z"/>',
   trash: '<path d="M3 6h18M9 6V3h6v3M5 6l1 14a1 1 0 0 0 1 1h10a1 1 0 0 0 1-1l1-14M10 10v7m4-7v7"/>',
   folder:
     '<path d="M3 7a2 2 0 0 1 2-2h4l2 2h8a2 2 0 0 1 2 2v9a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2Z"/>',
@@ -79,12 +85,6 @@ function button(text, handler, style = "", ico) {
     text,
   );
 }
-function settingsButton(label, handler) {
-  const control = button('', handler, 'quiet context-settings', 'gear');
-  control.title = label;
-  control.setAttribute('aria-label', label);
-  return control;
-}
 // The program's own name of the control agent (defaultName) is shown in the window's language; a name the owner
 // gave stays as written. Only the display changes: the stored name is what a saved team sends back.
 const agentName = a => a?.defaultName === true ? t("ui.team.controlAgentName") : a?.name;
@@ -137,7 +137,9 @@ let state = { projects: [], chats: [], providers: [] },
   tokenRefresh = null,
   modalBusy = false;
 const limits = createLimits({ el, button, api, selected: () => currentAgent()?.provider });
+const renderTools = createToolRail({ rail: $("#tool-rail"), el, icon });
 const sidebar = createSidebar({
+  tools: $("#tool-rail"),
   shell: $("#app"), panel: $("#sidebar"), content: $("#sidebar-content"),
   divider: $("#sidebar-divider"), toggle: $("#sidebar-toggle"),
   read: () => api("/api/state"), save: changes => api("/api/settings/sidebar", "PATCH", changes),
@@ -214,7 +216,7 @@ function permissionControl(c, a) {
     onclick: editPermissions,
   }, `${t("ui.permissions.label")}: ${short(current)}`, pending ? ` → ${short(pending)}` : null,
   mismatch ? el("span", { class: "permission-warning", "aria-hidden": "true" }, "!") : null, icon("chevronDown"));
-  return el("div", { class: "permissions-bar agent-runtime" }, trigger, modelControls(c, a, live),
+  return el("div", { class: "permissions-bar agent-runtime" }, limits.control(), trigger, modelControls(c, a, live),
     ["busy", "running"].includes(a.state) ? button(t("ui.agent.interrupt"),
       () => act(`/api/chats/${c.id}/agents/${a.id}/interrupt`), "small quiet", "stop") : null);
 
@@ -310,8 +312,9 @@ function contextControl(c, agent) {
   }, ring, t("ui.tokens.window"), el("strong", {}, label.value));
 }
 
-function compareButton(project, chat) {
-  return button(t("ui.compare.open"),()=>showComparison({el,button,api,messageText,state,chat,project,limits}),"quiet compare-open");
+function compareTool(project, chat) {
+  return { id: "compare", label: t("ui.compare.open"), hint: t("ui.rail.compare"),
+    run: () => showComparison({ el, button, api, messageText, state, chat, project, limits }) };
 }
 
 function openTasks(c, source) {
@@ -945,21 +948,6 @@ function renderSidebar() {
   $("#environment-dot").className =
     `status-dot ${state.providers.some((x) => x.available) ? "available" : ""}`;
 }
-function topbar(parts, actions = []) {
-  return el(
-    "header",
-    { class: "topbar" },
-    parts.length ? el(
-      "div",
-      { class: "breadcrumb" },
-      parts.flatMap((part, i) => [
-        i ? el("span", { class: "divider" }, "/") : null,
-        el(i === parts.length - 1 ? "strong" : "span", {}, part),
-      ]),
-    ) : null,
-    el("div", { class: "topbar-actions" }, limits.control(), actions),
-  );
-}
 // Keep the hover target mounted so streamed updates don't restart the delay.
 function taskPicker(marker) {
   let timer;
@@ -999,14 +987,18 @@ function retainComposer(main, next) {
   const oldPicker = oldArea.querySelector('.task-picker');
   if (oldPicker) oldPicker.replaceChildren(...newArea.querySelector('.task-picker').childNodes);
   const oldBar = oldArea.querySelector('.permissions-bar'), newBar = newArea.querySelector('.permissions-bar');
-  const oldTrigger = oldBar.querySelector('#agent-permissions'), newTrigger = newBar.querySelector('#agent-permissions');
-  copyAttribute(newTrigger, oldTrigger, 'aria-label');
-  oldTrigger.title = newTrigger.title;
-  oldTrigger.disabled = newTrigger.disabled;
-  oldTrigger.onclick = newTrigger.onclick;
-  oldTrigger.replaceChildren(...newTrigger.childNodes);
-  for (const child of [...oldBar.children]) if (child !== oldTrigger) child.remove();
-  for (const child of [...newBar.children]) if (child !== newTrigger) oldBar.append(child);
+  // Both buttons precede the changing model controls. Keep their order and keyboard focus.
+  for (const selector of ['.limits-button', '#agent-permissions']) {
+    const current = oldBar.querySelector(selector), fresh = newBar.querySelector(selector);
+    if (!current || !fresh) continue;
+    copyAttribute(fresh, current, 'aria-label');
+    current.title = fresh.title;
+    current.disabled = fresh.disabled;
+    current.onclick = fresh.onclick;
+    current.replaceChildren(...fresh.childNodes);
+  }
+  for (const child of [...oldBar.children]) if (!child.matches('.limits-button, #agent-permissions')) child.remove();
+  for (const child of [...newBar.children]) if (!child.matches('.limits-button, #agent-permissions')) oldBar.append(child);
   const oldForm = oldArea.querySelector('.composer'), newForm = newArea.querySelector('.composer');
   for (const child of [...oldForm.children]) if (child !== oldInput) child.remove();
   for (const child of [...newForm.children]) {
@@ -1083,7 +1075,8 @@ function renderMain() {
     log.scrollTop = scroll && !scroll.bottom ? scroll.top : log.scrollHeight;
 }
 function renderHome(main) {
-  main.append(topbar([t("ui.home.title")]));
+  renderTools([]);
+  main.append(el("header", { class: "topbar" }, el("strong", {}, t("ui.home.title")), limits.control()));
   main.append(
     el(
       "div",
@@ -1134,17 +1127,13 @@ function renderHome(main) {
 function renderProject(main) {
   const p = project();
   const managed = p.kind === 'control';
-  main.append(
-    topbar(
-      [],
-      [
-        managed ? button(t("ui.telegram.settings"), showTelegramSettings, "quiet", "settings") : null,
-        managed ? null : compareButton(p),
-        managed ? null : button(t("ui.chat.new"), () => editChat(null, p.id), "primary", "plus"),
-        managed ? null : settingsButton(t('ui.project.settings'), () => editProject(p)),
-      ],
-    ),
-  );
+  renderTools(managed ? [
+    { id: "telegram", label: t("ui.telegram.settings"), hint: t("ui.rail.telegramSettings"), run: showTelegramSettings },
+  ] : [
+    compareTool(p),
+    { id: "plus", label: t("ui.chat.new"), hint: t("ui.rail.new"), run: () => editChat(null, p.id) },
+    { id: "gear", label: t("ui.project.settings"), hint: t("ui.rail.project"), run: () => editProject(p) },
+  ]);
   const page = el(
     "div",
     { class: "page-content" },
@@ -1162,6 +1151,7 @@ function renderProject(main) {
           managed ? t("ui.project.controlSubtitle") : t("ui.project.subtitle"),
         ),
       ),
+      limits.control(),
     ),
     el(
       "div",
@@ -1305,47 +1295,33 @@ function renderChat(main) {
   const c = chat(),
     p = project(),
     a = currentAgent();
-  if (!a) return;
+  if (!a) return renderTools([]);
   selectedAgent = a.id;
   const running = ["running", "starting", "stopping"].includes(c.state);
   const unconfirmed = c.agents.filter(x => x.stopUnconfirmed);
   const hasContext = c.agents.some((x) => agentState(x, c).sessionId);
-  main.append(
-    topbar(
-      [],
-      [
-        button(t("ui.tasks.title"), () => openTasks(c), "quiet tasks-open"),
-        c.control ? null : compareButton(p,c),
-        c.control ? null : button(t("ui.proposals.title"), () => showProposals({el,button,api,chat:c,watchTasks}), "quiet history-open"),
-        button(t("ui.chat.delivery"), () => openDelivery(c), "quiet", "chat"),
-        c.control ? null : button(t("ui.chat.inviteExternal"), () => openInvitation(c), "quiet", "plus"),
-        c.teamUncertain ? el("span", { class: "warning" }, t("ui.retained.uncertain")) : null,
-        button(c.control ? t("ui.chat.agentSettings") : t("ui.chat.team"), () => editChat(c), "quiet", "team"),
-        c.control ? null : button("Telegram", () => mapTelegramChat(c), "quiet", "external"),
-        machineChatButton(c),           // a control chat too: only ever linked explicitly by the owner
-        c.control || p?.kind === 'control' ? null : button(
-          t("ui.chat.copyTeam"),
-          () => editChat(null, c.projectId, c),
-          "quiet",
-          "copy",
-        ),
-        c.removing ? null : running
-          ? button(
-              unconfirmed.length ? t("ui.chat.retryStop") : t("ui.chat.stop"),
-              () => act(`/api/chats/${c.id}/stop`),
-              "",
-              "stop",
-            )
-          : button(
-              hasContext ? t("ui.chat.continue") : t("ui.chat.start"),
-              () => act(`/api/chats/${c.id}/start`),
-              "primary",
-              "play",
-            ),
-        settingsButton(t('ui.chat.settings'), () => editChatSettings(c)),
-      ],
-    ),
-  );
+  renderTools([
+    { id: "tasks", label: t("ui.tasks.title"), hint: t("ui.rail.tasks"), run: () => openTasks(c) },
+    !c.control && compareTool(p, c),
+    !c.control && { id: "history", label: t("ui.proposals.title"), hint: t("ui.rail.history"),
+      run: () => showProposals({ el, button, api, chat: c, watchTasks }) },
+    { id: "chat", label: t("ui.chat.delivery"), hint: t("ui.rail.delivery"), run: () => openDelivery(c) },
+    { id: "team", label: c.control ? t("ui.chat.agentSettings") : t("ui.chat.team"),
+      hint: c.control ? t("ui.rail.agent") : t("ui.rail.team"), run: () => editChat(c) },
+    !c.control && { id: "invite", label: t("ui.chat.inviteExternal"), hint: t("ui.rail.invite"), run: () => openInvitation(c) },
+    !c.control && p?.kind !== "control" && { id: "copy", label: t("ui.chat.copyTeam"), hint: t("ui.rail.copy"),
+      run: () => editChat(null, c.projectId, c) },
+    !c.control && { id: "telegram", label: "Telegram", hint: t("ui.rail.telegram"), run: () => mapTelegramChat(c) },
+    machineChatTool(c),
+    !c.removing && (running
+      ? { id: "run", icon: "stop", label: unconfirmed.length ? t("ui.chat.retryStop") : t("ui.chat.stop"),
+          hint: unconfirmed.length ? t("ui.rail.retryStop") : t("ui.rail.stop"), run: () => act(`/api/chats/${c.id}/stop`) }
+      : { id: "run", icon: "play", label: hasContext ? t("ui.chat.continue") : t("ui.chat.start"),
+          hint: hasContext ? t("ui.rail.continue") : t("ui.rail.start"), run: () => act(`/api/chats/${c.id}/start`) }),
+    { id: "gear", label: t("ui.chat.settings"), hint: c.control ? t("ui.rail.appearance") : t("ui.rail.chat"),
+      run: () => editChatSettings(c) },
+  ]);
+  if (c.teamUncertain) main.append(el("div", { class: "offline-banner" }, t("ui.retained.uncertain")));
   const tabRow = el("div", { class: "agent-tabs-row" });
   main.append(tabRow);
   const strip = el("div", { class: "agent-tab-strip" });
@@ -1384,7 +1360,9 @@ function renderChat(main) {
                   ? "Claude Code"
                   : x.provider === "codex"
                     ? "Codex"
-                    : t("ui.chat.testAgent"),
+                    : x.provider === "opencode"
+                      ? "OpenCode"
+                      : t("ui.chat.testAgent"),
             ),
           ),
           dot(connected ? agentState(x, c).status : "disconnected"),
@@ -3022,7 +3000,7 @@ const operationNames = () => ({ catalog: t("ui.machines.op.catalog"), capabiliti
   "conversation.resume": t("ui.machines.op.resume"), "team.mirror.plan": t("ui.machines.op.mirrorPlan"), "team.mirror.apply": t("ui.machines.op.mirrorApply"), "team.start": t("ui.machines.op.teamStart") });
 
 /** What the chat's own button shows: a ready neighbour, and the state of each link. */
-const machinesShown = () => JSON.stringify([readyPeers().length > 0, (machines?.links ?? []).map(link => [link.chatId, link.state, Boolean(link.reconciling)])]);
+const machinesShown = () => JSON.stringify([hasReadyPeer(), (machines?.links ?? []).map(link => [link.chatId, link.state, Boolean(link.reconciling)])]);
 async function loadMachines() {
   const status = await command("machine.status");
   // A damaged optional machines config answers with `error` and empty lists: say so, never show an empty window.
@@ -3045,7 +3023,8 @@ function peerTitle(pair) {
 }
 const peerLabel = pair => pair?.peer ? t("ui.machines.peerLabel", { name: peerTitle(pair), address: pair.peer.address }) : peerTitle(pair);
 const linkOf = chatId => machines?.links?.find(link => link.chatId === chatId) ?? null;
-const readyPeers = () => (machines?.peers ?? []).filter(pair => pair.state === "ready");
+const peerReady = pair => pair.state === "ready";
+const hasReadyPeer = () => (machines?.peers ?? []).some(peerReady);
 const operationOf = id => (id && machines?.operations?.find(op => op.operationId === id)) || null;
 
 /** A dialog of machines: a session that ends when it closes, and a timer that runs only while `waiting()`. */
@@ -3208,10 +3187,11 @@ async function showMachines() {
   draw();
 }
 
-function machineChatButton(c) {
+function machineChatTool(c) {
   const link = linkOf(c.id);
-  if (!link && !readyPeers().length) return null;
-  return button(link ? t("ui.chatLink.button", { state: linkState(link) }) : t("ui.chatLink.connectButton"), () => showChatLink(c), "quiet", "link");
+  if (!link && !hasReadyPeer()) return null;
+  return { id: "link", label: link ? t("ui.chatLink.button", { state: linkState(link) }) : t("ui.chatLink.connectButton"),
+    status: link?.reconciling ? "preparing" : link?.state, hint: t("ui.rail.link"), run: () => showChatLink(c) };
 }
 
 async function showChatLink(c) {
@@ -3273,7 +3253,7 @@ async function showChatLink(c) {
   }
 
   function choose() {
-    const peers = readyPeers();
+    const peers = (machines?.peers ?? []).filter(peerReady);
     if (!peers.length) return [el("p", {}, t("ui.chatLink.pairFirst")),
       button(t("ui.chatLink.openMachines"), () => { d.close(); void showMachines(); }, "quiet")];
     if (!peers.some(p => p.pairId === pairId)) pairId = peers[0].pairId;
@@ -3459,6 +3439,7 @@ async function boot() {
     // Once, for the neighbours' chat catalogs; the chat buttons already came with the state.
     loadMachines().catch(() => {});
   } catch (e) {
+    renderTools([]);
     $("#main").replaceChildren(
       el(
         "div",

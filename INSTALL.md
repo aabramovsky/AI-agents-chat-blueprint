@@ -5,24 +5,109 @@ and launch the desktop editor by default. Use the standalone CLI workflow below
 only when explicitly requested. The agent performs the setup; no separate GUI
 installer or global Python, Node, pip, uv or MCP registration is needed.
 
-## 1. Collect only missing choices
+## 1. Help a first-time user choose
 
-This folder is the installer/distribution (**Blueprint**), not the destination.
-**If the owner supplied no installation path, ask for it and wait. Never invent
-one.** Explain what will go there, and combine the missing choices in one question:
+Explain the choices in the user's language, even when the agent usually replies
+briefly. In **one message**, ask only about missing choices. Use complete
+sentences and a concrete example for each option. Explain what works, what
+they give up, what requires a separate sign-in or download and what they can
+change later. Keep the relevant explanations below in the question itself.
+A list of switches or a link to this guide is insufficient. If a form has only
+short labels, send the explanation before displaying it.
 
-> Where should I install the program and its project/chat data? This folder is
-> the distribution. Which shortcuts do you want: Desktop, Start menu, both or
-> neither? Set up Telegram: no, text, or text and voice? Automatic groups and
-> folders require a local personal-account login. Should the program handle
-> only its own chats, or also your personal correspondence? This is a program
-> policy, not isolation from agents with full computer access.
+### Example first message
+
+> **Where should I install Agents Chat?** This folder contains the installer.
+> Choose a separate location for the app, projects, settings and chat history.
+> You'll open it with **Start Editor.cmd**. Would you also like a shortcut on
+> the desktop, in the Start menu, in both places or neither?
+>
+> **How would you like to use Telegram?** The control chat is your private
+> conversation with the bot. You can ask “What is my team working on?” or
+> start a chat from your phone while the computer and Manager are running.
+>
+> 1. **Skip Telegram.** Work in the desktop app. There is no remote control
+>    via Telegram until you set it up later.
+> 2. **Bot only.** Choose this for remote control without signing in to your
+>    personal Telegram account on this PC. Create a bot with @BotFather, enter
+>    its token in the app, then use the one-time link and press **Start**.
+>    The control chat works. For a separate topic per agent you must prepare
+>    a forum group yourself and give the bot permission to manage topics.
+> 3. **Bot plus local Telegram sign-in.** Choose this to create project groups
+>    and organize them into Telegram folders automatically. You'll also need
+>    Telegram API credentials and a separate sign-in on this PC. Only chats
+>    you select are linked. Participants in a linked group can see messages
+>    sent there, including excerpts and file paths.
+>
+> **For option 3, what can the connector access?** I recommend **Program chats
+> only** for team work. Control, groups and folders still work. **Also personal
+> correspondence** additionally lets agents use your account to search, read
+> and send messages outside the project's chats. Results may reach a model,
+> a local log or the control chat. You can change this in Telegram settings.
+> You never need to share a password, bot token or login code here.
+>
+> **Would you like voice in Telegram?** You can type only, dictate commands,
+> listen to replies, or use both. Voice input transcribes microphone messages
+> on this computer (the GPU package is about 1.3 GB). Spoken replies add a
+> Russian voice message after the final text (about 340 MB, separate model
+> with commercial use restrictions). Both can be added or turned off later.
+>
+> **Can agents work in a browser?** By default nothing is connected. Choose
+> Chrome, Edge, Opera, Firefox or any combination to work with your own
+> signed-in tabs. You'll enable the extension per profile and decide whether
+> to share one page or all tabs. Reload the Firefox add-on after each browser restart.
+> Browser for Agents uses a separate browser and requires its own download.
+> Skip this if you only need code and chat.
+>
+> For example, “Install in my chosen folder, desktop shortcut only, bot only,
+> voice input, no spoken replies, Chrome.”
+
+If the location is missing, wait for the owner's path. Never make one up.
+If they say just “Telegram” or “voice”, clarify the missing choice by describing
+the outcome. Ask about personal correspondence only for the local sign-in.
+A sign-in does not grant that permission. The scope is an application policy,
+not an OS sandbox for an agent with full access to the computer.
+Before running the installer, summarize the choices and any manual steps.
+Respect prior answers. If they skip Telegram, skip questions about its options.
+
+### Translate the choices into installer arguments
+
+| What the user wants | Arguments for a fresh installation | How to check |
+| --- | --- | --- |
+| Local editor only | `-Telegram none -Voice no` | The editor opens without Telegram pairing. |
+| Bot and control chat | `-Telegram bot -TelegramAccess program` | Pair the bot, then try `/status` in the private chat. |
+| Automatic groups and folders | `-Telegram personal -TelegramAccess program` | Activate the local login and pair the bot. |
+| Also personal correspondence, explicitly requested | `-Telegram personal -TelegramAccess personal` | Check the scope in Telegram settings. |
+| Dictated commands | Add `-Voice yes` | Check the speech self-test and enable voice input. |
+| Spoken replies | Run the [separate installer](#spoken-replies) | Enable spoken replies in Telegram settings. |
+
+**Do not confuse** `-Telegram personal` (install the local connector) with
+`-TelegramAccess personal` (allow access beyond program chats). With a bot alone
+the automatic connection button needs the local login. Instead use **Link
+Telegram without looking up the ID** and press **Start** within ten minutes.
+If `/status` works but free text fails, check the control agent's sign-in,
+model, permissions and quota. Enabling personal correspondence will not fix
+a model error.
+
+Tell the user **before sharing a tab** that the agent can read, click and type
+as them. All tabs includes future tabs and allows opening, moving and closing
+tabs. Groups include future matching agents across chats. The toolbar can
+revoke access. Browser control is available to Codex and Claude Code only.
+
+On Windows, if the package includes `src/editor/browser/install.ps1`, also offer
+Chrome, Edge, Opera, Firefox and a dedicated Browser for Agents in the initial question.
+Default to none. Allow any combination. Pass the chosen names to `install-editor.ps1`
+using e.g. `-Browsers 'chrome,edge,firefox'`. The `foundry` choice additionally needs
+`-BrowserBundle` with the extracted compatible Browser for Agents package.
+Check individual results. Enable extensions manually in the intended profiles.
+For later setup use the package's `src/editor/browser/install.ps1` with the same
+`-Root`, `-Browsers` and, where needed, `-BrowserBundle` arguments. Access starts off. See the [browser setup guide](src/editor/browser/README.md).
 
 Reuse answers already given and, on upgrades, inspect
 `Editor/config/installation.json` together with actual Telegram/speech settings.
 Do not ask again. A bot-only fallback is available if personal login is unwanted:
 control and topics in prepared groups work, but automatic groups and personal
-folders do not. Do not burden every owner with a separate technical question.
+folders do not. Explain this difference when presenting the choices.
 While a destination is missing, inspect prerequisites but do not install.
 With a known destination, independent preparation may continue while a missing
 optional choice is pending; silence is not consent to shortcuts or Telegram.
@@ -59,7 +144,7 @@ package: use it directly as `Package` and verify its manifest. Do not search for
 another blueprint or nested release archive inside it.
 
 Prerequisites: Git >=2.38, Windows x64, .NET Framework 4.8, WebView2 Runtime, and
-installed/authenticated Codex CLI and/or Claude Code for agents. Their existing
+a signed-in Codex CLI or Claude Code, or the [optional OpenCode component](#opencode). Their existing
 profiles are external prerequisites, not silently relocated by this installer.
 Node and optional Python/speech are private runtimes verified against their lock
 files. Before installing voice, explain its download size (current CUDA bundle
@@ -67,6 +152,29 @@ about 1.3 GB, plus extraction space). Choose technical runtime/CPU/GPU details
 from the machine and locks; do not ask the owner to select dependency versions.
 
 ## 2. Install, connect and verify
+
+Run the steps in the same 64-bit Windows PowerShell session.
+Before each step explain what is about to change. Afterwards describe
+what succeeded, what still needs the owner and how to recover from a failure.
+
+### A. Check the location and prerequisites
+
+Set `$InstallRoot` to the absolute path the owner supplied. Check the printed
+Git version (2.38 or later) and inspect any existing files before proceeding.
+
+```powershell
+$ErrorActionPreference = 'Stop'
+if (-not $InstallRoot -or $InstallRoot -notmatch '^(?:[A-Za-z]:[\\/]|\\\\)') {
+    throw 'Set $InstallRoot to the absolute path chosen by the owner'
+}
+$InstallRoot = [IO.Path]::GetFullPath($InstallRoot)
+$Editor = Join-Path $InstallRoot 'Editor'
+if ($Editor.Length -gt 79) { throw 'Ask for a shorter installation path' }
+if (-not [Environment]::Is64BitProcess -or $env:OS -ne 'Windows_NT') { throw 'Use 64-bit Windows PowerShell' }
+git --version
+if ($LASTEXITCODE) { throw 'Git is required' }
+if (Test-Path -LiteralPath $InstallRoot) { Get-ChildItem -LiteralPath $InstallRoot -Force -Name }
+```
 
 Inspect the destination first. Preserve chats, settings, authorization, foreign
 files and shortcuts. Editor 0.3 data is incompatible with 0.4+: request another
@@ -83,7 +191,7 @@ arrange the restart time; never stop an unrelated process.
 Pause guest listeners and finish any CLI commands that use this installation.
 If the installer reports an active process, let it finish before retrying.
 After updating, verify the same history, settings and session bindings, then
-resume the guest listeners. See the [0.14.0 upgrade notes](docs/releases/0.14.0/README.md).
+resume the guest listeners. After an explicit disconnect, run `adapter connect` from the same guest session. See the [guest guide](docs/user-guide.md#внешний-участник-чата-редактора), [upgrade procedure](docs/user-guide.md#обновление-и-откат) and the [0.15.0 upgrade notes](docs/releases/0.15.0/README.md).
 
 Back up Editor after stopping the writers. Once a journal is split, the entire
 Editor root requires a compatible release. The installer blocks rollback.
@@ -99,13 +207,86 @@ With separately chosen application/data paths, explicitly save the connector's
 absolute root as `personalConnectorRoot` in `Editor/config/telegram-control.json`
 while Manager is stopped; the standard wrapper writes it automatically.
 
-From the verified package use `install-editor.ps1`. Its `Root` means the whole
-installation, unlike the older `install.ps1 -Target`, which means the application
-or standalone CLI-chat folder. Example with choices already supplied:
+### B. Get and verify 0.15.0
+
+Start in the repository root, the trusted extracted package, or an empty
+working folder if you only have the GitHub link. This uses the local ZIP
+when available. Otherwise it fetches the ZIP and its receipt from GitHub
+into a fresh staging directory. Check an externally obtained ZIP against
+the [published checksum](docs/releases/0.15.0/artifact.json) before extraction.
+The final line must print `0.15.0`. Stop on a mismatch.
 
 ```powershell
-& powershell.exe -NoProfile -ExecutionPolicy Bypass -File "$Package/install-editor.ps1" -Root $InstallRoot -DesktopShortcut yes -StartShortcut no -Telegram personal -TelegramAccess program -Voice yes
-if ($LASTEXITCODE -ne 0) { throw 'Core installation failed; inspect the reported cause' }
+$Blueprint = (Get-Location).Path
+$Release = 'docs/releases/0.15.0'
+$Zip = 'agents-chat-0.15.0.zip'
+if (Test-Path -LiteralPath "$Blueprint/release.json") {
+    $Package = $Blueprint
+} else {
+    $Stage = Join-Path $InstallRoot ('.setup-' + [guid]::NewGuid().ToString('N'))
+    New-Item -ItemType Directory -Path $Stage | Out-Null
+    $Source = Join-Path $Blueprint $Release
+    if (-not (Test-Path -LiteralPath "$Source/artifact.json")) {
+        $Source = $Stage
+        $Url = "https://raw.githubusercontent.com/aabramovsky/AI-agents-chat-blueprint/main/$Release"
+        foreach ($Name in @('artifact.json', $Zip)) {
+            Invoke-WebRequest -UseBasicParsing -Uri "$Url/$Name" -OutFile "$Stage/$Name"
+        }
+    }
+    $Receipt = Get-Content -LiteralPath "$Source/artifact.json" -Raw -Encoding UTF8 | ConvertFrom-Json
+    $Archive = Join-Path $Source $Zip
+    if ($Receipt.version -ne '0.15.0' -or $Receipt.archive -ne "$Release/$Zip" -or
+        (Get-FileHash -LiteralPath $Archive -Algorithm SHA256).Hash -ne $Receipt.sha256) {
+        throw 'Unexpected package or SHA-256 mismatch'
+    }
+    $Package = Join-Path $Stage 'package'
+    Expand-Archive -LiteralPath $Archive -DestinationPath $Package
+}
+$Manifest = Get-Content -LiteralPath "$Package/release.json" -Raw -Encoding UTF8 | ConvertFrom-Json
+if ($Manifest.version -ne '0.15.0' -or $Manifest.files.Count -ne 245) { throw 'Unexpected release' }
+foreach ($File in $Manifest.files) {
+    if ((Get-FileHash -LiteralPath (Join-Path $Package $File.path) -Algorithm SHA256).Hash -ne $File.sha256) {
+        throw "Invalid package file: $($File.path)"
+    }
+}
+$Manifest.version
+```
+
+### C. Install the editor
+
+For a **new installation**, use the owner's choices. The first example is a
+local editor without extras. The second adds a desktop shortcut, bot, voice
+input and two extensions. Use `keep` for unchanged settings during upgrades.
+For existing personal connectors use the upgrade instructions above.
+For offline Node append `$Options += @('-RuntimeArchive', $NodeZip)` before running.
+
+```powershell
+$Options = @('-DesktopShortcut','no','-StartShortcut','no','-Telegram','none','-Voice','no')
+# For the second example, replace the line above with these two lines:
+# $Options = @('-DesktopShortcut','yes','-StartShortcut','no',
+#              '-Telegram','bot','-TelegramAccess','program','-Voice','yes','-Browsers','chrome,firefox')
+& powershell.exe -NoProfile -ExecutionPolicy Bypass -File "$Package/install-editor.ps1" -Root $InstallRoot @Options
+if ($LASTEXITCODE -ne 0) { throw 'Installation stopped. Inspect the error above.' }
+```
+
+### D. Check the result before opening a window
+
+Expect the requested version, the intended Editor directory and a matching
+data identity. Look at each requested component. If a browser, Telegram
+or voice step failed, explain what still works and repair only the failed
+part. A new installation without extras has an empty optional results object.
+
+```powershell
+$App = Join-Path $InstallRoot 'Application'
+$Active = Get-Content -LiteralPath "$App/.local/installation.json" -Raw -Encoding UTF8 | ConvertFrom-Json
+$Storage = Get-Content -LiteralPath "$Editor/storage.json" -Raw -Encoding UTF8 | ConvertFrom-Json
+if ($Active.version -ne $Manifest.version -or -not $Storage.rootId -or
+    $Storage.rootId -ne $Active.editorRootId -or $Active.editorHome -ne $Editor -or
+    -not (Test-Path -LiteralPath "$InstallRoot/Start Editor.cmd" -PathType Leaf)) {
+    throw 'Check version, editor binding and launcher before starting'
+}
+$Active | Select-Object version,editorHome
+(Get-Content -LiteralPath "$Editor/config/installation.json" -Raw -Encoding UTF8 | ConvertFrom-Json).optional
 ```
 
 If the owner has already specified an application language, pass `-Language ru`
@@ -127,6 +308,8 @@ or shortcut conflicts. `-UpdateLaunchers` is appropriate only after verifying
 that an older launcher belongs to this installation. An optional component's
 failure is recorded for repair without preventing local GUI use.
 
+### E. Launch once and finish setup
+
 Start via the Windows shell, as a double click, so the Manager does not inherit
 the installing agent's output handles or environment:
 
@@ -141,7 +324,11 @@ only the needed home/version, never the temporary key in the returned URL.
 Always use the root launcher or its shortcuts; `Application/editor.cmd` without
 an explicit home can open another data directory.
 
-Complete the selected options:
+Complete the selected options. In the personal control chat ask the owner to
+send `/status`, then “What projects do I have?” The command checks the bot
+connection. The question also checks that the control agent can respond.
+For topics in bot-only mode, create a forum group manually, add the bot as
+an admin with Manage Topics and enter the group ID for the chosen chat.
 
 1. Personal Telegram: open the local login from GUI -> Telegram, or open
    `Telegram/Connect.cmd` through Explorer before Manager startup. API hash,
@@ -185,10 +372,52 @@ and each installation needs its own Telegram bot. The installer does not pair.
 If installation is inside a code repository, ignore that exact directory while
 preserving other ignore rules. Report installed version, paths, shortcuts,
 selected/ready components, actual checks and any concrete remaining login step.
-Optional OpenCode 2.5.1 uses a separate profile on Windows x64. See
-[OpenCode](docs/editor.md#участники-opencode) and
-[local Russian voice replies](docs/editor.md#голосовые-ответы-агентов)
-for optional setup. Install these components only when requested.
+
+### OpenCode
+
+If requested, add OpenCode 2.5.1 after installing the Windows x64 editor.
+Use the verified package from this release and the same installation root.
+
+```powershell
+$OpenCode = Join-Path $Package 'src/editor/opencode'
+& powershell.exe -NoProfile -ExecutionPolicy Bypass -File "$OpenCode/install.ps1" -Root $InstallRoot -Download
+if ($LASTEXITCODE -ne 0) { throw 'OpenCode installation failed' }
+```
+
+This installs a separate copy and profile. For offline setup replace
+`-Download` with `-Archive $ZipPath` or `-Executable $ExePath`. The script
+checks SHA-256. If a provider needs sign-in, the owner can run the following
+command and use `/connect` in this profile.
+
+```powershell
+& powershell.exe -NoProfile -ExecutionPolicy Bypass -File "$OpenCode/open.ps1" -Root $InstallRoot
+```
+
+Close the interactive CLI and refresh the model list in the editor.
+Use **+** next to the tabs to [add an OpenCode agent](docs/editor.md#участники-opencode).
+
+### Spoken replies
+
+Only if requested, run the following after step D. Explain the separate
+340 MB download and the [model terms](docs/editor.md#голосовые-ответы-агентов)
+first. This step does not require voice input.
+
+```powershell
+$Tts = Join-Path $App "$($Active.app)/src/editor/speech/install-tts.ps1"
+& powershell.exe -NoProfile -ExecutionPolicy Bypass -File $Tts -Root $InstallRoot
+if ($LASTEXITCODE) { throw 'Voice output setup failed. Check the speech self-test.' }
+```
+
+Reopen Telegram settings and enable spoken replies. A successful answer
+arrives as text followed by Russian audio. A dictated question with a text
+answer only is a valid setup when the owner chose voice input alone.
+
+### Finish the desktop setup
+
+After verifying the requested components, clean up only the staging directory
+created by this run if it contains only this run's files. Preserve the original
+distribution, installed components and Editor data. Summarize what works, which
+features need manual activation and where to launch the editor.
 
 The GUI installation ends here. Continue only for an explicit standalone CLI request.
 
@@ -211,7 +440,7 @@ $Project = '<target project root>'
 $Target = '<exact CLI chat destination supplied by the owner>'
 $PackageDir = Join-Path $Blueprint 'package'
 
-$Receipt = Get-Content (Join-Path $Blueprint 'docs\releases\0.14.0\artifact.json') -Raw | ConvertFrom-Json
+$Receipt = Get-Content (Join-Path $Blueprint 'docs\releases\0.15.0\artifact.json') -Raw | ConvertFrom-Json
 $Archive = Join-Path $Blueprint $Receipt.archive
 if ((Get-FileHash $Archive -Algorithm SHA256).Hash.ToLowerInvariant() -ne $Receipt.sha256) {
     throw 'Package checksum mismatch'
@@ -229,8 +458,8 @@ Choose another extraction folder if `package` already contains work. For offline
 Linux/macOS, from the repository folder (compare the printed SHA-256 with `artifact.json` before extracting):
 
 ```sh
-sha256sum docs/releases/0.14.0/agents-chat-0.14.0.zip  # macOS: shasum -a 256 <archive>
-unzip docs/releases/0.14.0/agents-chat-0.14.0.zip -d package
+sha256sum docs/releases/0.15.0/agents-chat-0.15.0.zip  # macOS: shasum -a 256 <archive>
+unzip docs/releases/0.15.0/agents-chat-0.15.0.zip -d package
 sh package/install.sh --target '<owner-supplied-CLI-chat-path>'
 '<owner-supplied-CLI-chat-path>/chat.sh' init
 ```

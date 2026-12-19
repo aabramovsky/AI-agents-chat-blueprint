@@ -369,6 +369,11 @@ notify/wait --inform доставляют также адресованные с
 Подробности: docs/specification.md, раздел 10.`;
 
 export async function main(argv) {
+  if (argv[0] === 'browser') {
+    try { return await (await import('../editor/browser/cli.mjs')).browserCommand(argv.slice(1)); }
+    catch (error) { process.stderr.write('browser: ' + error.message + '\n'); return EXIT.USAGE; }
+  }
+  delete process.env.ACHAT_BROWSER_CHANNEL;
   if (argv[0] === 'editor') {
     try { return await (await import('../editor/launch.mjs')).main(argv.slice(1)); }
     catch (error) { process.stderr.write(`achat editor: ${error.message}\n`); return EXIT.USAGE; }

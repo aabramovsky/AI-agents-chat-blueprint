@@ -198,7 +198,8 @@ class CodexSession {
     try {
       result = options.resume
         ? await this.rpc.call('thread/resume', { threadId: options.resume, excludeTurns: true, ...settings }, START_TIMEOUT_MS)
-        : await this.rpc.call('thread/start', { ...settings, ephemeral: false }, START_TIMEOUT_MS);
+        : await this.rpc.call('thread/start', { ...settings, ephemeral: false,
+            ...(options.browserTool && { dynamicTools: [options.browserTool.spec] }) }, START_TIMEOUT_MS);
     } catch (error) {
       this.child.kill();
       throw new DriverError(options.resume ? 'resume-failed' : 'start-failed', error.message, { i18n: error.i18n });
@@ -556,6 +557,19 @@ class CodexSession {
       this.emit('approval', { approvalId, status: 'requested', ...field('title', title), ...field('detail', detail ?? '') });
     };
     switch (method) {
+      case 'item/tool/call': {
+        const tool = this.options.browserTool;
+        const active = () => this.turnId && params.threadId === this.threadId &&
+          params.turnId === this.turnId && !this.stoppingInput && !this.closing;
+        if (!tool || params.namespace != null || params.tool !== tool.spec.name || !active())
+          return this.rpc.refuse(id, 'tool unavailable');
+        const respond = result => {
+          if (!active()) return this.rpc.refuse(id, 'turn closed');
+          this.rpc.respond(id, { success: !result.error, contentItems: [{ type: 'inputText', text: JSON.stringify(result) }] });
+        };
+        tool.call(params.arguments).then(respond, () => respond({ error: 'browser unavailable; check before retrying' }));
+        return;
+      }
       case 'item/commandExecution/requestApproval':
         return ask('command', `Shell: ${shown(params).replace(/\s+/g, ' ').slice(0, 200)}`, params.reason ?? (params.cwd ? own('notices.driver.approvalFolder', { path: params.cwd }) : ''));
       case 'item/fileChange/requestApproval':

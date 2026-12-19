@@ -41,9 +41,73 @@ test('appearance window: actual WebView2 previews, cancels, saves, resets, renam
  throw new Error('unexpected '+path);};
  refresh=async()=>{renderSidebar();renderMain();}; connectEvents=()=>{};
  selectedProject='p1';selectedChat='c1';selectedAgent='lead';connected=true;renderSidebar();renderMain();
- check(document.querySelector('.topbar-actions').lastElementChild.getAttribute('aria-label')==='Настройки чата','chat gear is last action');
- check(control('Настройки чата').textContent==='','gear has no text');
- check(document.querySelector('.topbar-actions .tasks-open')?.textContent==='Задачи','tasks in running chat');
+ check(document.querySelector('.rail-actions').lastElementChild.getAttribute('aria-label')==='Настройки чата','chat gear is last action');
+ const rail=document.querySelector('#tool-rail'), actions=rail.querySelector('.rail-actions');
+ const tasks=actions.querySelector('[data-tool="tasks"]'),tip=rail.querySelector('.rail-hint'),toggle=rail.querySelector('[aria-expanded]');
+ const limitsBeforePermissions=()=>document.querySelectorAll('.limits-button').length===1&&
+   document.querySelector('#agent-permissions').previousElementSibling.matches('.limits-button');
+ check(!document.querySelector('.topbar')&&rail.offsetWidth===48&&tasks.textContent==='Задачи'&&
+   [...actions.children].every(b=>b.querySelector('svg')&&b.getAttribute('aria-label')&&b.getAttribute('aria-description')&&
+     !b.querySelector('span').offsetWidth),'compact rail has named icons with help and no visible text');
+ check(limitsBeforePermissions(),'limits immediately before permissions');
+ tasks.dispatchEvent(new PointerEvent('pointerenter',{pointerType:'mouse'}));
+ await sleep(360);
+ check(!tip.hidden&&tip.textContent.includes('Задачи')&&tip.textContent.includes(tasks.getAttribute('aria-description'))&&
+   tip.getBoundingClientRect().right<=rail.getBoundingClientRect().left&&tip.getBoundingClientRect().top>=0,'detailed hover help to the left');
+ renderMain();
+ check(!tip.hidden&&tasks.isConnected&&limitsBeforePermissions(),'hover and limits order survive a stream refresh');
+ tasks.dispatchEvent(new PointerEvent('pointerleave',{pointerType:'mouse'}));
+ const compare=actions.querySelector('[data-tool="compare"]');
+ compare.dispatchEvent(new PointerEvent('pointerenter',{pointerType:'mouse'}));
+ await sleep(30);
+ check(!tip.hidden&&tip.textContent.includes(compare.getAttribute('aria-description')),'next hover skips the initial delay');
+ document.dispatchEvent(new KeyboardEvent('keydown',{key:'Escape'}));
+ check(tip.hidden,'escape hides hover help');
+ tasks.focus();renderMain();
+ check(document.activeElement===tasks,'focused tool survives stream refresh');
+ const gear=control('Настройки чата');
+ // The hidden, non-activating WebView does not apply :focus-visible on its own.
+ gear.matches=selector=>selector===':focus-visible'||Element.prototype.matches.call(gear,selector);
+ gear.focus();
+ gear.dispatchEvent(new FocusEvent('focus',{relatedTarget:tasks}));
+ await sleep(30);
+ check(!tip.hidden&&tip.textContent.includes(gear.getAttribute('aria-description')),'keyboard focus shows help');
+ gear.click();
+ const closeSource=d().querySelector('button');
+ d().close();
+ gear.dispatchEvent(new FocusEvent('focus',{relatedTarget:closeSource}));
+ await sleep(30);
+ check(document.activeElement===gear&&tip.hidden,'dialog restores focus without reopening the tooltip');
+ gear.dispatchEvent(new FocusEvent('focus',{relatedTarget:null}));
+ await sleep(30);
+ check(tip.hidden,'reactivating the window or closing a rebuilt dialog does not reopen help');
+ delete gear.matches;
+ const checkToast=()=>{
+   showToast('A long notification '.repeat(40));
+   const toast=document.querySelector('#toast'),notice=toast.getBoundingClientRect(),pane=document.querySelector('#main').getBoundingClientRect();
+   check(notice.right<=pane.right&&Math.abs(notice.left+notice.right-pane.left-pane.right)<2,'toast stays centered in the conversation');
+   toast.hidden=true;
+ };
+ checkToast();
+ toggle.click();
+ check(toggle.getAttribute('aria-expanded')==='true'&&tasks.querySelector('span').offsetWidth>0,'toggle shows tool names');
+ checkToast();
+ toggle.click();
+ const limitsButton=document.querySelector('.limits-button');
+ const limitCalls=[], originalFetch=window.fetch;
+ window.fetch=async path=>{
+   limitCalls.push(path);
+   return Response.json({providers:[{provider:'codex',current:[{name:'five_hour',general:true,used:28,
+     at:Date.now(),validUntil:Date.now()+60000,reset:Date.now()+7200000}]}]});
+ };
+ await limits.read();
+ limitsButton.focus();renderMain();
+ check(document.activeElement===limitsButton&&limitsBeforePermissions()&&limitsButton.textContent.includes('72%')&&
+   limitCalls.join()==='/api/limits','focused limits survive a stream refresh without a second request');
+ limitsButton.click();await sleep(25);
+ const limitsDialog=document.querySelector('.limits-dialog');
+ check(limitsDialog.open&&limitsDialog.textContent.includes('72%')&&limitCalls[1]==='/api/limits?history=1','limits open details on demand');
+ limitsDialog.close();window.fetch=originalFetch;
  const trash=control('Удалить чат «Чат один»');
  check(trash && !trash.disabled && !control('Удалить чат «Telegram Control»'),'only ordinary chats can request removal');
  trash.click();
@@ -51,12 +115,18 @@ test('appearance window: actual WebView2 previews, cancels, saves, resets, renam
  d().close();await settle();
  check(!requests.length && state.chats[0].state==='running','cancel leaves running chat alone');
  const shell=document.querySelector('.app-shell');
+ shell.style.height='350px';
+ check(actions.scrollHeight>actions.clientHeight&&actions.scrollWidth===actions.clientWidth&&
+   getComputedStyle(actions).scrollbarWidth!=='none','short tool rail scrolls vertically with a visible scrollbar');
+ shell.style.height='';
  for(const width of [1280,1024,800,600]){
  shell.style.width=width+'px';
- const header=document.querySelector('.topbar'),actions=header.querySelector('.topbar-actions');
- const h=header.getBoundingClientRect();
+ const r=rail.getBoundingClientRect(),pane=document.querySelector('#main').getBoundingClientRect();
  const buttons=[...actions.children].map(n=>n.getBoundingClientRect());
- check(!header.querySelector('.breadcrumb')&&buttons.every(r=>r.left>=h.left&&r.right<=h.right+1&&r.bottom<=h.bottom+1),'header has only actions fitting at '+width+' CSS pixels');
+ check(r.left>=pane.right-1&&Math.abs(r.right-shell.getBoundingClientRect().right)<=1&&
+   buttons.every(b=>b.left>=r.left&&b.right<=r.right+1)&&actions.scrollWidth===actions.clientWidth,'rail fits at '+width+' CSS pixels');
+ const runtime=document.querySelector('.agent-runtime');
+ check(runtime.scrollWidth<=runtime.clientWidth+1&&limitsBeforePermissions(),'runtime controls fit at '+width);
  }
  shell.style.width='';
  // Check real flow widths, including an unbroken path, beyond the old 900/960px caps.
@@ -112,6 +182,21 @@ test('appearance window: actual WebView2 previews, cancels, saves, resets, renam
  check(contrast(hexRgb(kbdStyle.color),hexRgb(kbdStyle.backgroundColor))>=4.5,'keyboard hint readable on dark background');
  const requestsBeforeTeam=requests.length;editChat(state.chats[0]);click('Готово');await settle();check(requests.length===requestsBeforeTeam,'running team has no empty save request');
  selectedChat='c2';selectedAgent='lead';renderMain();
+ check(actions.querySelector('[data-tool="play"]')&&!actions.querySelector('[data-tool="stop"]'),'stopped chat offers start');
+ const originalAct=act, paths=[];act=path=>paths.push(path);
+ const run=actions.querySelector('[data-tool="play"]');
+ run.focus();run.click();
+ selectedChat='c1';renderMain();
+ check(document.activeElement===run&&run.dataset.tool==='stop','run button keeps focus when it becomes stop');
+ run.click();
+ const previousMachines=machines;
+ machines={peers:[{state:'ready'}]};renderMain();
+ check(actions.querySelector('[data-tool="link"]'),'link appears before run');
+ machines=previousMachines;renderMain();
+ check(!actions.querySelector('[data-tool="link"]')&&document.activeElement===run,'removing an earlier tool preserves focus');
+ act=originalAct;
+ check(paths.join()==='/api/chats/c2/start,/api/chats/c1/stop','run and stop target the current chat');
+ selectedChat='c2';renderMain();
  check(getComputedStyle(document.querySelector('#message-input')).fontSize==='20px','second chat shares preferences');
  editChat(state.chats[1]);check(!d().textContent.includes('Название чата')&&!d().querySelector('.sidebar-delete,.confirm-delete'),'existing team form is only team');d().close();
  editChat(null,'p1');check(d().textContent.includes('Название чата'),'new team form still asks for name');d().close();
@@ -132,10 +217,11 @@ test('appearance window: actual WebView2 previews, cancels, saves, resets, renam
  const appearanceWrites=requests.filter(r=>r.path==='/api/settings/appearance').length;failRename=false;click('Сохранить');await settle();
  check(!d().open&&requests.filter(r=>r.path==='/api/settings/appearance').length===appearanceWrites,'retry does not repeat successful appearance save');
  selectedProject='pc';selectedChat='cc';selectedAgent='lead';renderMain();control('Настройки чата').click();
+ check([...actions.children].map(n=>n.dataset.tool).join()==='tasks,chat,team,play,gear','control chat restricts tools');
  check(!control('Название чата')&&!d().querySelector('.sidebar-delete,.confirm-delete'),'control settings offer no local operations');
  check(d().textContent.includes('Оформление — для всех чатов'),'control can change shared appearance');d().close();
- selectedProject='p1';selectedChat=null;renderMain();check(document.querySelector('.topbar-actions').lastElementChild.getAttribute('aria-label')==='Настройки проекта','project gear same right-hand position');
- check(!document.querySelector('.topbar .breadcrumb'),'project header does not repeat sidebar name');
+ selectedProject='p1';selectedChat=null;renderMain();check(document.querySelector('.rail-actions').lastElementChild.getAttribute('aria-label')==='Настройки проекта','project gear same right-hand position');
+ check(!document.querySelector('.topbar')&&document.querySelector('.page-heading .limits-button'),'project limits share its heading');
  control('Настройки проекта').click();check(d().textContent.includes('Название проекта')&&!d().textContent.includes('Оформление — для всех чатов'),'project gear opens project settings');d().close();
  selectedChat='c2';selectedAgent='lead';renderMain();control('Настройки чата').click();
  input('Размер шрифта','999');control('Размер шрифта').dispatchEvent(new FocusEvent('blur'));check(control('Размер шрифта').value==='24','size clamps on blur');

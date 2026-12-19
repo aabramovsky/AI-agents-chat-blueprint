@@ -37,6 +37,11 @@ async function turn(text, id) {
   notify('thread/status/changed', { threadId: thread, status: { type: 'active', activeFlags: [] } });
   notify('turn/started', { threadId: thread, turn: { id, status: 'inProgress', error: null } });
   notify('item/completed', { item: { type: 'userMessage', id: `user-${id}`, content: [{ type: 'text', text }] }, ...common });
+  if (text.startsWith('browser-call ')) {
+    const params = JSON.parse(text.slice('browser-call '.length));
+    const reply = await ask('item/tool/call', { ...common, callId: `browser-${id}`, ...params });
+    state.browserReply = JSON.stringify(reply);
+  }
   if (text.includes('use-tool')) {
     const item = { type: 'commandExecution', id: `exec-${id}`, command: 'pwsh -Command "Set-Content note.txt x"', commandActions: [{ type: 'unknown', command: 'Set-Content note.txt x' }], cwd: '.' };
     notify('item/started', { item: { ...item, status: 'inProgress', aggregatedOutput: null, exitCode: null }, ...common });
@@ -54,7 +59,7 @@ async function turn(text, id) {
     for (let i = 0; i < 40 && !state.interrupted; i++) await sleep(25);
   }
   if (!state.interrupted) {
-    const answer = `echo: ${text}${state.steered.map(extra => ` +${extra}`).join('')}`;
+    const answer = state.browserReply ?? `echo: ${text}${state.steered.map(extra => ` +${extra}`).join('')}`;
     const message = `msg-${id}`;
     notify('item/started', { item: { type: 'agentMessage', id: message, text: '', phase: 'final_answer' }, ...common });
     for (let i = 0; i < answer.length; i += 6) notify('item/agentMessage/delta', { ...common, itemId: message, delta: answer.slice(i, i + 6) });

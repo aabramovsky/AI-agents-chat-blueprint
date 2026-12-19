@@ -14,7 +14,9 @@ const sha = data => createHash('sha256').update(data).digest('hex');
 
 function fixture(root, version, marker, { editor = false } = {}) {
   const pkg = join(root, `package-${version}`); mkdirSync(pkg, { recursive: true });
-  const paths = ['install.ps1', 'install-editor.ps1', 'runtime-lock.json', 'bootstrap/install.mjs', 'bootstrap/runtime-processes.mjs', 'bootstrap/transition-data.mjs', 'bootstrap/route-transition.mjs', 'bootstrap/chat.ps1', 'bootstrap/chat.cmd', 'bootstrap/chat.sh'];
+  const modules = readdirSync(join(source, 'bootstrap')).filter(name => name.endsWith('.mjs'));
+  const paths = ['install.ps1', 'install-editor.ps1', 'runtime-lock.json', ...modules.map(name => 'bootstrap/' + name),
+    'bootstrap/chat.ps1', 'bootstrap/chat.cmd', 'bootstrap/chat.sh'];
   if (editor) paths.push('bootstrap/editor.cmd', 'bootstrap/editor.sh');
   for (const file of paths) { mkdirSync(dirname(join(pkg, file)), { recursive: true }); copyFileSync(join(source, file), join(pkg, file)); }
   cpSync(join(source, 'src'), join(pkg, 'src'), { recursive: true });
