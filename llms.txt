@@ -13,7 +13,7 @@ Windows x64 has a desktop editor. Standalone CLI chats also run on Linux and mac
 
 ## Features
 
-- [First project, recovery, Telegram and task reports](https://raw.githubusercontent.com/aabramovsky/AI-agents-chat-blueprint/main/docs/start.md) — bot-only control works after pairing. Keep the Manager running. Local sign-in automates group creation. Personal correspondence needs a separate choice.
+- [First project, recovery, Telegram and task reports](https://raw.githubusercontent.com/aabramovsky/AI-agents-chat-blueprint/main/docs/start.md) — bot-only control works after pairing. Keep the Manager running. Sign in to your Telegram account for automatic group creation. Personal correspondence needs a separate choice. Speech recognition defaults to Russian. The guide covers English dictation.
 - [Standalone CLI](https://raw.githubusercontent.com/aabramovsky/AI-agents-chat-blueprint/main/docs/cli.md) — request a review, read a batch and reply by message ID.
 - [Browser Control](https://raw.githubusercontent.com/aabramovsky/AI-agents-chat-blueprint/main/docs/browser.md) — one document or all tabs. Group grants cover future matching sessions. Reload the temporary Firefox add-on after restart.
 - [One task from request to review](https://raw.githubusercontent.com/aabramovsky/AI-agents-chat-blueprint/main/docs/demo.md) — text transcript with simulated data.

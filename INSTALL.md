@@ -39,16 +39,20 @@ short labels, send the explanation before displaying it.
 >    you select are linked. Participants in a linked group can see messages
 >    sent there, including excerpts and file paths.
 >
-> **For option 3, what can the connector access?** I recommend **Program chats
-> only** for team work. Control, groups and folders still work. **Also personal
-> correspondence** additionally lets agents use your account to search, read
+> **For option 3, what can the connector access?** I recommend **Only the
+> application's chats** for team work. Control, groups and folders still work.
+> **Personal conversations too** also lets agents use your account to search, read
 > and send messages outside the project's chats. Results may reach a model,
 > a local log or the control chat. You can change this in Telegram settings.
+> These rules apply to the connector. They cannot limit other tools an agent
+> can use with full access to your computer.
 > You never need to share a password, bot token or login code here.
 >
 > **Would you like voice in Telegram?** You can type only, dictate commands,
 > listen to replies, or use both. Voice input transcribes microphone messages
-> on this computer (the GPU package is about 1.3 GB). Spoken replies add a
+> on this computer using a CPU or GPU (the GPU package is about 1.3 GB).
+> Recognition defaults to Russian. Tell me if you want English instead.
+> Spoken replies add a
 > Russian voice message after the final text (about 340 MB, separate model
 > with commercial use restrictions). Both can be added or turned off later.
 >
@@ -82,9 +86,11 @@ Respect prior answers. If they skip Telegram, skip questions about its options.
 | Spoken replies | Run the [separate installer](#spoken-replies) | Enable spoken replies in Telegram settings. |
 
 **Do not confuse** `-Telegram personal` (install the local connector) with
-`-TelegramAccess personal` (allow access beyond program chats). With a bot alone
-the automatic connection button needs the local login. Instead use **Link
-Telegram without looking up the ID** and press **Start** within ten minutes.
+`-TelegramAccess personal` (allow access beyond program chats). When setting
+up just the bot, leave the owner ID empty. Saving with Telegram enabled
+opens a one-time link. Press **Start** in the private chat within ten minutes.
+Use **Link Telegram without looking up the ID** only if you need a new link.
+It replaces the previous one. Preserve an existing owner ID on upgrades.
 If `/status` works but free text fails, check the control agent's sign-in,
 model, permissions and quota. Enabling personal correspondence will not fix
 a model error.
@@ -150,6 +156,9 @@ Node and optional Python/speech are private runtimes verified against their lock
 files. Before installing voice, explain its download size (current CUDA bundle
 about 1.3 GB, plus extraction space). Choose technical runtime/CPU/GPU details
 from the machine and locks; do not ask the owner to select dependency versions.
+If the owner asks for English dictation, [set the recognition language](docs/start.md#dictate-a-task-and-hear-the-result)
+after installing voice input. Changing the interface language alone leaves
+the recognition language unchanged.
 
 ## 2. Install, connect and verify
 

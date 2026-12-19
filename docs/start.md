@@ -35,13 +35,9 @@ Each chat has its own Git message history. The editor stores individual transcri
 session bindings and settings separately. Resuming a provider session needs the
 original provider profile and a session that still exists there.
 
-Before an upgrade, finish active turns, pause guest listeners, shut down the
-Manager and back up the whole Editor data folder. Keep the same installation
-root. [Follow the update steps](../INSTALL.md#a-check-the-location-and-prerequisites).
-If a process cannot be checked, confirm which installation is still running
-and close it normally before retrying. If the provider session is missing,
-verify the account and profile before starting a replacement.
-Keep the existing data folder and logs for recovery.
+If a session is missing, check your account and profile before starting a replacement.
+To upgrade, follow the [shutdown and backup steps](../INSTALL.md#a-check-the-location-and-prerequisites)
+and use the same installation folder.
 
 ## Control from Telegram
 
@@ -49,19 +45,33 @@ Create a dedicated bot with @BotFather. Enter its token in **Telegram** settings
 on your computer, give the machine a name, enable Telegram and save.
 Keep credentials out of prompts and screenshots.
 
-- **Bot only.** Choose **Link Telegram without looking up the ID** and press
-  **Start** in the private chat within ten minutes. Send `/status` for projects
-  and chat IDs. Then ask “Which chats are running?” in ordinary text to check
-  that the control agent can respond. Keep the computer and Manager running.
-  If only the command works, check Codex sign-in and model availability.
-- **Automatic groups and topics.** Add local sign-in to let the program create
-  groups for selected chats. Use **Open the local Telegram sign-in** and
-  **Connect after local sign-in**. Open the chosen chat and use
-  **Telegram → Connect**. A topic addresses its agent. With only a bot,
-  prepare and link an existing group manually.
-- **Personal correspondence.** This is a separate permission. Program chats
-  alone support control and automatic group setup. Grant broader access only
-  when you want the agent to work with personal correspondence.
+**Start with the bot.** On first setup without an owner ID or a personal login,
+saving opens a one-time link. Press **Start** in the private bot chat within
+ten minutes. If you need a fresh link, choose **Link Telegram without looking
+up the ID**. This replaces the previous link. Keep the computer and
+Manager running. Only the paired owner can give commands. Use text or a Telegram
+voice note. Photos, documents, audio files and video messages are unsupported.
+
+1. Send `/status` for projects and chat IDs. The program answers this command
+   and `/help` directly, even when a model is unavailable.
+2. Ask “Which chats are running?” in the same private chat. Ordinary text goes
+   to a separate control agent in **Telegram Control**. It uses Codex by default.
+   If only the command works, check provider sign-in and send `/model` to see
+   the available choices, including Claude Code. Switching providers starts
+   a new context.
+
+**Want a group with a topic per agent?** With just the bot, create a forum
+group yourself, make the bot an administrator with permission to manage topics
+and link the group by ID. To have the program create groups for you, install
+the bundled Telegram component and sign in to your own Telegram account on this
+computer. Choose **Open the local Telegram sign-in**, finish signing in, then
+choose **Connect after local sign-in**. In the project chat use **Telegram → Connect**.
+
+**Choose what the program may access.** Keep **Only the application's chats**
+for automatic group setup. Choose **Personal conversations too** only if you want
+the agent to work with your personal messages. Results may reach the model,
+the log and the control chat. These settings govern the app's Telegram tools.
+Agents with full computer access can still use other software on the computer.
 
 Telegram stores bot messages on its servers without end-to-end encryption.
 [Setup choices and installer arguments](../INSTALL.md#translate-the-choices-into-installer-arguments)
@@ -69,10 +79,15 @@ Telegram stores bot messages on its servers without end-to-end encryption.
 ## Dictate a task and hear the result
 
 Ask for local recognition, Russian spoken replies or both during setup.
-Enable **Recognize voice messages on this computer** and send a short Telegram
-voice note to the bot or an agent topic. Try “Summarize the last review.”
-Recognition uses local whisper.cpp, FFmpeg and downloaded models. The GPU
-package is about 1.3 GB. Voice notes can be up to ten minutes. Telegram keeps
+Enable **Recognize voice messages on this computer** in Telegram settings.
+Recognition defaults to Russian. For English, open `Editor/config/speech.json`
+under the installation folder, change the existing `language` value from `"ru"`
+to `"en"` and save. Use `"auto"` for automatic language detection.
+Send “Summarize the last review” as a voice note to the bot or an agent topic.
+
+Recognition uses local whisper.cpp, FFmpeg and downloaded models. It runs
+on a CPU, though long recordings take more time. The GPU package is about
+1.3 GB. Voice notes can be up to ten minutes. Telegram keeps
 the recording. The transcript appears in the chat and goes to the model provider.
 
 **Read agent replies aloud with Aidar** adds a Russian voice message after the

@@ -67,9 +67,9 @@ The desktop editor runs on **Windows x64**. Bring your own provider accounts. Th
 
 **How can AI coding agents communicate with each other?** They send addressed messages and reply in a thread, such as `checkout/retry`. Open **Team messages** to follow the exchange. Git keeps team history. Resuming an individual session also needs its provider profile. [Example commands](docs/cli.md#request-a-review)
 
-**How can I control coding agents remotely from my phone?** Pair a Telegram bot, leave the Manager running and send `/status`. Ask “Which chats are open?” to test the agent separately. A bot is enough for private control. Local sign-in adds automatic groups, and access to personal messages is optional. [Pairing](docs/start.md#control-from-telegram)
+**How can I control coding agents remotely from my phone?** Pair a Telegram bot and keep the Manager running. Send `/status` to check the connection, then ask “Which chats are open?” to test the control agent. A bot alone supports both. Sign in to your Telegram account on the computer for automatic group creation. Access to personal messages is a separate choice. [Pairing and permissions](docs/start.md#control-from-telegram)
 
-**How can I manage AI agents using Telegram voice messages?** Enable local recognition and dictate “Summarize the review.” Install Russian spoken replies separately. The GPU recognition package is about 1.3 GB and the voice adds about 340 MB. Check the voice model's commercial-use restrictions. [Voice setup](docs/start.md#dictate-a-task-and-hear-the-result)
+**How can I manage AI agents using Telegram voice messages?** Install and enable local speech recognition. It defaults to Russian, so [set the language to English](docs/start.md#dictate-a-task-and-hear-the-result) before recording “Summarize the review.” Recognition also works on a CPU. Russian spoken replies are an optional download with commercial-use restrictions.
 
 **How can I let AI agents control my existing browser tabs?** In Chrome, Edge, Firefox or Opera, pick Codex or Claude Code and share one document or all tabs. Ask for a summary, then choose **Deny access**. Group grants also cover future matching agents. [Choose the scope](docs/browser.md#choose-who-and-what)
 
