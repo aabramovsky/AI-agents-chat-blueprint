@@ -24,6 +24,16 @@ Runtime code is in `src/`, installation logic in `bootstrap/`. Change the packag
 version whenever the installable payload changes. Architecture and protocol
 details are in [architecture](architecture.md) and [specification](specification.md).
 
+## Keep the guides aligned
+
+When a control, installer option or permission changes, check both overview
+pages and both quick starts. Match labels to the English and Russian catalogs.
+Update the relevant [English guide](start.md), [Russian reference](editor.md)
+and [agent map](../llms.txt) in the same change. When changing the release,
+verify the ZIP name, receipt and file count in the installation guide and on
+the project site. Check the site at its repository prefix with JavaScript off.
+Use a fictional project for any replacement screenshots or demo.
+
 ## License
 
 [MIT](../LICENSE). Use, modify and redistribute, including commercially, while

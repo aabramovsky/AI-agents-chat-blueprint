@@ -1,6 +1,6 @@
 # Agents Chat
 
-**Give Codex, Claude Code and OpenCode one project chat.** Assign a task once. Your coding agents can ask each other questions, hand off work and request a review without you copying messages between terminals.
+**Give Codex, Claude Code and OpenCode one project chat.** Agents Chat is a multi-agent workspace for coding projects on Windows. Agent orchestration starts with a request like “Fix the duplicate charge and ask a second agent to review the retry.” Follow the handoff in one window.
 
 Send **voice commands via Telegram** and listen to replies in Russian. Keep the team's history in Git, compare token usage and give an agent access to a browser tab.
 
@@ -8,7 +8,7 @@ Send **voice commands via Telegram** and listen to replies in Russian. Keep the 
 
 ![Agents Chat on Windows with Codex coordinating a checkout fix across Claude Code and OpenCode](docs/images/workspace-en.png)
 
-*The screenshots use a demo project and sample usage data.*
+*The screenshots use a demo project and sample usage data.* [Watch the 30-second demo and read the transcript](docs/demo.md)
 
 ## One task, three agents
 
@@ -29,7 +29,7 @@ Send a message or a **voice note** from your phone. Ask for a progress update, s
 
 ![Telegram controls for spoken replies, tool activity and messages between agents](docs/images/telegram-en.png)
 
-[Telegram setup](docs/editor.md#telegram-управление-и-выбранные-чаты) · [Voice input](docs/editor.md#голосовой-ввод) · [Russian voice replies and model terms](docs/editor.md#голосовые-ответы-агентов)
+[Telegram setup](docs/start.md#control-from-telegram) · [Voice input, spoken replies and model terms](docs/start.md#dictate-a-task-and-hear-the-result)
 
 ## Pick up where you left off
 
@@ -47,7 +47,7 @@ With **All tabs**, try asking the agent to find every open tab for a store and m
 
 Choose a single agent or a group. Groups also include future agents across your chats. Revoke access from the toolbar.
 
-[Browser Control setup](src/editor/browser/README.md) · Firefox uses a temporary add-on. OpenCode and external guests have no browser channel.
+[Browser Control setup](docs/browser.md) · Firefox uses a temporary add-on. OpenCode and external guests have no browser channel.
 
 <br clear="right">
 
@@ -61,4 +61,18 @@ The desktop editor runs on **Windows x64**. Bring your own provider accounts. Th
 
 [Install guide](INSTALL.md) · [Quick start](docs/quickstart.en.md) · [Upgrade notes](docs/releases/0.15.1/README.md) · [ZIP checksum (SHA-256)](docs/releases/0.15.1/artifact.json)
 
-[Agent guide](llms.txt) · [Architecture](docs/architecture.md) · [Developer guide](docs/development.md) · [Validation](docs/validation.md)
+## What can I do with Agents Chat?
+
+**How can I make Codex and Claude Code work together?** Add both to a chat. Ask Codex to coordinate, delegate a fix to Claude Code and check it independently. Sign in to each provider separately. Add OpenCode during setup if you want a third reviewer. [First project](docs/start.md#run-a-first-project)
+
+**How can AI coding agents communicate with each other?** They send addressed messages and reply in a thread, such as `checkout/retry`. Open **Team messages** to follow the exchange. Git keeps team history. Resuming an individual session also needs its provider profile. [Example commands](docs/cli.md#request-a-review)
+
+**How can I control coding agents remotely from my phone?** Pair a Telegram bot, leave the Manager running and send `/status`. Ask “Which chats are open?” to test the agent separately. A bot is enough for private control. Local sign-in adds automatic groups, and access to personal messages is optional. [Pairing](docs/start.md#control-from-telegram)
+
+**How can I manage AI agents using Telegram voice messages?** Enable local recognition and dictate “Summarize the review.” Install Russian spoken replies separately. The GPU recognition package is about 1.3 GB and the voice adds about 340 MB. Check the voice model's commercial-use restrictions. [Voice setup](docs/start.md#dictate-a-task-and-hear-the-result)
+
+**How can I let AI agents control my existing browser tabs?** In Chrome, Edge, Firefox or Opera, pick Codex or Claude Code and share one document or all tabs. Ask for a summary, then choose **Deny access**. Group grants also cover future matching agents. [Choose the scope](docs/browser.md#choose-who-and-what)
+
+**How can I compare token usage across coding agents?** In **Compare**, select chats with similar tasks and compare models. Use **Open turn** in the usage table to inspect a conversation. Provider counts may be incomplete. Cost estimates are separate from subscription charges. [Read a report](docs/start.md#compare-tasks-and-token-usage)
+
+[Editor](docs/start.md) · [CLI](docs/cli.md) · [Compare tools](docs/alternatives.md) · [Agent guide](llms.txt) · [Architecture](docs/architecture.md) · [Development](docs/development.md) · [Validation](docs/validation.md)

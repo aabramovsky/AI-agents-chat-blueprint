@@ -1,6 +1,6 @@
 # Agents Chat
 
-> A local multi-agent project chat for Codex CLI, Claude Code and OpenCode. Assign work to a coordinator, exchange messages between coding agents, request reviews and inspect per-task token usage.
+> Agents Chat is a local multi-agent workspace for Codex CLI, Claude Code and optional OpenCode. A coordinator can delegate a fix and request an independent review. Inspect the conversation and token usage by task.
 
 Windows x64 has a desktop editor. Standalone CLI chats also run on Linux and macOS. Each chat has a Git message history. Model accounts are separate. Telegram can relay text and voice notes, with local transcription and optional Russian spoken replies. Browser Control connects Codex and Claude Code to user-approved pages in Chrome, Edge, Firefox and Opera. It does not support OpenCode or external guests.
 
@@ -13,6 +13,10 @@ Windows x64 has a desktop editor. Standalone CLI chats also run on Linux and mac
 
 ## Features
 
+- [First project, recovery, Telegram and task reports](https://raw.githubusercontent.com/aabramovsky/AI-agents-chat-blueprint/main/docs/start.md) — bot-only control works after pairing. Keep the Manager running. Local sign-in automates group creation. Personal correspondence needs a separate choice.
+- [Standalone CLI](https://raw.githubusercontent.com/aabramovsky/AI-agents-chat-blueprint/main/docs/cli.md) — request a review, read a batch and reply by message ID.
+- [Browser Control](https://raw.githubusercontent.com/aabramovsky/AI-agents-chat-blueprint/main/docs/browser.md) — one document or all tabs. Group grants cover future matching sessions. Reload the temporary Firefox add-on after restart.
+- [One task from request to review](https://raw.githubusercontent.com/aabramovsky/AI-agents-chat-blueprint/main/docs/demo.md) — text transcript with simulated data.
 - [Desktop guide in Russian](https://raw.githubusercontent.com/aabramovsky/AI-agents-chat-blueprint/main/docs/editor.md): project folders, roles, permissions, history, task comparisons, Telegram control and voice.
 - [Project chat CLI in Russian](https://raw.githubusercontent.com/aabramovsky/AI-agents-chat-blueprint/main/docs/user-guide.md): send, reply, connect, resume and recover.
 - [Browser Control in Russian](https://raw.githubusercontent.com/aabramovsky/AI-agents-chat-blueprint/main/src/editor/browser/README.md): access scope, temporary Firefox installation, profile labels and commands.

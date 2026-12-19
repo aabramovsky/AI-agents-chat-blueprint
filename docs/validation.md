@@ -15,6 +15,12 @@ for native results by commit. Check the three source jobs and the three
 CLI installation jobs separately. The latter install the ZIP, check the
 runtime and exchange a message. The desktop Editor targets Windows x64.
 
+On a system without reliable process identification, including macOS, a lock
+left by a crash may still require offline inspection. Preserve the data and
+verify the owner has exited before any recovery. An ambiguous process check
+can still stop an upgrade. The Linux fallback assumes the bundled commands
+keep their normal process names.
+
 ## 0.15.0
 
 [ZIP checksum](releases/0.15.0/artifact.json) · [Upgrade notes](releases/0.15.0/README.md)

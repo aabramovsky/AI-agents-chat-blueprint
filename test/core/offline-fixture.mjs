@@ -6,7 +6,7 @@ import { readLockOwner } from '../../src/core/owned-lock.mjs';
 
 // Only after the test has reaped its own child in a fresh, private fixture.
 // Where the process domain is known, the original automatic recovery test runs.
-export function inspectExitedFixture(lock, pid, attempt, expected) {
+export function inspectExitedFixture(lock, pid, attempt, expected, evidenceBase = lock) {
   if (processDomain()) return;
   const owner = readLockOwner(lock);
   assert.equal(owner.state, 'held');
@@ -19,5 +19,5 @@ export function inspectExitedFixture(lock, pid, attempt, expected) {
   assert.deepEqual(readLockOwner(lock), owner);
   assert.deepEqual(readFileSync(marker), before);
   // Model offline inspection without deleting the evidence or changing the product.
-  renameSync(lock, lock + '.inspected-' + owner.token);
+  renameSync(lock, evidenceBase + '.inspected-' + owner.token);
 }

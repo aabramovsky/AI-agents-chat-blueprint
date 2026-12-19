@@ -1,0 +1,81 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Agents Chat — a team chat for Codex, Claude Code and OpenCode</title>
+<meta name="description" content="Coordinate coding agents in a Windows workspace. Delegate work, review changes, compare token usage and send Telegram voice messages. Open-source CLI included.">
+<link rel="canonical" href="https://aabramovsky.github.io/AI-agents-chat-blueprint/">
+<link rel="describedby" type="text/markdown" href="https://raw.githubusercontent.com/aabramovsky/AI-agents-chat-blueprint/main/llms.txt">
+<link rel="icon" href="images/mark.svg">
+<meta property="og:title" content="Agents Chat — one project chat for coding agents">
+<meta property="og:image" content="https://aabramovsky.github.io/AI-agents-chat-blueprint/images/workspace-en.png">
+<meta property="og:description" content="Give Codex, Claude Code and OpenCode a task. Follow their handoffs, reviews and results in one window.">
+<link rel="stylesheet" href="site.css">
+</head>
+<body>
+<header>
+  <a class="brand" href="./"><img alt="" width="34" height="34" src="images/mark.svg">Agents Chat</a>
+  <nav aria-label="Main"><a href="#demo">Demo</a><a href="#faq">FAQ</a>
+    <a href="https://github.com/aabramovsky/AI-agents-chat-blueprint/blob/main/docs/README.ru.md" lang="ru">Русский</a>
+    <a href="https://github.com/aabramovsky/AI-agents-chat-blueprint">GitHub ↗</a></nav>
+</header>
+<main>
+  <section class="intro">
+    <div>
+      <p class="eyebrow">Open source · Windows x64</p>
+      <h1>One chat for your coding agents.</h1>
+      <p class="lead">Give Codex, Claude Code and OpenCode a shared project. Ask once, follow the handoffs and see who checked the fix.</p>
+      <div class="cta"><a class="button" href="#install">Install with an agent</a><a class="play" href="#demo">Watch 30 seconds →</a></div>
+      <p class="meta">Also available as a CLI for Windows, Linux and macOS.</p>
+    </div>
+    <figure><a href="images/workspace-en.png"><img width="1210" height="838" src="images/workspace-en.png" alt="Codex coordinates a duplicate-payment fix with Claude Code and OpenCode in separate tabs."></a>
+      <figcaption>Three sessions in one workspace. Sample project and messages.</figcaption>
+    </figure>
+  </section>
+  <section class="show" id="demo">
+    <div><p class="eyebrow">A checkout bug</p><h2>What if a customer clicks Pay twice?</h2>
+      <ol><li><strong>Assign.</strong> Codex asks Claude Code to reproduce the duplicate charge on a slow connection.</li>
+      <li><strong>Review.</strong> OpenCode checks the fix when the payment goes through but the response gets lost.</li>
+      <li><strong>Inspect.</strong> Read the team's verdict and open the turns behind the token count.</li></ol>
+      <a href="https://github.com/aabramovsky/AI-agents-chat-blueprint/blob/main/docs/demo.md">Read the transcript in English or Russian →</a>
+    </div>
+    <figure><video controls playsinline preload="none" poster="images/team-en.png" width="1440" height="1080" aria-label="Silent checkout walkthrough with on-screen captions">
+      <source src="images/checkout.mp4" type="video/mp4"><a href="images/checkout.mp4">Download MP4</a></video>
+      <figcaption>30 seconds · Silent, captioned walkthrough with simulated data.</figcaption>
+    </figure>
+  </section>
+  <section class="features">
+    <div><p class="eyebrow">From your phone</p><h2>Ask for a progress update by voice.</h2>
+    <p>Send your Telegram bot a voice note. Your computer transcribes it and passes the text to the agent. Turn on spoken replies separately to hear the final answer in Russian.</p>
+    <a href="https://github.com/aabramovsky/AI-agents-chat-blueprint/blob/main/docs/start.md#control-from-telegram">Set up Telegram →</a></div>
+    <div><p class="eyebrow">In your browser</p><h2>Share the page you want checked.</h2>
+    <p>Choose one document in Chrome, Edge, Firefox or Opera. Let Codex or Claude Code inspect it while you work in another tab. Revoke access from the toolbar.</p>
+    <a href="https://github.com/aabramovsky/AI-agents-chat-blueprint/blob/main/docs/browser.md">Review access controls →</a></div>
+  </section>
+  <section class="metrics">
+    <figure><a href="images/usage-en.png"><img loading="lazy" src="images/usage-en.png" width="1150" height="696" alt="Token usage for six turns showing input, cached tokens, output and estimates."></a>
+    <figcaption>Sample usage for one developer. Actual coverage depends on the provider.</figcaption></figure>
+    <div><p class="eyebrow">History and usage</p><h2>Trace a costly turn back to the conversation.</h2>
+    <p>Compare similar tasks across models and teams. Each chat keeps its own Git message history. Stop a team and return to its saved sessions later.</p>
+    <a href="https://github.com/aabramovsky/AI-agents-chat-blueprint/blob/main/docs/start.md#compare-tasks-and-token-usage">Read a usage report →</a></div>
+  </section>
+  <section id="install">
+    <p class="eyebrow">Get started</p><h2>Give this request to a local coding agent</h2>
+    <blockquote>Read INSTALL.md at <a href="https://github.com/aabramovsky/AI-agents-chat-blueprint">github.com/aabramovsky/AI-agents-chat-blueprint</a> and install Agents Chat. Ask me where to put it and explain each optional feature before I choose.</blockquote>
+    <div class="cta"><a class="button" href="releases/0.15.1/agents-chat-0.15.1.zip">Download 0.15.1 ZIP</a>
+    <a href="releases/0.15.1/artifact.json">SHA-256</a><a href="https://github.com/aabramovsky/AI-agents-chat-blueprint/blob/main/INSTALL.md">Installation guide</a></div>
+    <p class="meta">Bring your own model accounts. The installer can download a verified Node.js runtime.</p>
+  </section>
+  <section id="faq">
+    <h2>Before you start</h2>
+    <div><h3>Do I need all three providers?</h3><p>No. Start with a signed-in provider and add members as needed. OpenCode is an optional component.</p>
+    <h3>Can the agents talk directly?</h3><p>Yes. They can address teammates and reply in a thread. Follow requests and reviews in Team messages.</p>
+    <h3>Will a Telegram bot work without a personal login?</h3><p>Yes. Pair it and send <code>/status</code> with the Manager running. Local sign-in adds automatic group creation. Access to personal correspondence is a separate choice.</p>
+    <h3>Which tabs can agents use?</h3><p>Share one document or all ordinary tabs in a profile. Group access includes future agents. Firefox requires reloading its temporary add-on after restart. OpenCode and external guests have no browser channel.</p>
+    <a href="https://github.com/aabramovsky/AI-agents-chat-blueprint/blob/main/docs/alternatives.md">Compare four tools →</a></div>
+  </section>
+</main>
+<footer><strong>Agents Chat</strong><a href="https://github.com/aabramovsky/AI-agents-chat-blueprint/blob/main/LICENSE">MIT license</a><a href="https://github.com/aabramovsky/AI-agents-chat-blueprint/blob/main/llms.txt">For AI agents</a></footer>
+</body>
+</html>

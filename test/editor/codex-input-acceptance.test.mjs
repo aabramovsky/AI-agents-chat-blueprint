@@ -259,13 +259,14 @@ test('retry from another window cannot repeat an already replaced refusal',async
   f.release('start');
   await task;
   const status = async () => (await f.manager.delivery(f.chatId)).messages.find(m=>m.id===note.id).recipients[0].retry;
+  await until(()=>!f.live.deliveryTask,'first refusal verification');
   const k1 = await status();
   assert.ok(k1.key);
   f.manager.retryDelivery(f.chatId,k1);
   assert.throws(()=>f.manager.retryDelivery(f.chatId,k1));
-  // A refusal is recorded before the delivery task releases the retry action.
-  // Wait for this exact attempt, including its cleanup, as for the first one.
-  await f.live.deliveryTask;
+  // A concurrent check can start another verification when delivery settles.
+  await f.check();
+  await until(()=>!f.live.deliveryTask,'second refusal verification');
   assert.ok(f.live.heldDelivery?.retryBlocked);
   assert.equal(f.inputs().length,2);
   const k2 = await status();

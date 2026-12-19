@@ -655,6 +655,8 @@ test('Editor mail resumes only after the lock owner exits on either side of sele
       assert.throws(()=>f.upgrade(),/Conversation lock is occupied/);
       assert.deepEqual(readdirSync(lock),owners);
     } finally { await attempt.finish(); }
+    // Keep evidence outside the conversation trees covered by the migration digest.
+    inspectExitedFixture(lock,attempt.child.pid,()=>f.upgrade(),/Conversation lock is occupied/,path.join(f.root,name));
   }
   assert.equal(f.upgrade().version,spare[1]);
   assert.equal(existsSync(transitionPath(f.target)),false);

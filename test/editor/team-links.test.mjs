@@ -440,21 +440,26 @@ test('ordinary CLI never guesses a task by timing and explicit metadata never tr
 });
 test('v1 broadcast and v2 all use the verified roster, preserve inline evidence and carry replies',async t=>{
   const {ctx,m,chat,data,json} = await start(t);
+  const inlineTurn = (recipient,id) => {
+    const {turns} = data().team;
+    return Object.keys(turns).find(key=>turns[key].some(d=>
+      d.inline && d.recipient === recipient && d.offered.some(ref=>ref.id===id)));
+  };
   for (const version of [1,2]) {
     const id = '20261121-12000'+version+'_a_legacy.md';
     const wide = version === 1 ? '' : 'schema-version: 2\nto: all\n';
     const bytes = Buffer.from('---\n'+wide+'from: a\nthread: team\ntype: question\nneeds-reply: true\n---\nwork\n');
     ctx.store.publish({id,bytes,author:'a',subject:'work'});
     await m.teamLinks.refresh(chat,{final:true});
-    const hasTurn = () => Object.keys(data().team.turns).find(key=>data().team.turns[key].some(d=>
-      d.inline && d.recipient === 'b' && d.offered.some(ref=>ref.id===id)));
-    await until(hasTurn);
+    await until(()=>inlineTurn('b',id));
     const {previewId,revision} = await json(base+'/preview',{kind:'labelMessage',revision:data().revision,
       messageId:id,title:'Job '+version,stage:'work'});
     const {focus} = await json(base+'/commit',{previewId,revision,operationId:randomUUID()});
-    assert.equal(data().links[hasTurn()].main.taskId,focus);
+    assert.equal(data().links[inlineTurn('b',id)].main.taskId,focus);
     const answer = reply(ctx,{me:'b',ref:id,body:'done'});
     await m.teamLinks.refresh(chat,{final:true});
+    // The reply's turn also advances the revision checked by the next preview.
+    await until(()=>inlineTurn('a',answer.id));
     const page = await json(base+'?section=team&taskId='+focus);
     const source = page.rows.find(r=>r.id===id);
     assert.deepEqual(source.to,['b']);
