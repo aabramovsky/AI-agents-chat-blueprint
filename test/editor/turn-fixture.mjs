@@ -21,8 +21,10 @@ export async function setup(t, driver) {
   const host = await startServer({ home, manager });
   t.after(() => host.close());
   const freshKey = () => new URLSearchParams(new URL(host.windowUrl()).hash.slice(1)).get('key');
+  // Synchronous fixture setup can outlast the idle timeout before the first API call.
+  // Close the login connection now so fetch cannot reuse it while its timer is pending.
   const getCookie = async () => (await fetch(host.origin + '/api/auth', {
-    method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ key: freshKey() }),
+    method: 'POST', headers: { 'content-type': 'application/json', connection: 'close' }, body: JSON.stringify({ key: freshKey() }),
   })).headers.get('set-cookie').split(';')[0];
   const auth = await getCookie();
   const url = host.origin + '/api/chats/' + chat.id + '/agents/a';
