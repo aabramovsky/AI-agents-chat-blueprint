@@ -14,16 +14,17 @@
    **Firefox 140+** uses a Mozilla-signed XPI. If a temporary copy is loaded,
    fully restart Firefox first. In the intended profile press **Ctrl+Shift+A**,
    select **Extensions**, open the gear menu and choose **Install Add-on From File…**.
-   Select `browser-control-0.4.1.xpi` at the path printed by setup and confirm.
-   Pin the toolbar button. The add-on survives a restart. Grant access again
-   when needed. Install future updates manually from a signed XPI.
+   Select the [Mozilla-signed 0.4.2 XPI](https://raw.githubusercontent.com/aabramovsky/AI-agents-chat-blueprint/firefox-v0.4.2/src/editor/browser/browser-control-0.4.2.xpi) and confirm.
+   Pin the toolbar button. Grant access again when needed.
 
-   If Firefox already worked with Agents Chat 0.15.1, just
-   [download the XPI](https://github.com/aabramovsky/AI-agents-chat-blueprint/releases/download/v0.15.2/browser-control-0.4.1.xpi) and install it as above.
-   The same file is in `src/editor/browser/` inside the 0.15.2 ZIP.
-   If you are connecting Firefox for the first time on 0.15.1, run browser
-   setup to register the local host. That version prints a folder path.
-   Use the signed XPI from 0.15.2 for the Firefox step.
+   **Upgrading from 0.4.1?** Install 0.4.2 over the existing extension once
+   in each profile. The Editor 0.15.2 ZIP still contains 0.4.1. Use the link
+   above even if setup prints the older path. If Firefox already worked with
+   Agents Chat, you can keep your current Editor.
+
+   From 0.4.2 on, Firefox checks the [GitHub Pages feed](https://aabramovsky.github.io/AI-agents-chat-blueprint/firefox/updates.json)
+   for signed updates. Leave automatic updates enabled in the add-on settings.
+   To check now, open **Ctrl+Shift+A → ⚙ → Check for Updates**.
 3. Restart the Editor after setup. Start a Codex or Claude Code agent, open
    the page you want to share and choose the agent from the extension menu.
    Check the profile label, window number, chat and agent. Labels can coincide.

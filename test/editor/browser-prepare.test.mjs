@@ -25,7 +25,7 @@ test('Edge can be added alone or alongside Chrome, Opera and Firefox', {
   assert.equal(all.extensions.length,4);
   for(const {browser,dir,file} of all.extensions){
     if(browser==='firefox'){
-      const xpi='browser-control-0.4.1.xpi';
+      const xpi='browser-control-0.4.2.xpi';
       assert.equal(file,join(dir,xpi));
       assert.deepEqual(readdirSync(dir),[xpi]);
       assert.deepEqual(readFileSync(file),readFileSync(new URL('../../src/editor/browser/'+xpi,import.meta.url)));

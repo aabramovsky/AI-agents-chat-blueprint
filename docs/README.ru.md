@@ -49,7 +49,7 @@
 
 Выберите одного агента или группу. В группу входят и будущие агенты во всех чатах. Доступ отзывается кнопкой на панели браузера.
 
-[Как подключить браузер](../src/editor/browser/README.md). [Подписанное расширение Firefox](https://github.com/aabramovsky/AI-agents-chat-blueprint/releases/download/v0.15.2/browser-control-0.4.1.xpi) сохраняется после перезапуска. При первом подключении Firefox выберите его и в установщике Agents Chat для настройки связи. У OpenCode и внешних гостей канала управления браузером нет.
+[Как подключить браузер](../src/editor/browser/README.md). [Подписанное расширение Firefox](https://raw.githubusercontent.com/aabramovsky/AI-agents-chat-blueprint/firefox-v0.4.2/src/editor/browser/browser-control-0.4.2.xpi). Для автообновлений через GitHub один раз установите 0.4.2 поверх 0.4.1. При первом подключении Firefox выберите его и в установщике Agents Chat для настройки связи. У OpenCode и внешних гостей канала управления браузером нет.
 
 <br clear="right">
 

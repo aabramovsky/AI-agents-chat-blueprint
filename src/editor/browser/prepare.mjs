@@ -9,8 +9,8 @@ const json = f=>JSON.parse(utf8(f));
 const source = name=>fileURLToPath(new URL('./foundry/'+name,import.meta.url));
 const hash = bytes=>createHash('sha256').update(bytes).digest('hex');
 // The signed Firefox archive must remain byte-for-byte intact.
-const firefoxPackage='browser-control-0.4.1.xpi';
-const firefoxDigest='a4d71a35f16423e8d4b158f9862c4e7f9da61b0a904c9fb1230eb4c3e6fe355f';
+const firefoxPackage='browser-control-0.4.2.xpi';
+const firefoxDigest='21da974650a72051c4dd0387d0a131a63ac4894b331ca4271204df02176af3af';
 function directory(dir) {
   if(!existsSync(dir))mkdirSync(dir);
   const st=lstatSync(dir);

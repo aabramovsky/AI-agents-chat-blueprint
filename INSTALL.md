@@ -109,8 +109,11 @@ Check individual results. Enable extensions manually in the intended profiles.
 For later setup use the package's `src/editor/browser/install.ps1` with the same
 `-Root`, `-Browsers` and, where needed, `-BrowserBundle` arguments. Access starts off. See the [browser setup guide](docs/browser.md).
 
-For desktop Firefox 140+, give the user the full path to the signed
-`browser-control-0.4.1.xpi` printed by setup. If a temporary copy is loaded,
+For desktop Firefox 140+, show the full path to the signed `browser-control-0.4.2.xpi`
+or [download it here](https://raw.githubusercontent.com/aabramovsky/AI-agents-chat-blueprint/firefox-v0.4.2/src/editor/browser/browser-control-0.4.2.xpi) if setup provided 0.4.1.
+Install it once over 0.4.1 in each intended profile. Keep newer versions.
+Firefox checks GitHub Pages for subsequent updates when automatic updates
+are enabled. If a temporary copy is loaded,
 restart Firefox first. In the intended profile press **Ctrl+Shift+A**, select
 **Extensions**, open the gear menu and choose **Install Add-on From File…**.
 Select the XPI and confirm. Before granting access, explain that the AI

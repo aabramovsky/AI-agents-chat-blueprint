@@ -1,0 +1,18 @@
+{
+  "addons": {
+    "control-v1@browserfoundry.local": {
+      "updates": [
+        {
+          "version": "0.4.2",
+          "applications": {
+            "gecko": {
+              "strict_min_version": "140.0"
+            }
+          },
+          "update_link": "https://raw.githubusercontent.com/aabramovsky/AI-agents-chat-blueprint/firefox-v0.4.2/src/editor/browser/browser-control-0.4.2.xpi",
+          "update_hash": "sha256:21da974650a72051c4dd0387d0a131a63ac4894b331ca4271204df02176af3af"
+        }
+      ]
+    }
+  }
+}

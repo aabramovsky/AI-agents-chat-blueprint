@@ -47,7 +47,7 @@ With **All tabs**, try asking the agent to find every open tab for a store and m
 
 Choose a single agent or a group. Groups also include future agents across your chats. Revoke access from the toolbar.
 
-[Browser Control setup](docs/browser.md) · [Signed Firefox add-on](https://github.com/aabramovsky/AI-agents-chat-blueprint/releases/download/v0.15.2/browser-control-0.4.1.xpi) stays installed after restart. For first-time setup, select Firefox in the Agents Chat installer too. OpenCode and external guests have no browser channel.
+[Browser Control setup](docs/browser.md) · [Signed Firefox add-on](https://raw.githubusercontent.com/aabramovsky/AI-agents-chat-blueprint/firefox-v0.4.2/src/editor/browser/browser-control-0.4.2.xpi) · Install 0.4.2 once over 0.4.1 to enable automatic updates via GitHub. For first-time setup, select Firefox in the Agents Chat installer too. OpenCode and external guests have no browser channel.
 
 <br clear="right">
 
