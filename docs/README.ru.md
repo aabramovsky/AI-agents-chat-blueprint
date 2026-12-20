@@ -4,7 +4,7 @@
 
 Управляйте командой **голосом через Telegram** и слушайте ответы на русском. Сохраняйте историю в Git, сравнивайте расход токенов и открывайте агенту доступ к вкладке браузера.
 
-[Скачать 0.15.1](https://raw.githubusercontent.com/aabramovsky/AI-agents-chat-blueprint/main/docs/releases/0.15.1/agents-chat-0.15.1.zip) · [Установка с агентом](#установка-с-агентом) · [English](../README.md) · [MIT](../LICENSE)
+[Скачать 0.15.2](https://raw.githubusercontent.com/aabramovsky/AI-agents-chat-blueprint/main/docs/releases/0.15.2/agents-chat-0.15.2.zip) · [Установка с агентом](#установка-с-агентом) · [English](../README.md) · [MIT](../LICENSE)
 
 ![Codex координирует работу Claude Code и OpenCode над оплатой заказа в Agents Chat](images/workspace-ru.png)
 
@@ -49,7 +49,7 @@
 
 Выберите одного агента или группу. В группу входят и будущие агенты во всех чатах. Доступ отзывается кнопкой на панели браузера.
 
-[Как подключить браузер](../src/editor/browser/README.md). В Firefox дополнение временное. У OpenCode и внешних гостей канала управления браузером нет.
+[Как подключить браузер](../src/editor/browser/README.md). [Подписанное расширение Firefox](https://github.com/aabramovsky/AI-agents-chat-blueprint/releases/download/v0.15.2/browser-control-0.4.1.xpi) сохраняется после перезапуска. При первом подключении Firefox выберите его и в установщике Agents Chat для настройки связи. У OpenCode и внешних гостей канала управления браузером нет.
 
 <br clear="right">
 
@@ -61,7 +61,7 @@
 
 Дальше отвечайте на вопросы агента. Редактор работает на **Windows x64** с вашими учётными записями провайдеров. Отдельный чат через командную строку доступен также на Linux и macOS.
 
-[Установка](../INSTALL.md) · [Быстрый старт](quickstart.ru.md) · [Обновление](releases/0.15.1/README.md) · [Контрольная сумма ZIP](releases/0.15.1/artifact.json)
+[Установка](../INSTALL.md) · [Быстрый старт](quickstart.ru.md) · [Обновление](releases/0.15.2/README.md) · [Контрольная сумма ZIP](releases/0.15.2/artifact.json)
 
 ## Что можно делать с Agents Chat?
 

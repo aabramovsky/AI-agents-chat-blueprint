@@ -8,6 +8,9 @@ const utf8 = f=>readFileSync(f,'utf8').replace(/^\uFEFF/,'');
 const json = f=>JSON.parse(utf8(f));
 const source = name=>fileURLToPath(new URL('./foundry/'+name,import.meta.url));
 const hash = bytes=>createHash('sha256').update(bytes).digest('hex');
+// The signed Firefox archive must remain byte-for-byte intact.
+const firefoxPackage='browser-control-0.4.1.xpi';
+const firefoxDigest='a4d71a35f16423e8d4b158f9862c4e7f9da61b0a904c9fb1230eb4c3e6fe355f';
 function directory(dir) {
   if(!existsSync(dir))mkdirSync(dir);
   const st=lstatSync(dir);
@@ -45,6 +48,14 @@ export function prepare(application,rootId,chosen) {
     if(browser==='foundry')continue;
     const dir=join(build,browser);
     directory(dir);
+    if(browser==='firefox'){
+      const bytes=readFileSync(new URL(firefoxPackage,import.meta.url));
+      if(hash(bytes)!==firefoxDigest)throw Error('Firefox package checksum mismatch');
+      const file=join(dir,firefoxPackage);
+      write(file,bytes);
+      extensions.push({browser,dir,file});
+      continue;
+    }
     for(const f of assets)write(join(dir,f),readFileSync(source(f)));
     write(join(dir,'manifest.json'),JSON.stringify(manifest(browser),null,2));
     extensions.push({browser,dir});
@@ -97,5 +108,8 @@ if(process.argv[1]===fileURLToPath(import.meta.url)){
   const [app,rootId,options]=process.argv.slice(2);
   const plans=prepare(app,rootId,options.toLowerCase().split(',').map(s=>s.trim()));
   register(plans);
-  for(const ext of plans.extensions)console.log(ext.browser+': '+ext.dir);
+  for(const ext of plans.extensions){
+    console.log(ext.browser+': '+(ext.file ?? ext.dir));
+    if(ext.browser==='firefox')console.log('Firefox: restart to clear any temporary copy. In about:addons, use the gear menu > Install Add-on From File and choose the XPI above.');
+  }
 }

@@ -1,5 +1,19 @@
 # Validation and supported environments
 
+## 0.15.2
+
+[ZIP checksum](releases/0.15.2/artifact.json) · [Firefox setup](browser.md)
+
+An isolated Windows x64 installation upgraded from the 0.15.1 ZIP to
+0.15.2. The Editor data root ID stayed the same and all 246 installed
+files matched the manifest. Firefox preparation produced the signed
+XPI and the matching native host configuration. This check stopped
+before writing to the Windows registry.
+
+Firefox 162.0.1 accepted this XPI in a clean test profile with signature
+checks enabled. Browser Control 0.4.1 stayed active after restart.
+These checks used no personal browser data or live agent accounts.
+
 ## 0.15.1
 
 [ZIP checksum](releases/0.15.1/artifact.json) · [Upgrade notes](releases/0.15.1/README.md)
@@ -32,7 +46,7 @@ optional integrations and live provider accounts.
 
 The screenshots show the editor and the extension menu with sample data.
 Browser Control requires a separate grant in each browser profile. Firefox
-loads the add-on temporarily. See the [browser guide](../src/editor/browser/README.md)
+used a temporary add-on in 0.15.0. See the [browser guide](../src/editor/browser/README.md)
 for the supported agents and access modes.
 
 ## 0.14.0

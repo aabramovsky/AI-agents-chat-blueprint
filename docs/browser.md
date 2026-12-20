@@ -5,17 +5,31 @@
 ## Connect a profile
 
 1. Ask the installer to prepare Chrome, Edge, Opera or Firefox on Windows x64.
-   It sets up the local connection and prints the extension folders.
+   It sets up the local connection and prints the extension paths.
    You can add components later. Installation grants no access to pages.
 2. In the intended profile, enable developer mode on `chrome://extensions`,
    `edge://extensions` or `opera://extensions`. Load the unpacked folder for
-   that browser. In Firefox open `about:debugging#/runtime/this-firefox`,
-   load a temporary add-on and select its `manifest.json`. Repeat after each
-   Firefox restart. Pin the toolbar button.
+   that browser. Pin the toolbar button.
+
+   **Firefox 140+** uses a Mozilla-signed XPI. If a temporary copy is loaded,
+   fully restart Firefox first. In the intended profile press **Ctrl+Shift+A**,
+   select **Extensions**, open the gear menu and choose **Install Add-on From File…**.
+   Select `browser-control-0.4.1.xpi` at the path printed by setup and confirm.
+   Pin the toolbar button. The add-on survives a restart. Grant access again
+   when needed. Install future updates manually from a signed XPI.
+
+   If Firefox already worked with Agents Chat 0.15.1, just
+   [download the XPI](https://github.com/aabramovsky/AI-agents-chat-blueprint/releases/download/v0.15.2/browser-control-0.4.1.xpi) and install it as above.
+   The same file is in `src/editor/browser/` inside the 0.15.2 ZIP.
+   If you are connecting Firefox for the first time on 0.15.1, run browser
+   setup to register the local host. That version prints a folder path.
+   Use the signed XPI from 0.15.2 for the Firefox step.
 3. Restart the Editor after setup. Start a Codex or Claude Code agent, open
    the page you want to share and choose the agent from the extension menu.
    Check the profile label, window number, chat and agent. Labels can coincide.
-   OpenCode and external guests do not have this channel.
+   The agent’s AI provider may receive the profile label, site origins, titles,
+   requested page text and action results. OpenCode and external guests do
+   not have this channel.
 
 ## Choose who and what
 

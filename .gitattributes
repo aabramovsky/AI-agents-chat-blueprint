@@ -1,4 +1,5 @@
 * text=auto
+*.xpi binary
 .gitattributes text eol=lf
 LICENSE text eol=lf
 *.sh text eol=lf

@@ -4,7 +4,7 @@
 
 Send **voice commands via Telegram** and listen to replies in Russian. Keep the team's history in Git, compare token usage and give an agent access to a browser tab.
 
-[Download 0.15.1](https://raw.githubusercontent.com/aabramovsky/AI-agents-chat-blueprint/main/docs/releases/0.15.1/agents-chat-0.15.1.zip) · [Install with an agent](#install-with-an-agent) · [Русский](docs/README.ru.md) · [MIT](LICENSE)
+[Download 0.15.2](https://raw.githubusercontent.com/aabramovsky/AI-agents-chat-blueprint/main/docs/releases/0.15.2/agents-chat-0.15.2.zip) · [Install with an agent](#install-with-an-agent) · [Русский](docs/README.ru.md) · [MIT](LICENSE)
 
 ![Agents Chat on Windows with Codex coordinating a checkout fix across Claude Code and OpenCode](docs/images/workspace-en.png)
 
@@ -47,7 +47,7 @@ With **All tabs**, try asking the agent to find every open tab for a store and m
 
 Choose a single agent or a group. Groups also include future agents across your chats. Revoke access from the toolbar.
 
-[Browser Control setup](docs/browser.md) · Firefox uses a temporary add-on. OpenCode and external guests have no browser channel.
+[Browser Control setup](docs/browser.md) · [Signed Firefox add-on](https://github.com/aabramovsky/AI-agents-chat-blueprint/releases/download/v0.15.2/browser-control-0.4.1.xpi) stays installed after restart. For first-time setup, select Firefox in the Agents Chat installer too. OpenCode and external guests have no browser channel.
 
 <br clear="right">
 
@@ -59,7 +59,7 @@ Give a local coding agent the [repository](https://github.com/aabramovsky/AI-age
 
 The desktop editor runs on **Windows x64**. Bring your own provider accounts. The standalone project chat also runs from the command line on Linux and macOS.
 
-[Install guide](INSTALL.md) · [Quick start](docs/quickstart.en.md) · [Upgrade notes](docs/releases/0.15.1/README.md) · [ZIP checksum (SHA-256)](docs/releases/0.15.1/artifact.json)
+[Install guide](INSTALL.md) · [Quick start](docs/quickstart.en.md) · [Upgrade notes](docs/releases/0.15.2/README.md) · [ZIP checksum (SHA-256)](docs/releases/0.15.2/artifact.json)
 
 ## What can I do with Agents Chat?
 
