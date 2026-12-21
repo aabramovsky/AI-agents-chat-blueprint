@@ -10,11 +10,11 @@ export function manifest(browser) {
   if(!['chrome','opera','edge','firefox'].includes(browser)) throw Error('Unknown browser');
   const firefox=browser==='firefox';
   return {
-    manifest_version:3,name:'Browser Control · Agents Chat',version:'0.4.1',
-    description:'Share one page or all website tabs with a selected agent or any agent in Agents Chat. Stop access from the toolbar.',
+    manifest_version:3,name:'Browser Control · Agents Chat',version:'0.5.0',
+    description:'Share one tab or all website tabs with a selected agent or any agent in Agents Chat. Stop access from the toolbar.',
     icons,
     action:{default_popup:'popup.html',default_title:'Browser Control',default_icon:toolbar},
-    permissions:['activeTab','scripting','nativeMessaging','storage'],
+    permissions:['activeTab','scripting','nativeMessaging','storage','alarms'],
     optional_host_permissions:['http://*/*','https://*/*'],
     incognito:'not_allowed',
     ...(firefox?{

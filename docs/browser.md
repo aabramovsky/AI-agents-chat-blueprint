@@ -14,13 +14,12 @@
    **Firefox 140+** uses a Mozilla-signed XPI. If a temporary copy is loaded,
    fully restart Firefox first. In the intended profile press **Ctrl+Shift+A**,
    select **Extensions**, open the gear menu and choose **Install Add-on From File…**.
-   Select the [Mozilla-signed 0.4.2 XPI](https://raw.githubusercontent.com/aabramovsky/AI-agents-chat-blueprint/firefox-v0.4.2/src/editor/browser/browser-control-0.4.2.xpi) and confirm.
-   Pin the toolbar button. Grant access again when needed.
-
-   **Upgrading from 0.4.1?** Install 0.4.2 over the existing extension once
-   in each profile. The Editor 0.15.2 ZIP still contains 0.4.1. Use the link
-   above even if setup prints the older path. If Firefox already worked with
-   Agents Chat, you can keep your current Editor.
+   Select `Application/Extensions/Firefox/browser-control-0.5.0.xpi` and confirm.
+   Pin the toolbar button. Update the Editor before moving from 0.4.x to 0.5.0.
+   Browser Control 0.5.0 requires Editor 0.15.3 or later. If Firefox updates
+   the extension before the Editor, browser control stops working. Update and
+   restart the Editor, then choose access once in the extension menu.
+   Your chats and their history stay available during this mismatch.
 
    From 0.4.2 on, Firefox checks the [GitHub Pages feed](https://aabramovsky.github.io/AI-agents-chat-blueprint/firefox/updates.json)
    for signed updates. Leave automatic updates enabled in the add-on settings.
@@ -32,18 +31,53 @@
    requested page text and action results. OpenCode and external guests do
    not have this channel.
 
+## Update an existing extension
+
+The Windows Editor installer checks previously prepared extensions even if
+you omit `-Browsers`. The folders under `Application/Extensions` keep their
+names across releases. The installer leaves browser profiles alone.
+
+- **Chrome, Edge and Opera.** Load the folder named after your browser once.
+  After an update, reload the extension and check the badge. During migration
+  the installer links verified 0.4.0 and 0.4.1 folders to the new location.
+- **Firefox.** The installer prepares a signed XPI for first use. Firefox
+  handles subsequent updates for 0.4.2 and later. Keep a newer installed version.
+- If the unpacked files have local edits or the new manifest changes access,
+  setup stops for that browser. Check the reported path and preserve your edits.
+  Restore the original files before retrying. After an interrupted replacement,
+  rerun setup for that browser to recover the verified copy. If the new
+  version is already in place, setup checks the remaining old files before
+  removing them.
+- If relay registration failed after the files changed, you can retry with
+  a newer release. To restore a removed registration, explicitly include
+  the browser in `-Browsers`.
+
 ## Choose who and what
 
-An individual choice grants access to one agent run. **Any agent**, **Codex**
+An individual choice follows the same agent when restarted. Another agent
+with the same name does not inherit it. **Any agent**, **Codex**
 and **Claude** are groups. They include matching current and future agents
 across all chats connected to this Editor while the grant lasts. A group can
 include agents responding to Telegram. Choose an individual for a single task.
 
 | Toolbar action | What it allows |
 | --- | --- |
-| Only this tab | The current document. Switch to another tab while the agent works. A reload, navigation or URL change may require sharing again. |
+| Only this tab | The chosen tab, even in the background or after navigation to another site. Closing or replacing it ends access. A new tab never inherits it. |
 | All tabs | Current and future ordinary web pages in that profile, across windows. The agent can open, switch, move and close tabs. |
 | Deny access | Stops the agent channel. Previous actions stay in effect. Review site permissions separately in the browser. |
+
+Both modes request site access so the agent can navigate across sites.
+The profile saves your choice. All tabs persists across restarts. Only this
+tab requires a valid browser session marker and tab ID. Select the tab again
+if that marker is lost. The ! badge signals a pause or a problem. Check the
+menu. If Deny access cannot be saved, retry or disable the add-on before
+restarting. The × badge confirms that access is off. If site permissions
+are withdrawn, choose a recipient and scope again to resume.
+
+The extension retries a lost connection after about a minute. A command
+timeout leaves access unchanged. The channel remains busy until the previous
+operation completes or the connection closes. Check the outcome before
+taking further action. Never automatically replay a command.
 
 Try “Read the visible headings on the shared page.” For a wider task, select
 **All tabs** and ask “Move the unpinned store tabs to the right in each window.”

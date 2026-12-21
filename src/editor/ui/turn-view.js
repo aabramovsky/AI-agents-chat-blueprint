@@ -123,7 +123,7 @@ export function turnSections({ el, button, api, messageText, options, url, failu
           e.attempts.map(a => el("p", {}, [time(a.at), a.delivery && label(a.delivery), label(a.status)].filter(Boolean).join(" · ")))) : null;
         const body = el("div", { class: "message-text" },
           e.type === "text" && e.channel !== "reasoning" ? messageText(e.text, context, true) : e.text);
-        target.append(el("article", { class: "turn-event" + (input ? " turn-input" : ""), "data-seq": e.seq },
+        target.append(el("article", { class: "turn-event" + (input ? " turn-input" : e.channel === "reasoning" ? " turn-reasoning" : ""), "data-seq": e.seq },
           el("strong", {}, heading), e.name && el("p", {}, e.name),
           e.channel === "reasoning" ? el("details", {}, el("summary", {}, t("ui.transcript.reasoning")), body) : body,
           (e.attachments || []).map(f => attachment(e, f, preview)), details));

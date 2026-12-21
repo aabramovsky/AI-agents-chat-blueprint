@@ -42,8 +42,11 @@ function linux() {
     const dir = '/proc/'+name;
     try {
       if (statSync(dir).uid !== uid) continue;
-      const file = linuxExecutable(dir);
-      if (file && (path.basename(file)==='node' || Number(name)===process.pid)) rows.push({pid:Number(name),file});
+      const link = linuxExecutable(dir);
+      if (!link) continue;
+      const file = link.replace(/ \(deleted\)$/, '');
+      if (path.basename(file)==='node' || Number(name)===process.pid)
+        rows.push({pid:Number(name),file,deleted:file!==link});
     } catch (error) {
       if (error.code!=='ENOENT' && error.code!=='ESRCH') {
         error.runtimePid = Number(name);
@@ -97,11 +100,18 @@ export function assertRuntimeIdle(target, previous) {
   let rows, runtime, bundled, inspecting;
   try {
     const inspect = { win32:windows, linux, darwin }[process.platform];
-    runtime = executable(installationEntry(target,previous.node));
+    const selected = installationEntry(target,previous.node);
+    // Only the managed Linux runtime may have been unlinked while in use.
+    // canonicalPath keeps missing components but rejects dangling symlinks.
+    runtime = process.platform === 'linux' && previous.node.startsWith('.local/runtime/')
+      ? canonicalPath(selected) : executable(selected);
     bundled = canonicalPath(path.join(target,'.local','runtime'));
     rows = inspect();
     for (const row of rows) {
       inspecting = row.pid;
+      // /proc already gives the resolved path. A deleted image may be gone
+      // or the same name may now refer to a different executable.
+      if (row.deleted && path.isAbsolute(row.file)) continue;
       row.file = executable(row.file);
     }
     inspecting = process.pid;

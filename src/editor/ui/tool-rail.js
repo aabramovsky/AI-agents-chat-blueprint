@@ -1,7 +1,7 @@
 import { t } from "./i18n.js";
 
 // The rail lives outside #main so streamed messages don't reset hover, focus or scroll.
-export function createToolRail({ rail, el, icon, onShow }) {
+export function createToolRail({ rail, el, icon, hints }) {
   const actions = el("div", { class: "rail-actions" });
   const hint = el("div", { class: "rail-hint", hidden: "", "aria-hidden": "true" });
   const toggle = makeButton("chevronLeft");
@@ -10,9 +10,9 @@ export function createToolRail({ rail, el, icon, onShow }) {
     updateToggle();
   };
   rail.append(actions, toggle, hint);
-  let target, timer, quickUntil = 0;
+  let target, quickUntil = 0;
   function hide() {
-    clearTimeout(timer);
+    hints.release(hide);
     target = null;
     hint.hidden = true;
     hint.replaceChildren();
@@ -20,9 +20,8 @@ export function createToolRail({ rail, el, icon, onShow }) {
   function show(button, delay) {
     hide();
     target = button;
-    timer = setTimeout(() => {
+    hints.show(button, hide, () => {
       if (document.querySelector("dialog[open]")) return hide();
-      onShow?.();
       const rect = button.getBoundingClientRect();
       hint.replaceChildren(el("strong", {}, button.getAttribute("aria-label")), button.getAttribute("aria-description"));
       hint.hidden = false;
@@ -33,7 +32,6 @@ export function createToolRail({ rail, el, icon, onShow }) {
   }
   actions.onscroll = hide;
   window.addEventListener("resize", hide);
-  document.addEventListener("keydown", event => { if (event.key === "Escape") hide(); });
 
   function makeButton(id, name = id) {
     const button = el("button", {
@@ -70,7 +68,14 @@ export function createToolRail({ rail, el, icon, onShow }) {
     describe(toggle, expanded ? t("ui.rail.collapse") : t("ui.rail.expand"),
       expanded ? t("ui.rail.collapseHint") : t("ui.rail.expandHint"));
   }
-  return tools => {
+  function updateButton(button, { label, hint, pressed }) {
+    describe(button, label, hint);
+    const value = pressed == null ? null : String(pressed);
+    if (button.getAttribute("aria-pressed") === value) return;
+    if (value == null) button.removeAttribute("aria-pressed");
+    else button.setAttribute("aria-pressed", value);
+  }
+  function render(tools) {
     const title = t("ui.rail.title");
     if (rail.getAttribute("aria-label") !== title) {
       rail.setAttribute("aria-label", title);
@@ -96,7 +101,7 @@ export function createToolRail({ rail, el, icon, onShow }) {
         button.dataset.tool = name;
         button.firstElementChild.replaceWith(icon(name));
       }
-      describe(button, tool.label, tool.hint);
+      updateButton(button, tool);
       button.onclick = tool.run;
       if (button.dataset.status !== tool.status) {
         if (tool.status) button.dataset.status = tool.status;
@@ -113,5 +118,6 @@ export function createToolRail({ rail, el, icon, onShow }) {
       hide();
       actions.insertBefore(button, actions.children[index] || null);
     });
-  };
+  }
+  return { render, updateButton };
 }

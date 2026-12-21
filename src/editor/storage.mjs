@@ -124,6 +124,7 @@ export class Storage {
     this.lock = null;
     this.settingsDamaged = false;
     this.sidebarUnknown = false;
+    this.soundsUnconfirmed = false;
     this.journals = new Map();             // `${chatId}/${agentId}` -> Journal
     this.records = new Map();              // chatId -> every stored binding by participant id, also of participants no longer in the team
     this.holds = new Map();                // chatId -> open file descriptor
@@ -296,10 +297,22 @@ export class Storage {
     if (changed || orderChanged) this.onSidebarChanged?.(orderChanged);
   }
 
+  reconcilePublishedSounds() {
+    this.soundsUnconfirmed = true;
+    const found = readJsonFile(this.paths.settingsFile);
+    // The rename succeeded. Keep the published value if even the read back
+    // fails, rather than writing the old value back on a later settings edit.
+    if (found.status !== 'ok' || !isRecord(found.value) || found.value.schema !== DESCRIPTOR) return;
+    if (found.value.sounds === undefined) delete this.catalog.settings.sounds;
+    else this.catalog.settings.sounds = found.value.sounds;
+  }
+
   saveSettings() {
     if (this.sidebarUnknown) this.reconcileSidebar();
     else this.#guardSettings();
     writeJsonFile(this.paths.settingsFile, { schema: DESCRIPTOR, ...clone(this.catalog.settings) });
+    // Every successful settings write also confirms the current sound fields.
+    this.soundsUnconfirmed = false;
   }
 
   // ---- is this still the place we know? -------------------------------------------------------------

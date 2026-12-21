@@ -233,9 +233,62 @@ internal sealed class EditorWindow : Form
         owned.Remove(file);
     }
 
+    [DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
+    private static extern uint GetFinalPathNameByHandle(Microsoft.Win32.SafeHandles.SafeFileHandle handle,
+        System.Text.StringBuilder name, uint capacity, uint flags);
+
+    // Check the drive before resolving any components. Then check the open
+    // handle itself before copying bytes from that same handle to the host.
+    private static bool ReadLocalSound(string path)
+    {
+        try
+        {
+            string full = Path.GetFullPath(path);
+            string root = Path.GetPathRoot(full);
+            if (root.Length != 3 || root[1] != ':') return false;
+            DriveType type = new DriveInfo(root).DriveType;
+            if (type != DriveType.Fixed && type != DriveType.Removable &&
+                type != DriveType.Ram && type != DriveType.CDRom) return false;
+            string current = root;
+            foreach (string part in full.Substring(root.Length).Split(Path.DirectorySeparatorChar))
+            {
+                current = Path.Combine(current, part);
+                if ((File.GetAttributes(current) & FileAttributes.ReparsePoint) != 0) return false;
+            }
+            using (var file = new FileStream(full, FileMode.Open, FileAccess.Read, FileShare.Read))
+            {
+                var name = new System.Text.StringBuilder(32768);
+                uint n = GetFinalPathNameByHandle(file.SafeFileHandle, name, (uint)name.Capacity, 0);
+                if (n == 0 || n >= name.Capacity ||
+                    !String.Equals(name.ToString(), @"\\?\" + full, StringComparison.OrdinalIgnoreCase)) return false;
+                // Volume GUIDs are local. A mapped remote share has none.
+                n = GetFinalPathNameByHandle(file.SafeFileHandle, name, (uint)name.Capacity, 1);
+                if (n == 0 || n >= name.Capacity || !name.ToString().StartsWith(@"\\?\Volume{", StringComparison.OrdinalIgnoreCase))
+                    return false;
+                long remaining = file.Length;
+                if (remaining < 12 || remaining > 2 * 1024 * 1024) return false;
+                byte[] buffer = new byte[Math.Min(remaining, 65536)];
+                using (var output = Console.OpenStandardOutput())
+                {
+                    while (remaining > 0)
+                    {
+                        int count = file.Read(buffer, 0, (int)Math.Min(remaining, buffer.Length));
+                        if (count == 0) return false;
+                        output.Write(buffer, 0, count);
+                        remaining -= count;
+                    }
+                }
+                return true;
+            }
+        }
+        catch { return false; }
+    }
+
     [STAThread]
     private static int Main(string[] args)
     {
+        if (args.Length == 2 && args[0] == "--read-local-sound")
+            return ReadLocalSound(args[1]) ? 0 : 1;
         if (args.Length == 2 && (args[0] == "--open-web" || args[0] == "--reveal"))
             return DesktopLinks.Open(args[0], args[1]);
         Uri url;

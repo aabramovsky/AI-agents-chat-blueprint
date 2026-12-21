@@ -42,6 +42,24 @@ export async function openSystemLink(home, link) {
   ));
 }
 
+// One lazy build lookup per host. Recheck the actual volume for each read:
+// a drive letter or a junction can change even if the saved path has not.
+export function windowsSoundReader(home) {
+  let executable;
+  return async (path, { signal } = {}) => {
+    if (signal?.aborted) return null;
+    // Other requests may still need the build. Cancel only this file's helper.
+    executable ??= prepareDesktop(home).catch(error => { executable = null; throw error; });
+    const build = executable, program = await build;
+    if (signal?.aborted) return null;
+    return new Promise(resolve => execFile(program, ["--read-local-sound", path],
+      { signal, windowsHide: true, timeout: 5000, maxBuffer: 2 * 1024 * 1024, encoding: 'buffer' }, (error, bytes) => {
+        if (error?.code === 'ENOENT' && build === executable) executable = null;
+        resolve(error ? null : bytes);
+      }));
+  };
+}
+
 export async function prepareDesktop(home) {
   if (process.platform !== "win32" || process.arch !== "x64")
     throw failure(home, "launcher.desktop.platform");
@@ -63,10 +81,16 @@ export async function prepareDesktop(home) {
     hash.update(bytes);
   }
   const key = hash.digest("hex").slice(0, 20);
-  const builds = homePaths(home).desktopDir,
-    target = join(builds, key),
-    executable = join(target, "AgentsChat.exe");
-  if (existsSync(executable)) return executable;
+  const builds = homePaths(home).desktopDir;
+  let target = join(builds, key);
+  // Leave incomplete build folders alone. The next complete build is
+  // reusable even if just the executable disappeared from the first one.
+  for (let suffix = 1; existsSync(target); suffix++) {
+    const present = join(target, "AgentsChat.exe");
+    if (existsSync(present)) return present;
+    target = join(builds, key + "-" + suffix);
+  }
+  const executable = join(target, "AgentsChat.exe");
   const compiler = join(
     process.env.SystemRoot || "C:/Windows",
     "Microsoft.NET/Framework64/v4.0.30319/csc.exe",

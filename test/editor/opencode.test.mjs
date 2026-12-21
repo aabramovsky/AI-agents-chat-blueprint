@@ -8,6 +8,7 @@ import test from 'node:test';
 import { cleanup, scratch } from '../core/helpers.mjs';
 import { opencodeDriver } from '../../src/editor/providers/opencode.mjs';
 import { OpenCodeTurn } from '../../src/editor/providers/opencode-events.mjs';
+import { OpenCodeSession } from '../../src/editor/providers/opencode-session.mjs';
 import { openCodeConfiguration } from '../../src/editor/providers/opencode-policy.mjs';
 import { createOpenCodeProfile } from '../../src/editor/providers/opencode-profile.mjs';
 import { OpenCodeHttpError, startOpenCodeServer } from '../../src/editor/providers/opencode-transport.mjs';
@@ -38,13 +39,21 @@ async function fixture(t,{intercept,connected=true}={}) {
     const data=JSON.parse(input), last=data.messages.at(-1);
     const text=last?.role==='user'?JSON.stringify(last.content):'';
     const slow=text.includes('fixture-slow');
+    const question=text.includes('fixture-question');
     const write=text.includes('fixture-write');
     const call={model:data.model,slow,write,instructions:input.includes('owner instruction fixture')};
+    if (last?.role==='tool') call.toolResult=last.content;
     calls.push(call);
     res.writeHead(200,{'content-type':'text/event-stream'});
     const id='fixture-'+calls.length;
     const send=value=>res.write('data: '+JSON.stringify({id,object:'chat.completion.chunk',model:data.model,created:1,...value})+'\n\n');
-    if (write) {
+    if (question) {
+      const args={questions:[{header:'Color',question:'Which colors?',multiple:true,
+        options:[{label:'Red',description:'First'},{label:'Blue',description:'Second'}]},
+        {header:'Name',question:'Which name?',options:[{label:'Example',description:'First'}]}]};
+      send({choices:[{index:0,delta:{role:'assistant',tool_calls:[{index:0,id,type:'function',
+        function:{name:'question',arguments:JSON.stringify(args)}}]},finish_reason:null}]});
+    } else if (write) {
       const args={path:file,content:text.includes('fixture-write-allowed')?'approved once':'unauthorized change'};
       send({choices:[{index:0,delta:{role:'assistant',tool_calls:[{index:0,id,type:'function',
         function:{name:'write',arguments:JSON.stringify(args)}}]},finish_reason:null}]});
@@ -56,7 +65,7 @@ async function fixture(t,{intercept,connected=true}={}) {
       res.once('close',()=>{clearTimeout(timer);call.aborted=!res.writableEnded;});
       return;
     }
-    send({choices:[{index:0,delta:{},finish_reason:write?'tool_calls':'stop'}]});
+    send({choices:[{index:0,delta:{},finish_reason:(question||write)?'tool_calls':'stop'}]});
     send({choices:[],usage:{prompt_tokens:12,completion_tokens:7,total_tokens:19,
       prompt_tokens_details:{cached_tokens:4},completion_tokens_details:{reasoning_tokens:2}}});
     res.end('data: [DONE]\n\n');
@@ -130,6 +139,51 @@ test('isolated environment and neutral cwd preserve one profile identity across 
       assert.equal(Object.hasOwn(before.env,key),false);
     assert.equal(before.env.OPENCODE_CONFIG_PROJECT_DISABLE,'1');
   } finally { before.close();after.close();cleanup(root); }
+});
+
+test('OpenCode activity starts on a sequenced execution for this session, never on a replay',()=>{
+  const signals=[];
+  const session={id:'session',selected:{},emit:(type,data)=>signals.push({type,...data})};
+  const start=(id,sessionID,seq)=>OpenCodeSession.prototype.onEvent.call(session,{
+    id,type:'session.execution.started',data:{sessionID},durable:{aggregateID:sessionID,seq},
+  });
+  start('other','foreign',1);
+  start('one','session',2);
+  start('replay','session',2);
+  assert.deepEqual(signals,[{type:'turn-started',turnId:'one'},{type:'thinking',turnId:'one'}]);
+  session.turn=null;
+  start('unproven','session',null);
+  assert.equal(signals.filter(e=>e.type==='thinking').length,1);
+});
+
+test('OpenCode requires both a proven execution and its own sequenced step for activity',()=>{
+  const signals=[];
+  const session={id:'session',selected:{},approvals:new Set(),emit:(type,data)=>{
+    if(type==='thinking') signals.push(data.turnId);
+  }};
+  const send=(type,id,seq,aggregateID='session')=>OpenCodeSession.prototype.onEvent.call(session,{
+    type,id,data:{sessionID:'session',assistantMessageID:id},
+    ...(seq!==undefined&&{durable:{aggregateID,seq}}),
+  });
+  const step=(...args)=>send('session.step.started',...args);
+  send('session.execution.started','unconfirmed');
+  step('msg_first');
+  step('msg_second',1);
+  assert.deepEqual(signals,[]);
+  send('session.execution.started','confirmed',2);
+  step('msg_live');
+  step('msg_live',3,'other');
+  step('msg_live',2);
+  assert.deepEqual(signals,['confirmed']);
+  step('msg_live',3);
+  step('msg_live',4);
+  step('msg_next',5);
+  assert.deepEqual(signals,['confirmed','confirmed','confirmed']);
+  send('session.step.failed','msg_closed',6);
+  step('msg_closed',7);
+  step('msg_gap',9);
+  step('msg_detached',10);
+  assert.deepEqual(signals,['confirmed','confirmed','confirmed']);
 });
 
 test('OpenCode step price distinguishes an explicit zero from absent pricing, with no duplicated steps',()=>{
@@ -225,6 +279,64 @@ test('native discovery, exact model, two sessions, interrupt, usage and restart'
     await assert.rejects(f.open(options).session.ready,{code:'resume-failed'});
   await resumed.session.close();
   assert.ok(f.processes.every(child=>child.exitCode!==null||child.signalCode!==null));
+});
+
+test('native question forms return choices to the same OpenCode execution and support dismissal',real,async t=>{
+  let offline=true, checksOffline=true, attempts=0, terminalProbe=false;
+  const f=await fixture(t,{intercept:async(server,method,url,options)=>{
+    if (offline && method==='POST' && url.endsWith('/reply')) { attempts++; throw new Error('offline'); }
+    if (checksOffline && method==='GET' && url.includes('/form/')) throw new Error('offline');
+    const result=await server.api(method,url,options);
+    if (terminalProbe && method==='GET' && url.includes('/form/'))
+      return {data:{...result.data,state:{status:'answered',answer:{q0:['Red'],q1:'Custom'}}}};
+    if (url.includes('/form/') && (method==='POST' || method==='DELETE')) {
+      attempts++;
+      throw new Error('HTTP reply lost after commit');
+    }
+    return result;
+  }});
+  let {session,events}=f.open();
+  const {sessionId:id,profileId}=await session.ready;
+  const binding={id,profileId,cwd:f.cwd};
+  t.diagnostic('Isolated OpenCode '+profileId+' '+id);
+  try {
+    // Reopen the exact old profile. Upgrading must change only the question rule.
+    const expected=session.permissions;
+    await session.request('PATCH',session.endpoint,{body:{permissions:expected.filter(p=>p.action!=='question')}});
+    await session.close();
+    ({session,events}=f.open({resume:id,profileId}));
+    assert.equal((await session.ready).sessionId,id);
+    assert.deepEqual((await session.request('GET',session.endpoint)).data.permissions,expected);
+    for(const i of [0,1]){
+      await session.sendTracked('fixture-question',[],{inputId:'msg_question'+i});
+      const request=await until(()=>events.filter(e=>e.type==='question')[i]?.data,'No form. Events: '+events.map(e=>e.type));
+      assert.equal(request.fields[0].multiple,true);
+      assert.equal(request.fields[1].other,true);
+      if (!i) {
+        await assert.rejects(request.reply([['Red'],['Custom']]),{questionUnknown:true,questionProbe:false});
+        await assert.rejects(request.reply([['Red'],['Custom']]),{questionUnknown:true,questionProbe:true});
+        assert.equal(attempts,1);
+        checksOffline=false;
+        terminalProbe=true;
+        await assert.rejects(request.reply(null),{previousQuestionClosed:true});
+        assert.equal(attempts,1,'no skip on a terminal probe');
+        terminalProbe=false;
+        await assert.rejects(request.reply([['Red'],['Custom']]),{questionPending:true});
+        assert.equal(attempts,2);
+        offline=false;
+      }
+      await request.reply(i?null:[['Red','Blue'],['Custom']]);
+      await until(()=>events.filter(e=>e.type==='turn-completed')[i]);
+      assert.match(JSON.stringify(f.calls.at(-1).toolResult),i?/User skipped the question/:/Red, Blue.*Custom/s);
+    }
+    assert.equal(events.filter(e=>e.type==='approval').length,0);
+    assert.equal(events.filter(e=>e.type==='question-closed').length,2);
+    assert.equal(attempts,4,'no replay on lost receipts for either answer or skip');
+  } finally {
+    await session.close();
+    assert.equal(await f.driver.deleteSession({executable,binding}),true);
+    t.diagnostic('Verified deleted '+id);
+  }
 });
 
 test('native deletion checks profile and attachment and leaves a second OpenCode session resumable',real,async t=>{

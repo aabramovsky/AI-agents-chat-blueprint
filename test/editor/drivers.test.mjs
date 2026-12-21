@@ -46,6 +46,134 @@ function start(t, driver, executable, { env = {}, ...options } = {}) {
   };
 }
 
+const sessionTitle = '[AC]Демо проект-Чат "Пример"-Участник';
+
+test('Codex sends the title once before first input, tolerates rejection or silence and preserves names on resume', async t => {
+  for (const mode of ['ok', 'reject', 'ignore', 'resume']) {
+    const resume = mode === 'resume' ? 'thread-1' : null;
+    const s = start(t, codexDriver(), CODEX, { sessionTitle, resume, env: { STANDIN_NAME: mode } });
+    const { sessionId } = await s.session.ready;
+    s.session.send('hello');
+    assert.equal((await s.turns(1))[0].outcome, 'ok');
+    const calls = s.logged().filter(e => ['thread/name/set', 'turn/start'].includes(e.method));
+    assert.deepEqual(calls.map(e => e.method), resume ? ['turn/start'] : ['thread/name/set', 'turn/start']);
+    if (!resume) assert.deepEqual(calls[0].params, { threadId: sessionId, name: sessionTitle });
+    if (mode === 'ignore') {
+      await new Promise(resolve => setTimeout(resolve, 2100));
+      assert.equal(s.logged().filter(e => e.method === 'thread/name/set').length, 1);
+    }
+    await s.session.close();
+  }
+});
+
+test('Claude passes one name argument only on supported fresh starts', async t => {
+  const previous = '00000000-0000-4000-8000-000000000001';
+  for (const [providerVersion, resume, named] of [
+    ['2.1.76', null, true], ['2.1.353', null, true], ['2.1.75', null, false],
+    [undefined, null, false], ['2.1.353', previous, false],
+  ]) {
+    const s = start(t, claudeDriver(), CLAUDE, { providerVersion, sessionTitle, resume });
+    await s.session.ready;
+    const { args } = s.logged()[0];
+    assert.equal(args.includes('--name'), named);
+    if (named) assert.equal(args[args.indexOf('--name') + 1], sessionTitle);
+    await s.session.close();
+  }
+});
+
+test('Claude rejects an answer after interrupt was written but before the result',async t=>{
+  const s=start(t,claudeDriver(),CLAUDE);
+  await s.session.ready;
+  s.session.send('interactive');
+  const q=await until(()=>s.of('question')[0],'request');
+  await s.session.interrupt();
+  assert.throws(()=>q.reply([['Red']]),{code:'conflict',questionPending:true});
+  assert.equal((await s.turns(1))[0].outcome,'interrupted');
+});
+
+test('Claude only unlocks the live question on a matching interrupt refusal', async t=>{
+  const s=start(t,claudeDriver(),CLAUDE);
+  await s.session.ready;
+  // Hold only interrupt commands to control the ordering of their replies.
+  const write=s.session.write.bind(s.session), pending=[];
+  s.session.write=event=>event.request?.subtype==='interrupt' ? pending.push(event.request_id) : write(event);
+  const refuse=request_id=>s.session.onEvent({type:'control_response',response:{subtype:'error',request_id,error:'refused'}});
+  for(const i of [0,1]){
+    s.session.send('interactive');
+    const q=await until(()=>s.of('question')[i],'request');
+    await s.session.interrupt();
+    await s.session.interrupt();
+    assert.equal(pending.length,i+1);
+    refuse(i ? pending[0] : 'other');
+    assert.throws(()=>q.reply([['Red']]),{code:'conflict',questionPending:true});
+    refuse(pending[i]);
+    q.reply([['Blue']]);
+    assert.equal((await s.turns(i+1))[i].outcome,'ok');
+    assert.ok(s.answers()[i].endsWith('Blue'));
+    assert.throws(()=>q.reply([['Red']]),{code:'conflict'});
+  }
+});
+
+test('Claude holds new questions until the current interrupt is refused or the turn ends', async t=>{
+  const s=start(t,claudeDriver(),CLAUDE);
+  await s.session.ready;
+  const write=s.session.write.bind(s.session), onRequest=s.session.onRequest.bind(s.session);
+  const interrupts=[], requests=[], replies=[];
+  s.session.write=event=>{
+    if(event.request?.subtype==='interrupt') return interrupts.push(event);
+    if(event.type==='control_response') replies.push(event.response);
+    write(event);
+  };
+  s.session.onRequest=event=>{ requests.push(event); onRequest(event); };
+  const refuse=request_id=>s.session.onEvent({type:'control_response',response:{subtype:'error',request_id}});
+  for(const i of [0,1]){
+    s.session.send('interactive');
+    await s.session.interrupt();
+    const ask=await until(()=>requests[i],'question during interrupt');
+    const id=interrupts[i].request_id;
+    refuse(i ? interrupts[0].request_id : 'unrelated');
+    assert.equal(replies.length,i);
+    assert.equal(s.of('question').length,i);
+    if(i===0){
+      onRequest({...ask, request_id:'cancelled'});
+      s.session.onEvent({type:'control_cancel_request',request_id:'cancelled'});
+      refuse(id);
+      refuse(id);
+      assert.deepEqual(s.of('question').map(q=>q.nativeId),[ask.request_id]);
+      s.of('question')[0].reply([['Blue']]);
+      assert.equal((await s.turns(1))[0].outcome,'ok');
+      assert.ok(s.answers()[0].endsWith('Blue'));
+    }else{
+      s.session.onEvent({type:'control_response',response:{subtype:'success',request_id:id}});
+      refuse(id);
+      assert.equal(s.of('question').length,1);
+      write(interrupts[i]);
+      assert.equal((await s.turns(2))[1].outcome,'interrupted');
+      refuse(id);
+    }
+  }
+  assert.deepEqual(replies.map(r=>r.request_id),[requests[0].request_id]);
+  assert.equal(s.of('question').length,1);
+});
+
+for (const provider of ['codex','claude']) test(provider+' questions reach the current turn even in Full Access',async t=>{
+  const codex=provider==='codex';
+  const s=codex?start(t,codexDriver(),CODEX,{model:'standin-large'}):start(t,claudeDriver(),CLAUDE);
+  await s.session.ready;
+  for (const i of [0,1]) {
+    s.session.send('interactive');
+    const q=await until(()=>s.of('question')[i],'request');
+    assert.equal(q.fields[0].multiple,!codex);
+    assert.equal(q.fields.at(-1).other,true);
+    q.reply(i?null:codex?[['Dark'],['My note']]:[['Red','Blue']]);
+    await s.turns(i+1);
+    const expected=codex?(i?'{}':'{"theme":{"answers":["Dark"]},"comment":{"answers":["My note"]}}'):(i?'deny':'Red, Blue');
+    assert.ok(s.answers()[i].endsWith(expected),s.answers()[i]);
+  }
+  assert.equal(s.of('approval').length,0);
+  assert.equal(s.of('turn-started').length,2);
+});
+
 test('usage: one Codex turn includes every call once, excluding old and foreign notifications', async t => {
   const s = start(t, codexDriver(), CODEX, { model: 'standin-large' });
   await s.session.ready;
@@ -92,7 +220,9 @@ test('usage: Claude can supply counters only on the final assistant with the str
   const s=start(t,claudeDriver(),CLAUDE);
   await s.session.ready;
   s.session.send('usage-on-final');
+  assert.equal(s.of('thinking').length,0,'sending alone does not confirm Claude execution');
   const first=(await s.turns(1))[0];
+  assert.deepEqual(s.of('thinking'),[{turnId:'t1'}]);
   assert.equal(first.measurement.execution,'started');
   assert.equal(first.measurement.calls.length,1);
   assert.equal(first.measurement.calls[0].model,'claude-standin-1');
@@ -101,6 +231,7 @@ test('usage: Claude can supply counters only on the final assistant with the str
   s.session.send('prior-message-replay');
   const repeated=(await s.turns(2))[1];
   assert.equal(repeated.measurement.execution,'unknown');
+  assert.equal(s.of('thinking').length,1,'replaying a previous message cannot relight the indicator');
   assert.deepEqual(repeated.measurement.calls,[]);
 });
 
@@ -286,6 +417,7 @@ test('codex: a new thread with explicit policy and folders, one turn with increm
   s.session.send('привет');
   assert.deepEqual((await s.turns(1)).map(v => checked(v,'codex')), [{ turnId: 'turn-1', outcome: 'ok' }]);
   assert.deepEqual(s.of('turn-started'), [{ turnId: 'turn-1' }], 'the answer to turn/start and the notification name the same turn once');
+  assert.deepEqual(s.of('thinking'), [{ turnId: 'turn-1' }]);
   const parts = s.of('text');
   assert.equal(parts.filter(d => !d.done).map(d => d.delta).join(''), 'echo: привет');
   assert.deepEqual(parts.at(-1), { itemId: 'msg-turn-1', channel: 'answer', text: 'echo: привет', done: true });
@@ -357,6 +489,7 @@ test('codex: interrupt, a failed turn, a refused turn, and a request the client 
   const refused = (await s.turns(3))[2];
   assert.deepEqual([refused.outcome, refused.error], ['failed', 'the model is not available']);
   assert.equal(s.of('turn-started').length, 3, 'a refused turn is still opened and closed for the manager');
+  assert.equal(s.of('thinking').length, 2, 'a rejected RPC did not start model work');
 
   assert.equal(refused.measurement.execution,'rejected');
   assert.equal(refused.modelError, true);

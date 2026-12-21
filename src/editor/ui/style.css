@@ -641,6 +641,12 @@ dialog:has(.remove-info) .dialog-head h2 { overflow-wrap: anywhere; }
 .rail-tool svg { width: 19px; height: 19px; flex: none; }
 .rail-tool span { display: none; }
 .rail-tool:hover, .rail-tool:focus-visible { color: var(--accent); background: #e7ecfb; }
+.rail-tool[aria-pressed="true"] {
+  color: var(--accent);
+  background: #dce6ff;
+  box-shadow: inset 0 0 0 1px #a3b9ed;
+}
+.rail-tool[aria-pressed="true"]:hover { background: #cddcff; }
 .rail-tool:focus-visible { outline-offset: 0; }
 .rail-tool[data-tool="team"] { margin-top: 12px; }
 .rail-tool[data-tool="team"]::before {
@@ -1292,6 +1298,27 @@ chat-image .file-link:hover img { outline: 2px solid currentColor; }
   align-items: center;
   margin-bottom: 16px;
 }
+.transcript-events { display: contents; }
+.transcript.hide-details :is(.tool-event, .turn-tool, .turn-reasoning) { display: none; }
+.model-thinking {
+  margin: 0 0 14px 41px;
+  font-size: .92em;
+  font-weight: 500;
+  color: var(--chat-muted, var(--muted));
+}
+.model-thinking span {
+  display: inline-block;
+  letter-spacing: .08em;
+  animation: thinking-dots 1.2s steps(1, end) infinite;
+}
+@keyframes thinking-dots {
+  0% { clip-path: inset(0 66% 0 0); }
+  33.33% { clip-path: inset(0 33% 0 0); }
+  66.66%, 100% { clip-path: inset(0); }
+}
+@media (prefers-reduced-motion: reduce) {
+  .model-thinking span { animation: none; }
+}
 .tool-event {
   margin: 0 0 14px;
   padding: 10px 13px;
@@ -1549,6 +1576,53 @@ chat-image .file-link:hover img { outline: 2px solid currentColor; }
   justify-content: space-between;
   gap: 15px;
 }
+.question-badge {
+  display: inline-grid;
+  place-items: center;
+  flex: none;
+  width: 18px;
+  height: 18px;
+  border-radius: 50%;
+  color: white;
+  background: #a4560a;
+  font: 700 13px/1 system-ui;
+}
+.agent-tab > .question-badge { margin-left: auto; }
+.question-card {
+  color-scheme: light;
+  background: var(--bg);
+  color: var(--ink);
+  font: 14px/1.45 "Segoe UI", system-ui, sans-serif;
+  border: 1px solid var(--line);
+  border-left: 3px solid #ce8229;
+  padding: 16px 18px;
+  border-radius: var(--radius);
+  margin: 14px 0;
+  width: min(100%, 640px);
+  overflow-wrap: anywhere;
+}
+.question-card .question-heading { color: #914b09; }
+.question-card fieldset { border: 0; margin: 16px 0; padding: 0; min-width: 0; }
+.question-card legend { font-weight: 600; white-space: pre-wrap; padding: 0; }
+.question-card small { display: block; font-size: 13px; color: var(--muted); font-weight: 400; }
+.question-card .question-choice {
+  display: flex;
+  align-items: flex-start;
+  gap: 10px;
+  border: 1px solid var(--line);
+  border-radius: 9px;
+  padding: 10px;
+  margin-top: 7px;
+  cursor: pointer;
+}
+.question-choice:hover { background: var(--soft); }
+.question-choice:has(:checked) { background: var(--accent-soft); border-color: var(--accent); }
+.question-card .question-choice input { width: 16px; height: 16px; margin: 2px 0; flex: none; accent-color: var(--accent); }
+.question-card .question-other { width: 100%; margin-top: 8px; border: 1px solid var(--line); border-radius: 8px; padding: 10px; }
+.question-result { white-space: pre-wrap; overflow-wrap: anywhere; }
+.question-actions { display: flex; flex-wrap: wrap; gap: 8px; }
+.question-error { color: var(--red); }
+.question-error:empty { display: none; }
 .approval-card {
   border: 1px solid #edd6b2;
   background: #fffbf4;
@@ -2511,6 +2585,13 @@ select[aria-invalid="true"] {
 .appearance-preview .message { margin-bottom: 12px; }
 .appearance-preview .tool-event { margin-bottom: 12px; }
 .appearance-preview .composer textarea { min-height: 48px; }
+.sound-row { margin: 18px 0; }
+.sound-row > label { display: flex; align-items: center; gap: 8px; font-weight: 600; cursor: pointer; }
+.sound-row input[type=checkbox] { width: auto; margin: 0; accent-color: var(--accent); }
+.sound-row .help { margin: 5px 0 9px; }
+.sound-controls { display: flex; gap: 6px; align-items: center; flex-wrap: wrap; }
+.sound-controls input { min-width: 0; flex: 1 1 190px; }
+.sound-warning:not(:empty) { color: var(--red); margin-top: 6px; }
 
 /* Machines: other installations of the owner and links of chats */
 .machines h3 { margin: 20px 0 8px; font-size: 13px; }

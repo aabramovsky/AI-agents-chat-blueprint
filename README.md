@@ -4,7 +4,7 @@
 
 Send **voice commands via Telegram** and listen to replies in Russian. Keep the team's history in Git, compare token usage and give an agent access to a browser tab.
 
-[Download 0.15.2](https://raw.githubusercontent.com/aabramovsky/AI-agents-chat-blueprint/main/docs/releases/0.15.2/agents-chat-0.15.2.zip) · [Install with an agent](#install-with-an-agent) · [Русский](docs/README.ru.md) · [MIT](LICENSE)
+[Download 0.15.3](https://raw.githubusercontent.com/aabramovsky/AI-agents-chat-blueprint/main/docs/releases/0.15.3/agents-chat-0.15.3.zip) · [Install with an agent](#install-with-an-agent) · [Русский](docs/README.ru.md) · [MIT](LICENSE)
 
 ![Agents Chat on Windows with Codex coordinating a checkout fix across Claude Code and OpenCode](docs/images/workspace-en.png)
 
@@ -41,13 +41,13 @@ Each chat keeps its team messages in Git. Select a saved chat and choose **Conti
 
 <img align="right" width="250" src="docs/images/browser-en.png" alt="Browser Control in Firefox with access off and controls for one or all tabs">
 
-Give Codex or Claude Code access to a page in **Chrome, Edge, Firefox or Opera**. Keep working in a different tab while the agent checks the page.
+Give Codex or Claude Code access to a tab in **Chrome, Edge, Firefox or Opera**. Keep working in a different tab while the agent checks the page.
 
 With **All tabs**, try asking the agent to find every open tab for a store and move them to the end of the window.
 
 Choose a single agent or a group. Groups also include future agents across your chats. Revoke access from the toolbar.
 
-[Browser Control setup](docs/browser.md) · [Signed Firefox add-on](https://raw.githubusercontent.com/aabramovsky/AI-agents-chat-blueprint/firefox-v0.4.2/src/editor/browser/browser-control-0.4.2.xpi) · Install 0.4.2 once over 0.4.1 to enable automatic updates via GitHub. For first-time setup, select Firefox in the Agents Chat installer too. OpenCode and external guests have no browser channel.
+[Browser Control setup](docs/browser.md) · Update the Editor before installing the [signed Firefox 0.5.0 add-on](src/editor/browser/browser-control-0.5.0.xpi). For first-time setup, select Firefox in the Agents Chat installer too. OpenCode and external guests have no browser channel.
 
 <br clear="right">
 
@@ -59,7 +59,7 @@ Give a local coding agent the [repository](https://github.com/aabramovsky/AI-age
 
 The desktop editor runs on **Windows x64**. Bring your own provider accounts. The standalone project chat also runs from the command line on Linux and macOS.
 
-[Install guide](INSTALL.md) · [Quick start](docs/quickstart.en.md) · [Upgrade notes](docs/releases/0.15.2/README.md) · [ZIP checksum (SHA-256)](docs/releases/0.15.2/artifact.json)
+[Install guide](INSTALL.md) · [Quick start](docs/quickstart.en.md) · [Upgrade notes](docs/releases/0.15.3/README.md) · [ZIP checksum (SHA-256)](docs/releases/0.15.3/artifact.json)
 
 ## What can I do with Agents Chat?
 
@@ -71,7 +71,7 @@ The desktop editor runs on **Windows x64**. Bring your own provider accounts. Th
 
 **How can I manage AI agents using Telegram voice messages?** Install and enable local speech recognition. It defaults to Russian, so [set the language to English](docs/start.md#dictate-a-task-and-hear-the-result) before recording “Summarize the review.” Recognition also works on a CPU. Russian spoken replies are an optional download with commercial-use restrictions.
 
-**How can I let AI agents control my existing browser tabs?** In Chrome, Edge, Firefox or Opera, pick Codex or Claude Code and share one document or all tabs. Ask for a summary, then choose **Deny access**. Group grants also cover future matching agents. [Choose the scope](docs/browser.md#choose-who-and-what)
+**How can I let AI agents control my existing browser tabs?** In Chrome, Edge, Firefox or Opera, pick Codex or Claude Code and share one tab or all tabs. Ask for a summary, then choose **Deny access**. Group grants also cover future matching agents. [Choose the scope](docs/browser.md#choose-who-and-what)
 
 **How can I compare token usage across coding agents?** In **Compare**, select chats with similar tasks and compare models. Use **Open turn** in the usage table to inspect a conversation. Provider counts may be incomplete. Cost estimates are separate from subscription charges. [Read a report](docs/start.md#compare-tasks-and-token-usage)
 

@@ -1,10 +1,37 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import { existsSync, readFileSync, writeFileSync } from "node:fs";
+import { existsSync, readFileSync, writeFileSync, renameSync } from "node:fs";
 import { spawnSync } from "node:child_process";
 import { join } from "node:path";
-import { prepareDesktop, nativeTexts, NATIVE_KEYS } from "../../src/editor/native/desktop.mjs";
+import { prepareDesktop, nativeTexts, NATIVE_KEYS, windowsSoundReader } from "../../src/editor/native/desktop.mjs";
 import { scratch, cleanup } from "../core/helpers.mjs";
+
+test("desktop: read a local sound through the verified handle and recover a missing cached EXE", {
+  skip: process.platform !== "win32" || process.arch !== "x64",
+}, async t => {
+  const home = scratch("achat-sound-reader");
+  t.after(() => cleanup(home));
+  const sound = join(home, 'melody.wav');
+  const data = readFileSync(new URL('../../src/editor/ui/sounds/finished.wav', import.meta.url));
+  writeFileSync(sound, data);
+  const read = windowsSoundReader(home);
+  assert.deepEqual(await read(sound), data);
+  const exe = await prepareDesktop(home);
+  renameSync(exe, exe + '.held');
+  assert.equal(await read(sound), null);
+  assert.deepEqual(await read(sound), data);
+  assert.notEqual(await prepareDesktop(home), exe);
+  assert.ok(existsSync(exe + '.held'));
+  const stop = new AbortController();
+  const pending = read(sound, { signal: stop.signal });
+  const other = read(sound);
+  // Let the warm reader start its helper, then close just that request.
+  queueMicrotask(() => stop.abort());
+  assert.equal(await pending, null);
+  assert.deepEqual(await other, data);
+  assert.equal(await read(sound, { signal: stop.signal }), null);
+  assert.deepEqual(await read(sound), data);
+});
 
 test(
   "desktop: build the actual Windows shell, cache it, reject non-local launch URLs before showing a window",

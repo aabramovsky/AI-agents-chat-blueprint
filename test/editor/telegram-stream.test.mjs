@@ -7,6 +7,21 @@ const event = (type, data) => ({ seq: 1, at: '2026-12-02T10:00:00.000Z', chatId:
 const fast = { groupIntervalMs: 15, privateIntervalMs: 15, retryMs: 15, maxRetryMs: 60 };
 const group = key => ({ key, chat: -100, private: false });
 
+test('a refused delivery is reported once even when the rest of its stream is forgotten', async t => {
+  const refused = [], sent = [];
+  const box = new Outbox({ ...fast, maxBlock: 4,
+    send: async () => { throw Object.assign(Error('group gone'), { kind: 'invalid' }); },
+    onProblem: target => box.forget(other => other.key === target.key),
+  });
+  t.after(() => box.close());
+  for (const id of ['first', 'second']) {
+    box.push(group('a'), 'two parts', { alone: true, onRefused: () => refused.push(id), onSent: () => sent.push(id) });
+  }
+  await until(() => !box.streams.size, 'refused stream discarded');
+  assert.deepEqual(refused, ['first', 'second']);
+  assert.deepEqual(sent, []);
+});
+
 test('the tab is rendered folded: answers in full, tools as one line, no tool output and no reasoning', () => {
   assert.deepEqual(renderEvent(event('text', { channel: 'answer', text: ' Готово.\nВторая строка ', done: true })), { text: 'Готово.\nВторая строка', quiet: false });
   assert.equal(renderEvent(event('text', { channel: 'answer', delta: 'Го' })), null);

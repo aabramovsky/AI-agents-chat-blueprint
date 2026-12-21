@@ -11,7 +11,7 @@ if(!ru){
   el('recipient').textContent='Agent';
   el('profileLabel').textContent='Profile label for the agent';
   el('profile').placeholder='For example, Work';
-  el('hint').textContent='The agent can read, click and type as you. All tabs includes future tabs and lets the agent open, switch, move and close tabs without asking again. Site permissions may remain with the extension after you deny access.';
+  el('hint').textContent='Agents can read, click and type as you. Both modes request site access for navigation. Only this tab follows this tab across sites until closed, without access to other tabs. Select it again after restarting your browser. All tabs persists across restarts and allows opening, switching, moving and closing current and future tabs. Denying access stops agents but may leave site permissions with the extension.';
 }
 
 const [tab]=await api.tabs.query({active:true,currentWindow:true});
@@ -26,7 +26,7 @@ const groupOptions=[
 ];
 const profile=el('profile');
 let saved='',ready=false,readFailed=false;
-let generation=0,agents=[],chosen='',granted,manual=false,loading=true,pressed;
+let revision,generation=0,agents=[],chosen='',granted,manual=false,loading=true,pressed;
 function closePicker(){
   picker.open=false;
   toggle.focus();
@@ -102,19 +102,21 @@ function preview(){
 profile.oninput=()=>{generation++};
 port.onMessage.addListener(state=>{
   const {mode,tab:allowed,domain,run,error,connection}=state;
+  if(revision!==state.revision)generation++;
+  revision=state.revision;
   const roster=state.agents;
   granted=run;
   el('browser').textContent=families[state.browser] ?? t('Браузер','Browser');
   if(granted)profile.value=saved=state.profile ?? '';
   loading=!!state.loading;
   renderChoices(state.supportsGroups ? [...groupOptions,...roster] : roster);
-  for(const m of modes)el(m).setAttribute('aria-pressed',String(m===mode));
+  for(const m of modes)el(m).setAttribute('aria-pressed',String(!state.revoking && m===mode));
   // Once the user has chosen, only another explicit choice can replace it.
   // Keep the current grant visible separately, even when the choice is lost.
   let next=chosen;
   if(!manual){
     next=isGroup(run) && state.supportsGroups ? run :
-      !loading && roster.length===1 ? roster[0].id : '';
+      !loading && roster.length===1 && (!run || roster[0].id===run) ? roster[0].id : '';
   }else if(chosen && !agents.some(a=>a.id===chosen))next='';
   if(loading || next!==chosen || error){
     generation++;
@@ -122,18 +124,32 @@ port.onMessage.addListener(state=>{
   }
   chosen=next;
   preview();
-  const current=agents.find(a=>a.id===run);
-  const detail=mode==='one' ? domain+(tab.id===allowed?'':t(' · в другой вкладке',' · another tab')) : el(mode).textContent;
+  const current=agents.find(a=>a.id===run) || groupOptions.find(a=>a.id===run);
+  const detail=mode==='one' ? (domain || el('one').textContent)+(allowed==null || tab.id===allowed?'':t(' · в другой вкладке',' · another tab')) : el(mode).textContent;
   const provider=run===groups.any?'':' '+current?.label;
-  const recipient=isGroup(run) ? t('Все агенты'+provider,'All'+provider+' agents') : current?.label;
-  el('status').textContent=error ? ({
+  const recipient=isGroup(run) ? t('Все агенты'+provider,'All'+provider+' agents') : current?.label ||
+    (run && t('Агент вне сети · ','Offline agent · ')+run.slice(-8));
+  const problem=error ? ({
+    tab:t('Доступ приостановлен. Не удалось подтвердить вкладку. Выберите её заново.','Paused. Cannot verify this tab. Select it again.'),
+    sites:t('Проверьте права на сайты и повторите выбор.','Check site permissions and select access again.'),
+    storage:t('Не удалось загрузить разрешение. Проверьте хранилище.','Cannot load access settings. Check browser storage.'),
+    session:t('Не удалось привязать вкладку к сеансу браузера.','Cannot bind this tab to the browser session.'),
+    revoking:t('Отключено. Сохраняем запрет…','Disconnected. Saving denial…'),
+    revoke:t('Запрет не сохранён. Повторите запрет. Если ошибка осталась, отключите расширение в браузере до перезапуска.','Denial not saved. Deny again. If this fails, disable the extension in the browser before restarting.'),
+    binding:t('Другой Editor. Сохранённый доступ не передан.','Different Editor. Saved access was not transferred.'),
     offline:t('Проверьте установку и запуск Agents Chat.','Check that Agents Chat is installed and running.'),
     version:t('Нужна совместимая версия.','Incompatible version.'),
     restricted:t('Страница недоступна. Откройте обычный сайт.','Page unavailable. Open a normal website.'),
     profile:t('Проверьте метку и доступ к локальному хранилищу.','Check the label and local storage access.'),
     stopped:t('Доступ прекращён. Для нового выбора откройте меню заново.','Access stopped. Reopen the menu to share again.')
-  }[error]||error) : current?[t('Доступ · ','Access · ')+recipient,detail,connection && t('Канал ','Channel ')+connection.slice(0,8)].filter(Boolean).join(' · '):
-    loading?t('Подключение…','Connecting…'):agents.length?detail:t('Нет подключённых агентов.','No connected agents.');
+  }[error]||error) : '';
+  const reminder=state.needsConsent && error!=='sites'?t('Выдайте доступ заново.','Select access again.'):'';
+  const warning=[reminder,problem || (state.oversized?t('Список слишком велик. Доступны только группы.','List too large. Only groups are available.'):'')].filter(Boolean).join(' ');
+  el('status').textContent=run?[
+    (connection?t('Доступ · ','Access · '):t('Сохранено · ','Saved · '))+recipient,detail,
+    connection ? t('Канал ','Channel ')+connection.slice(0,8) :
+      (!warning || error==='offline') && t('Ждём подключения','Reconnecting'),warning
+  ].filter(Boolean).join(' · '):warning || (loading?t('Подключение…','Connecting…'):agents.length?detail:t('Нет подключённых агентов.','No connected agents.'));
 });
 for(const mode of modes)el(mode).onclick=async()=>{
   const run=chosen,request=++generation;
@@ -146,12 +162,12 @@ for(const mode of modes)el(mode).onclick=async()=>{
       'Remove invisible characters and keep the label within 32 characters.');
     return;
   }
-  if(mode==='all'){
+  {
     const ok=await api.permissions.request({origins:['http://*/*','https://*/*']}).catch(()=>false);
     if(request!==generation || run!==chosen)return;
     if(!ok){el('notice').textContent=t('Разрешение не получено. Доступ не изменился.','Permission was declined. Access is unchanged.');return}
   }
-  port.postMessage({mode,run,tab:tab.id,url:mode==='one'?tab.url:undefined,profile:label,saveProfile:label!==saved});
+  port.postMessage({mode,run,revision,tab:tab.id,url:mode==='one'?tab.url:undefined,profile:label,saveProfile:label!==saved});
 };
 // Read once per menu. Revocation must also work during a slow or failed read.
 try{

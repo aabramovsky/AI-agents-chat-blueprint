@@ -16,7 +16,8 @@ import { readFileSync, statSync } from 'node:fs';
 import path from 'node:path';
 import { Storage, EditorError, newId, SCHEMA } from './storage.mjs';
 import { chatPaths, editorError, describedError, describedText, programError, programField, programText, errorField, renderStored } from './layout.mjs';
-import { PERMISSIONS, providerEnv } from './providers/contract.mjs';
+import { PERMISSIONS, providerEnv, sessionTitle } from './providers/contract.mjs';
+import { questionAnswers } from './questions.mjs';
 import { canonicalPermission, permissionOptions, validPermission } from './permissions.mjs';
 import { AttachmentStore } from './attachments.mjs';
 import { ChatLink, ChatWorker, SESSION } from './chat-bridge.mjs';
@@ -39,6 +40,7 @@ import { usagePage } from './turn-view.mjs';
 import { inputTrace, sessionFingerprint, rememberOpenCodeInputs } from './input-trace.mjs';
 import { agentFolders, folderListProblem } from './agent-folders.mjs';
 import { normalizeAppearance, appearanceProblem } from './ui/appearance.js';
+import { soundSettings, validSoundChanges } from './sounds.mjs';
 import { normalizeSidebar, orderedById, orderedProjectChats, sidebarProblem } from './ui/sidebar.js';
 import { editorInstallation } from './installation-context.mjs';
 import { normalizeLanguage } from '../i18n/runtime.mjs';
@@ -175,7 +177,7 @@ class Manager {
     if (!agents.has(agentId)) {
       let rosterContext = null;
       agents.set(agentId, { get rosterContext() { return rosterContext; },
-        set rosterContext(needed) { rosterContext = needed ? Symbol('roster context') : null; }, state: 'stopped', session: null, turn: null, approvals: new Map(), tools: new Map(), queue: [], inChat: false, error: null,
+        set rosterContext(needed) { rosterContext = needed ? Symbol('roster context') : null; }, state: 'stopped', session: null, turn: null, questions: new Map(), approvals: new Map(), tools: new Map(), queue: [], inChat: false, error: null,
         closing: false, deliveryTask: null, heldDelivery: null, acceptedDelivery: null, disputes:new Map(), recheck: false, modelChange: null, modelStatus: null, permissionState: null, permissionTask: null, startTask: null });
     }
     return agents.get(agentId);
@@ -297,7 +299,7 @@ class Manager {
         if (!await this.closeSession(chatId, agentId, live, session)) return;
         if (live.session === session) live.session = null;
         live.state = 'stopped'; live.inChat = false; live.closing = false;
-        live.turn = null; live.turnKey = null; live.approvals.clear(); live.tools.clear();
+        live.turn = null; live.turnKey = null; live.approvals.clear(); this.clearQuestions(live); live.tools.clear();
       }
     }));
     if (runtime.health.fault) runtime.health.fault.interruptErrors = interruptErrors;
@@ -328,7 +330,7 @@ class Manager {
 
   // ---- views ---------------------------------------------------------------------------------
 
-  viewChat(chat) {
+  viewChat(chat, { withQuestions = false } = {}) {
     const runtime = this.chatRuntime(chat.id);
     return {
       id: chat.id, projectId: chat.projectId, name: chat.name, store: chat.store, state: runtime.state,
@@ -348,6 +350,8 @@ class Manager {
             delete tokenUsage.contextWindow;
         }
         return { ...clone(agent), state: live.state, inChat: live.inChat, error: renderFields(this.language, { error: live.error, errorI18n: live.errorI18n }, ['error']).error, approvals: [...live.approvals.values()].map(approval => renderFields(this.language, clone(approval), ['title', 'detail'])),
+          ...(live.questions.size && { awaitingAnswer: true }),
+          ...(withQuestions && live.questions.size && { questions: [...live.questions.values()].map(({id,fields}) => ({id,fields:clone(fields)})) }),
           ...(live.runId && { taskGate: this.taskInputs.gate(chat, agent, live) }),
           ...(live.stopUnconfirmed ? { stopUnconfirmed: true } : {}),
           modelSettings: this.modelSettingsView(live),
@@ -393,7 +397,7 @@ class Manager {
     return view;
   }
 
-  snapshot() {
+  snapshot({ withQuestions = false } = {}) {
     if (this.storage.sidebarUnknown) {
       try { this.storage.reconcileSidebar(); } catch { /* The snapshot can still show the last known value. */ }
     }
@@ -401,7 +405,7 @@ class Manager {
       ...(this.removalJobs.size ? { removals: [...this.removalJobs.values()].map(job => clone(job.result)) } : {}),
       sidebar: normalizeSidebar(this.catalog.settings.sidebar), ...(this.storage.sidebarUnknown ? { sidebarStatus: 'unknown' } : {}),
       projects: clone(orderedById(this.catalog.projects, this.catalog.settings.projectOrder)),
-      chats: this.catalog.chats.map(chat => this.viewChat(chat)), problems: (this.storage.problems ?? []).map(problem => renderFields(this.language, clone(problem), ['detail'])) };
+      chats: this.catalog.chats.map(chat => this.viewChat(chat,{withQuestions})), problems: (this.storage.problems ?? []).map(problem => renderFields(this.language, clone(problem), ['detail'])) };
   }
 
   changed(chatId = null) { this.events.emit('state', { chatId }); }
@@ -460,6 +464,49 @@ class Manager {
     }
     this.changed();
     return { ...next };
+  }
+
+  get sounds() { return soundSettings(this.catalog.settings.sounds); }
+
+  // One sequence for the lifetime of this Manager and its authenticated windows.
+  soundRevision = 0;
+  #soundsChanged() {
+    this.soundRevision++;
+    this.events.emit('state', { chatId: null, scope: 'sounds' });
+  }
+
+  configureSounds(changes) {
+    if (!validSoundChanges(changes)) failKey('invalid', 'settings.sounds.invalid');
+    const settings = this.catalog.settings, previous = settings.sounds;
+    const next = this.sounds;
+    let changed = false;
+    for (const [kind, fields] of Object.entries(changes)) {
+      for (const [field, value] of Object.entries(fields)) {
+        if (value !== next[kind][field]) changed = true;
+        next[kind][field] = value;
+      }
+    }
+    if (!changed && !this.storage.soundsUnconfirmed) return next;
+    settings.sounds = next;
+    try { this.storage.saveSettings(); }
+    catch (error) {
+      if (error.atomicPublished) {
+        this.storage.reconcilePublishedSounds();
+        this.#soundsChanged();
+        failKey('storage-unavailable', 'settings.sounds.unconfirmed');
+      }
+      if (previous === undefined) delete settings.sounds;
+      else settings.sounds = previous;
+      throw error;
+    }
+    if (changed) this.#soundsChanged();
+    return this.sounds;
+  }
+
+  // Live events only. Neither journal replay nor a state refresh should chime.
+  notifySound(kind) {
+    if (!this.closing && this.catalog.settings.sounds?.[kind]?.enabled !== false)
+      this.events.emit('sound', kind);
   }
 
   attachments(chatId, agentId = null) {
@@ -1038,7 +1085,7 @@ class Manager {
     if (live.state === 'needs-recovery' && !fresh) return;       // only an explicit recover() starts anew
     const link = this.chatRuntime(chat.id).link;
     const driver = this.drivers[agent.provider];
-    live.state = 'starting'; live.error = null; live.errorI18n = null; live.closing = false; live.turn = null; live.approvals.clear();
+    live.state = 'starting'; live.error = null; live.errorI18n = null; live.closing = false; live.turn = null; live.approvals.clear(); this.clearQuestions(live);
     live.permissionState = null;
     live.modelStatus = null; live.configuredModel = null; live.observedModel = null; live.startedWith = null;
     this.changed(chat.id);
@@ -1076,7 +1123,7 @@ class Manager {
           () => live.runId === run && !!live.session && !live.closing && !this.closing &&
             ['idle', 'busy', 'waiting-approval'].includes(live.state) && this.runtime.get(chat.id)?.state === 'running',
           [agent.id, agent.provider, run.slice(0,8)].join(' · '),
-          agent.provider
+          agent.provider, {chat:chat.id,id:agent.id,generation:agent.generation}
         );
       }
       // A resumed Codex thread may already declare the tool, even after a change to Full Access.
@@ -1094,6 +1141,7 @@ class Manager {
       }
       session = driver.open({
         ...(browserTool && { browserTool }),
+        ...(!resume && { sessionTitle: sessionTitle(project.name, chat.name, agent.name), providerVersion: provider.version }),
         ...(agent.provider === 'opencode' ? { profileId: resume ? agent.session.profileId : null } : {}),
         executable: provider.executable, cwd, addDirs: [...new Set([...folders.filter(dir => !samePath(dir, cwd)), chat.store])], model: agent.model, effort: agent.effort,
         permissions: agent.permissions, instructions, resume,
@@ -1198,13 +1246,43 @@ class Manager {
     // i18n-exempt-end
   }
 
+  // Window-only activity. Never write progress to the journal or request a new state snapshot.
+  thinkingAgents(chatId) {
+    const ids = [];
+    for (const [id, live] of this.runtime.get(chatId)?.agents ?? [])
+      if (live.thinking) ids.push(id);
+    return ids;
+  }
+
+  setThinking(chatId, agentId, live, active) {
+    if (active === Boolean(live.thinking)) return;
+    if (active && (!live.turn || live.state !== 'busy' || live.closing || live.questions.size ||
+        live.approvals.size || live.tools.size)) return;
+    live.thinking = active;
+    this.events.emit('thinking', { chatId, agentId, active });
+  }
+
   /** Events of a provider session. Events of a session that is no longer current are ignored. */
   onDriver(chat, agent, session, type, data) {
     const live = this.agentRuntime(chat.id, agent.id);
     if (!session || live.session !== session) return;
+    if (type === 'thinking') {
+      if (live.turn === data.turnId) this.setThinking(chat.id, agent.id, live, true);
+      return;
+    }
+    if (live.thinking && ((type === 'text' && data.channel !== 'reasoning') ||
+        type === 'tool' || type === 'question' || type === 'approval' || type === 'turn-completed' ||
+        type === 'turn-gap' || type === 'turn-started' || type === 'exit' || type === 'resume-failed' ||
+        (type === 'notice' && data.level === 'error')))
+      this.setThinking(chat.id, agent.id, live, false);
     if (type === 'turn-gap' && agent.provider === 'opencode') {
       this.closeTools(chat.id, agent.id, live);
-      live.approvals.clear();
+      // Losing the execution boundary fences off old buttons. Release only that exact form.
+      for (const request of live.questions.values()) {
+        if (request.sending) request.releaseAfterFailure = true;
+        else request.release?.();
+      }
+      live.approvals.clear(); this.clearQuestions(live);
       const turnKey = randomUUID();
       this.record(chat.id, agent.id, 'notice', { level: 'warning', code: 'execution-gap',
         runId: live.runId, ...(data.fragment ? { fragment: true, turnId: data.turnId, turnKey } : { turnKey: live.turnKey }),
@@ -1254,7 +1332,7 @@ class Manager {
         this.cancelModelSettings(live);
         this.cancelUnacceptedDelivery(live);
         live.session = null; live.inChat = false; live.turn = null; this.taskInputs.discard(live);
-        live.approvals.clear(); live.tools.clear();
+        live.approvals.clear(); this.clearQuestions(live); live.tools.clear();
         this.setFailed(chat.id, agent.id, live, 'needs-recovery', ...failedWith(data.message ? { text: data.message, i18n: data.i18n } : programText('errors.session.notConfirmed')));
         return;
       case 'input-refused':
@@ -1280,6 +1358,7 @@ class Manager {
         this.changed(chat.id);
         return;
       case 'turn-started':
+        this.clearQuestions(live);
         live.taskBoundary++;
         live.turnContext = undefined;
         live.turn = data.turnId;
@@ -1303,6 +1382,8 @@ class Manager {
         return;
       }
       case 'turn-completed': {
+        const notify = !live.closing && live.turn && live.turn === data.turnId &&
+          (data.outcome === 'ok' || data.outcome === 'failed');
         // After a separate account read, old sessions are only a signal to
         // sample the current login again. Coalesce across agents and turns.
         if (agent.provider === 'codex' && !live.closing && !this.limits.currentSource('codex', live.limitSource)
@@ -1317,7 +1398,7 @@ class Manager {
         if (contextWindow) data = { ...data, contextWindow: { ...contextWindow, model } };
         live.turnContext = undefined;
         this.closeTools(chat.id, agent.id, live);
-        live.turn = null; live.turnKey = null; live.approvals.clear();
+        live.turn = null; live.turnKey = null; live.approvals.clear(); this.clearQuestions(live);
         if (!live.stopUnconfirmed) live.state = 'idle';
         if (data.modelError) live.configuredModel = null;
         if (data.modelError && !live.modelChange && !live.closing) {
@@ -1325,6 +1406,7 @@ class Manager {
             known: false, error: data.error, errorI18n: data.errorI18n };
         }
         this.record(chat.id, agent.id, type, data);
+        if (notify) this.notifySound('finished');
         this.changed(chat.id);
         if (live.permissionTask || live.closing) return;
         if (!this.drainInput(chat.id, agent.id)) this.checkChat(chat, agent, true);
@@ -1337,8 +1419,34 @@ class Manager {
           this.events.emit('event', { seq: null, at: now(), chatId: chat.id, agentId: agent.id, type, data });
         }
         return;
+      case 'question': {
+        if (live.closing || !live.turnKey || live.stopUnconfirmed || this.closing) return;
+        for (const pending of live.questions.values()) if (pending.nativeId === data.nativeId) return;
+        const id = randomUUID();
+        live.questions.set(id, { ...data, id, turnKey: live.turnKey, runId: live.runId });
+        // A private form only signals that an answer is needed in the editor.
+        const notice = { chatId: chat.id, agentId: agent.id, id };
+        if (data.fields.some(field => field.secret)) notice.editorOnly = true;
+        else notice.fields = data.fields;
+        this.#questionNotices.set(id, notice);
+        this.events.emit('question', notice);
+        this.notifySound('attention');
+        break;
+      }
+      case 'question-closed':
+        for (const request of live.questions.values()) {
+          if (request.nativeId !== data.nativeId) continue;
+          request.closedByProvider = true;
+          this.dropQuestion(live, request);
+          if (!request.sending && request.unconfirmed)
+            this.recordQuestion(chat.id, agent.id, request, request.unconfirmed, true);
+          this.changed(chat.id);
+          break;
+        }
+        return;
       case 'approval':
         if (live.closing) return;
+        if (!live.approvals.has(data.approvalId)) this.notifySound('attention');
         live.approvals.set(data.approvalId, { approvalId: data.approvalId, title: data.title, detail: data.detail,
           ...(data.titleI18n ? { titleI18n: data.titleI18n } : {}), ...(data.detailI18n ? { detailI18n: data.detailI18n } : {}) });
         live.state = 'waiting-approval';
@@ -1356,11 +1464,14 @@ class Manager {
         live.browser?.close(); live.browser = null;
         live.session = null;
         this.closeTools(chat.id, agent.id, live);
-        if (live.turn) this.record(chat.id, agent.id, 'turn-completed', { turnId: live.turn, turnKey: live.turnKey, runId: live.runId, outcome: 'failed',
-          ...(agent.provider === 'opencode' && data.fragment?.turnId === live.turn &&
-            { incomplete:true, measurement:data.fragment.measurement }),
-          error: 'the provider process ended', errorI18n: describedText('the provider process ended', 'errors.agent.providerEnded').i18n });
-        live.turn = null; live.turnKey = null; live.approvals.clear(); this.taskInputs.discard(live);
+        if (live.turn) {
+          this.record(chat.id, agent.id, 'turn-completed', { turnId: live.turn, turnKey: live.turnKey, runId: live.runId, outcome: 'failed',
+            ...(agent.provider === 'opencode' && data.fragment?.turnId === live.turn &&
+              { incomplete:true, measurement:data.fragment.measurement }),
+            error: 'the provider process ended', errorI18n: describedText('the provider process ended', 'errors.agent.providerEnded').i18n });
+          if (!live.closing && !lateStop) this.notifySound('finished');
+        }
+        live.turn = null; live.turnKey = null; live.approvals.clear(); this.clearQuestions(live); this.taskInputs.discard(live);
         if (live.closing) { live.state = 'stopped'; this.record(chat.id, agent.id, 'session', { state: 'stopped' }); }
         else {
           live.state = 'failed';
@@ -2545,7 +2656,79 @@ class Manager {
   async interrupt(chatId, agentId) {
     const live = this.liveAgent(chatId, agentId);
     const session = live.session;
-    if (live.session === session && live.state !== 'idle') await session.interrupt();
+    if (live.session === session && live.state !== 'idle') {
+      // A failed interrupt does not mean the provider has withdrawn its request.
+      // The terminal event or explicit cancellation removes it.
+      const marker = live.interrupting = {session, turnKey:live.turnKey};
+      try { await session.interrupt(); }
+      finally { if (live.interrupting === marker) live.interrupting = null; }
+    }
+  }
+
+  // Only live, publishable notices. Restoring a bridge never scans history or sessions.
+  #questionNotices = new Map();
+
+  pendingQuestionNotices() { return this.#questionNotices.values(); }
+
+  dropQuestion(live, request) {
+    if (live.questions.delete(request.id)) {
+      this.#questionNotices.delete(request.id);
+      this.events.emit('question-closed', request.id);
+    }
+  }
+
+  clearQuestions(live) {
+    for (const request of live.questions.values()) this.dropQuestion(live, request);
+  }
+
+  async answerQuestion(chatId, agentId, id, data, via) {
+    const live = this.liveAgent(chatId, agentId);
+    const request = live.questions.get(id);
+    const interrupting = live.interrupting?.session === live.session && live.interrupting?.turnKey === live.turnKey;
+    if (this.closing || !['starting','running'].includes(this.chatRuntime(chatId).state) || live.stopUnconfirmed || interrupting ||
+        !request || request.sending ||
+        request.turnKey !== live.turnKey || request.runId !== live.runId)
+      failAs('conflict', 'question closed', 'errors.question.closed');
+    const answers = questionAnswers(request.fields, data);
+    if (answers === undefined) failAs('invalid', 'invalid answers', 'errors.question.invalid');
+    this.health(chatId).require();
+    // Claim the request synchronously. A native "resolved" event may precede the HTTP reply.
+    request.sending = true;
+    try {
+      const sent = request.reply(answers);
+      if (sent) await sent;
+    } catch (error) {
+      if (request.releaseAfterFailure) request.release?.();
+      else if (error?.questionPending || error?.questionUnknown) {
+        request.sending = false;
+        // A retry can fail while checking the previous attempt, before sending anything.
+        if (!error.questionProbe && !request.fields.some(field => field.secret))
+          request.unconfirmed = error.questionUnknown ? {answers, via} : null;
+        if (request.closedByProvider && request.unconfirmed)
+          this.recordQuestion(chatId, agentId, request, request.unconfirmed, true);
+      }
+      else {
+        this.dropQuestion(live, request);
+        if (error?.previousQuestionClosed && request.unconfirmed)
+          this.recordQuestion(chatId, agentId, request, request.unconfirmed, true);
+      }
+      this.changed(chatId);
+      failAs('conflict', 'question delivery unconfirmed', 'errors.question.unconfirmed');
+    }
+    this.dropQuestion(live, request);
+    this.recordQuestion(chatId, agentId, request, {answers, via});
+    this.changed(chatId);
+  }
+
+  recordQuestion(chatId, agentId, request, {answers, via}, uncertain = false) {
+    if (request.fields.some(field => field.secret)) return;
+    const text = request.fields.map((q,i) => q.prompt + (answers ? '\n' + answers[i].join(', ') : '')).join('\n\n');
+    // Logs keep both the fallback text and localized parameters. Bound both copies.
+    const detail = text.length > 8192 ? text.slice(0,8191).replace(/[\uD800-\uDBFF]$/, '') + '…' : text;
+    const key = uncertain ? 'ui.question.closedUnconfirmed' : answers ? 'ui.question.answered' : 'ui.question.skipped';
+    this.record(chatId, agentId, 'notice', { level: uncertain ? 'warning' : 'info',
+      code: uncertain ? 'question-unconfirmed' : 'question-result', ...(via === 'telegram' && {via}),
+      runId: request.runId, turnKey: request.turnKey, ...programText(key, { detail }) });
   }
 
   resolveApproval(chatId, agentId, approvalId, { decision } = {}) {
@@ -2575,11 +2758,12 @@ class Manager {
 
   stopUnconfirmed(id, agentId, live) {
     if (live.stopUnconfirmed) return;
+    this.setThinking(id, agentId, live, false);
     live.session?.stopInput?.();
     live.closing = true;
     live.stopUnconfirmed = true;
     live.state = 'stopping';
-    live.approvals.clear();
+    live.approvals.clear(); this.clearQuestions(live);
     const reason = programText('errors.agent.stopUnconfirmed');
     live.error = reason.text;
     live.errorI18n = reason.i18n;
@@ -2588,7 +2772,9 @@ class Manager {
   }
 
   async closeSession(id, agentId, live, session) {
+    this.setThinking(id, agentId, live, false);
     live.browser?.close(); live.browser = null;
+    this.clearQuestions(live);
     try { await session.close(); }
     catch {
       // A shared server can outlive a failed interrupt. Keep the very same
@@ -2624,6 +2810,7 @@ class Manager {
     await Promise.all(chat.agents.map(async agent => {
       const live = this.agentRuntime(id, agent.id);
       live.closing = true;
+      this.setThinking(id, agent.id, live, false);
       const session = live.session;
       session?.stopInput?.();
       this.cancelModelSettings(live);
@@ -2648,7 +2835,7 @@ class Manager {
       live.registration = null;
       if (run && !this.health(id).fault) await runtime.link?.leave(agent.id,run);
       Object.assign(live, { state: 'stopped', error: null, errorI18n: null, turn: null, closing: false, recheck: false });
-      live.approvals.clear();
+      live.approvals.clear(); this.clearQuestions(live);
     }));
     if ([...runtime.agents.values()].some(live => live.stopUnconfirmed)) {
       this.changed(id);

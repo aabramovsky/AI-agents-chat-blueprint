@@ -58,9 +58,49 @@ test('language switch: English window without Russian labels; draft, attachments
  for(let n=0;n<40;n++){events.push({chatId:'c1',agentId:'lead',seq:++seq,type:'input',data:{text:'Привет, команда'}});events.push({chatId:'c1',agentId:'lead',seq:++seq,type:'text',data:{itemId:'m'+n,done:true,text:'Ответ модели на русском'}});}
  events.push({chatId:'c1',agentId:'lead',seq:++seq,type:'notice',data:{level:'info',text:'Ход прерван',i18n:{key:'ui.transcript.turnInterrupted',params:{}}}});
  events.push({chatId:'c1',agentId:'lead',seq:++seq,type:'notice',data:{level:'info',text:'Старое уведомление'}});
+ // A launch key must not be redeemed until the browser grants the shared login lock.
+ const exchanges=[];
+ api=async(path,method,body)=>{exchanges.push([path,method,body.key]);return {attachmentKey:'window'};};
+ let failure;
+ try {await exchangeWindowKey('unused',{});} catch(error){failure=error.message;}
+ check(failure===t('ui.boot.webLocks')&&!exchanges.length,'no unlocked login when Web Locks is missing');
+ let grant;
+ const login=exchangeWindowKey('single-use',{request(name,run){return new Promise(resolve=>{grant=()=>resolve(run());});}});
+ check(grant&&!exchanges.length,'the exchange waits for the login lock');
+ grant();
+ check((await login).attachmentKey==='window'&&JSON.stringify(exchanges)===JSON.stringify([['/api/auth','POST','single-use']]),'one exchange after the lock is granted');
+
+ let released=false;
+ const stalled={request:async(name,run)=>{try{return await run();}finally{released=true;}}};
+ api=(path,method,body,{signal})=>new Promise((resolve,reject)=>signal.addEventListener('abort',()=>reject(Error('timeout'))));
+ try {await exchangeWindowKey('slow',stalled,15);} catch(error){failure=error.message;}
+ check(released&&failure===t('ui.boot.loginIncomplete'),'slow sign-in aborts and releases the lock');
+ api=async()=>({error:'truncated'});
+ try {await exchangeWindowKey('partial',stalled);failure=null;} catch(error){failure=error.message;}
+ check(failure===t('ui.boot.loginIncomplete'),'partial response cannot replace the attachment key');
+ // Fail before redeeming the key. Keep the real Retry button but supply a delayed login
+ // because the about:blank test page cannot store a session.
+ const originalFetch=window.fetch, originalBoot=boot;
+ window.fetch=async()=>{throw new Error('offline');};
+ await boot();
+ const retryLogin=document.querySelector('#main .error-state button');
+ retryLogin.click();
+ await sleep(0);
+ const nextRetry=document.querySelector('#main .error-state button');
+ check(nextRetry!==retryLogin&&!nextRetry.disabled,'a failed retry gets a new enabled button');
+ window.fetch=originalFetch;
+ let finishLogin,attempts=0,retrying;
+ api=()=>new Promise(resolve=>{attempts++;finishLogin=()=>resolve({attachmentKey:'ready'});});
+ boot=()=>{retrying=exchangeWindowKey('single-use',stalled);};
+ nextRetry.click();nextRetry.click();
+ check(nextRetry.disabled&&attempts===1,'double retry redeems the window key only once');
+ finishLogin();
+ check((await retrying).attachmentKey==='ready','retry keeps the successful exchange');
+ boot=originalBoot;
  const requests=[],saved=[];let failLanguage=false,delivery=null;
  const teamPaths=['/api/chats','/api/chats/c2','/api/chats/c2/agents','/api/chats/cc'];
  api=async(path,method,body)=>{requests.push({path,method,body});
+  if(path.endsWith('/question')){delete currentAgent().questions;return {ok:true};}
   if(path==='/api/settings/language'){await sleep(30);if(failLanguage)throw new Error('disk is read-only');state.language=body.language;return {language:state.language};}
   if(path==='/api/command'&&body.operation==='machine.status')return JSON.parse(JSON.stringify(machineStatus));
   if(path==='/api/chats/cc/delivery'&&method==='GET'&&delivery)return JSON.parse(JSON.stringify(delivery));
@@ -72,6 +112,25 @@ test('language switch: English window without Russian labels; draft, attachments
  selectedProject='p1';selectedChat='c1';selectedAgent='lead';connected=true;localizeChrome();renderSidebar();renderMain();
  check(switchButton('ru').getAttribute('aria-pressed')==='true'&&switchButton('en').getAttribute('aria-pressed')==='false','Russian is marked as the current language');
  check(switchButton('ru').closest('.sidebar-bottom'),'the switch is at the bottom of the sidebar');
+ {
+ const interactive={id:'sample',fields:[
+  {header:'One',prompt:'Color?',options:[{label:'Blue',description:'Ocean'},{label:'Red'}],other:true},
+  {header:'More',prompt:'Extras?',options:[{label:'A'},{label:'B'}],multiple:true,other:true}]};
+ currentAgent().questions=[interactive];renderSidebar();renderMain();
+ check(document.querySelectorAll('.question-badge').length>=2,'pending badges on chat and agent');
+ const card=document.querySelector('.question-card'),other=card.querySelector('.question-other');
+ card.querySelector('input[type=radio]').click();
+ other.value='custom';other.dispatchEvent(new Event('input'));other.focus();
+ card.querySelectorAll('input[type=checkbox]').forEach(input=>input.click());
+ renderTranscript();renderMain();
+ check(card.isConnected&&document.activeElement===other&&other.value==='custom','question draft and focus survive refresh');
+ card.querySelector('button.primary').click();await sleep(220);
+ check(card.querySelector('button.primary').disabled,'answered form stays disabled');
+ const reply=requests.pop();
+ check(reply.path==='/api/chats/c1/agents/lead/question'&&reply.body.id==='sample'&&reply.body.answers[0].text==='custom'
+   &&!reply.body.answers[0].choices.length&&reply.body.answers[1].choices.join()==='0,1'&&!card.isConnected,'only selected answers go to the question route');
+ questions.prune(state.chats);
+ }
  const input=document.querySelector('#message-input');input.value='черновик остаётся';drafts.set('c1/lead','черновик остаётся');input.setSelectionRange(3,8);
  attachmentDrafts.drafts.set('c1/lead',[{file:{id:'f1',name:'заметки.txt',size:1500,mode:'copy'}}]);renderMain();
  const log=document.querySelector('#transcript');check(log.scrollHeight>log.clientHeight+200,'the transcript scrolls');
@@ -248,7 +307,8 @@ test('language switch: English window without Russian labels; draft, attachments
  let shownCard=card();check(shownCard.text.endsWith(' · Control agent')&&shownCard.avatar==='CO','the project card names the control agent in English: '+ascii(shownCard));
  found=leftovers(document.body);check(found.length===0,'no Russian labels on the service group page with its control agent: '+ascii(found.slice(0,8)));
  // The delivery window reads the roster of the shared chat, which holds the stored name; refreshes keep the window name.
- const box=()=>document.querySelector('.delivery-dialog');
+ // A closed dialog can remain in the DOM until its queued close event.
+ const box=()=>document.querySelector('.delivery-dialog[open]');
  const deliveryNames=async count=>{for(let n=0;n<300&&(box()?.querySelectorAll('.delivery-message').length??0)<count;n++)await sleep(10);
   return {from:[...box().querySelectorAll('.delivery-message-heading strong')].map(n=>n.textContent),to:[...box().querySelectorAll('.delivery-recipient')].map(n=>n.textContent.split(' · ')[0])};};
  delivery={participants:[{id:'controller',name:'Управляющий агент'},{id:'guest-1',name:'Внешний гость'}],total:1,
@@ -321,7 +381,7 @@ test('language switch: English window without Russian labels; draft, attachments
    task:i||unavailable?undefined:{id:'qa',title:'QA',mixed:true,extra:1}}));
   return {turns:4,measured:4,taskRevision:unavailable?null:0,input:1200,cached:125,output:400,rows:filtered?rows.slice(1):rows};
  };
- openTokenUsage(cc,cc.agents[0]);await sleep(10);
+ showController();openTokenUsage(cc,cc.agents[0]);await sleep(10);
  const stats=document.querySelector('.token-dialog');
  check(stats.querySelector('.task-badge').textContent==='QA · Mixed · +1'&&stats.textContent.includes('Unassigned')&&stats.textContent.includes('Add to task'),'task badge, filter and action use English');
  check(stats.querySelector('.token-summary > :nth-child(3)').textContent==='Cache share10.4%','cache share uses total cached divided by total input');
@@ -355,6 +415,13 @@ test('language switch: English window without Russian labels; draft, attachments
  free.cells[0].dispatchEvent(new MouseEvent('click',{bubbles:true,ctrlKey:true,shiftKey:true}));
  await sleep(160);
  check(here(free)&&!marked().some(Boolean)&&!otherReads.length&&usageReads.length===1,'hover and modified row clicks never request a selection');
+ const newer=stats.querySelector('.selection-new');
+ const priorUsage=currentAgent().tokenUsage;
+ currentAgent().tokenUsage={turns:5};tokenRefresh();
+ check(!newer.hidden&&here(free)&&usageReads.length===1,'highlighted turn announces newer history without refetching');
+ currentAgent().tokenUsage=priorUsage;
+ tasksChanged(cc.id,1);tasksChanged(cc.id,2);
+ check(here(free)&&usageReads.length===1,'task updates preserve a highlighted row without reloading');
  const checkbox=row=>row.querySelector('input');
  checkbox(linked).click();checkbox(last).click();
  free.cells[1].click();
@@ -374,26 +441,92 @@ test('language switch: English window without Russian labels; draft, attachments
  check(stats.querySelectorAll('tbody tr').length===3,'unassigned filter is active');
  stats.querySelector('tbody input').click();
  unavailable=true;tasksChanged(cc.id);await sleep(10);
+ check(!newer.hidden&&usageReads.length===2,'task changes preserve the filtered checkbox');
+ newer.click();await sleep(10);
  check(same(usageReads,[false,true,true,false]),'reconnect retries a failed filter once without filtering');
  check(!filter.checked&&filter.disabled&&stats.querySelector('.token-note').textContent.includes(t('errors.tasks.storage')),'unavailable task data disables the filter and explains why');
  check(stats.querySelectorAll('tbody tr').length===4&&stats.querySelector('tbody tr:nth-child(2) input').checked,'ordinary statistics restore the selected turn by key');
  unavailable=false;tasksChanged(cc.id);await sleep(10);
+ newer.click();await sleep(10);
  check(!filter.disabled,'a later successful read re-enables the filter');
  const ordinaryApi=api;
+ const beforeRefresh=stats.querySelector('tr[aria-current=true]');
+ check(beforeRefresh?.rowIndex===2,'refresh restores the highlighted turn by key');
+ beforeRefresh.querySelector('input').click();
+ const scroller=stats.querySelector('.token-list');
+ scroller.style.maxHeight='68px';scroller.scrollTop=30;
+ const savedTop=scroller.scrollTop;
+ check(savedTop>0&&!marked().some(Boolean),'highlight without any checkbox in a scrolled list');
+ let releaseRead,readCount=0;
+ api=path=>new Promise(resolve=>{readCount++;releaseRead=async()=>resolve(await ordinaryApi(path));});
+ newer.click();tasksChanged(cc.id,3);tasksChanged(cc.id,4);tokenRefresh();
+ check(readCount===1&&here(beforeRefresh),'in-flight refresh preserves visible rows and avoids duplicate reads');
+ await releaseRead();await sleep(20);
+ check(!newer.hidden&&stats.querySelector('tr[aria-current=true]')?.rowIndex===2&&scroller.scrollTop===savedTop,'old response preserves scroll and announces the newer revision');
+ api=async()=>{throw Error('offline');};
+ newer.click();await sleep(20);
+ check(stats.querySelector('tr[aria-current=true]')?.rowIndex===2&&!newer.hidden,'a failed refresh keeps the active turn');
  let rejectOld;
  api=()=>new Promise((resolve,reject)=>{rejectOld=reject;});
  filter.click();
  api=ordinaryApi;tasksChanged(cc.id);await sleep(10);
  rejectOld(Error('late error'));await sleep(10);
  check(filter.checked&&stats.querySelectorAll('tbody tr').length===3,'an obsolete failure does not clear the recovered filter');
+ const includeAll=stats.querySelector('.token-tools label:first-of-type input');
+ const earlier=stats.querySelector('.dialog-footer button');
+ const pages=[];
+ api=async path=>{
+   const q=new URL(path,'http://localhost').searchParams;
+   const scope=q.get('scope'),unassigned=q.has('unassigned'),cursor=q.get('before');
+   pages.push([scope,unassigned,cursor]);
+   if(scope==='all'||!unassigned)throw Error('offline');
+   const data=await ordinaryApi(path);
+   return {...data,rows:cursor?data.rows.slice(1):data.rows.slice(0,1),before:cursor?null:'page-two'};
+ };
+ newer.click();await sleep(15);
+ check(!earlier.hidden&&stats.querySelectorAll('tbody tr').length===1,'first filtered page has a continuation');
+ for(const control of [includeAll,filter]){
+   control.click();await sleep(15);
+   check(!includeAll.checked&&filter.checked&&!earlier.disabled,'failed filter restores the visible scope and enables continuation');
+ }
+ earlier.click();await sleep(15);
+ check(same(pages,[['measured',true,null],['all',true,null],['measured',false,null],['measured',true,'page-two']])&&
+   same([...stats.querySelectorAll('tbody tr')].map(tr=>tr.cells[0].textContent),['3','2','1']),
+   'continuation after filter errors uses the cursor with the displayed filters and adds unique rows');
+ const firstClosed=new Promise(resolve=>stats.addEventListener('close',resolve,{once:true}));
  stats.close();
+ api=ordinaryApi;
+ openTokenUsage(cc,cc.agents[0]);await firstClosed;
+ check(typeof tokenRefresh==='function','late close cannot detach refresh from the new token window');
+ const idleUsage=document.querySelector('.token-dialog[open]');
+ const retryUsage=idleUsage.querySelector('.selection-new');
+ let failedReads=0;
+ api=async()=>{failedReads++;throw Error('offline');};
+ currentAgent().tokenUsage={turns:5};
+ for(let i=0;i<5;i++){tokenRefresh();await sleep(0);}
+ check(failedReads===1&&!retryUsage.hidden&&idleUsage.querySelectorAll('tbody tr').length===4,
+   'one failed refresh for five identical idle states, got '+failedReads);
+ tasksChanged(cc.id,3);await sleep(0);
+ tasksChanged(cc.id,3);tokenRefresh();await sleep(0);
+ check(failedReads===2,'a newer revision allows exactly one new attempt');
+ currentAgent().tokenUsage={turns:6};tokenRefresh();await sleep(0);
+ tokenRefresh();await sleep(0);
+ check(failedReads===3,'a new turn allows exactly one new attempt');
+ tasksChanged(cc.id);await sleep(0);
+ check(failedReads===4,'reconnect can retry the same revision');
+ api=async path=>({...await ordinaryApi(path),taskRevision:3,turns:6});
+ retryUsage.click();await sleep(10);
+ check(retryUsage.hidden&&idleUsage.querySelectorAll('tbody tr').length===4,'manual refresh recovers after a failed automatic read');
+ currentAgent().tokenUsage=priorUsage;
+ idleUsage.close();await sleep(10);
  // A task revision can arrive before the very GET that triggered it returns.
  const taskCalls=[];
  const entry={id:'qa',title:'QA',parent:'top',decision:'unrated',created:'2026-12-19T12:00:00Z'};
  const totals={selected:0,measured:0,outcomes:{},costs:[]};
  const page={revision:2,task:entry,titles:{top:'Parent task'},rows:[],summary:totals,own:totals,groups:[]};
- let releaseFirst;
+ let releaseFirst,nextTaskApi;
  api=async path=>{
+   if(nextTaskApi)return nextTaskApi(path);
    const q=new URL(path,'http://localhost').searchParams;
    if(q.has('taskId')&&q.get('card')!=='1')throw Error('missing card metadata');
    taskCalls.push(q.get('taskId'));
@@ -404,18 +537,64 @@ test('language switch: English window without Russian labels; draft, attachments
      {...entry,summary:totals},{id:'top',title:'Parent task',parent:null,summary:totals,decision:'unrated'}]};
  };
  const cardWindow=openTasks(cc,{initial:'qa'});
- tasksChanged(cc.id,2);await sleep(30);
+ for(let i=0;i<5;i++)tasksChanged(cc.id,2);
+ check(taskCalls.length===2,'one reload for five pending notifications of the same revision, total reads '+taskCalls.length);
+ await sleep(30);
  releaseFirst({...page,revision:1,task:{...entry,title:'Outdated'}});await sleep(30);
  check(same(taskCalls,['qa','qa'])&&cardWindow.querySelector('h2').textContent==='QA · qa'&&
    cardWindow.textContent.includes('Parent task · top'),'a refresh during direct open preserves the ID without listing tasks');
  const cardButton=label=>[...cardWindow.querySelectorAll('button')].find(b=>b.textContent===label);
+ cardButton('Requirements changed').click();await sleep(20);
+ const oneField=cardWindow.ownerDocument.querySelector('.task-short[open]');
+ check(taskCalls.length===2&&oneField.querySelector('input'),'a note needs no task directory');
+ oneField.close();await sleep(20);
  cardButton('Edit task').click();await sleep(30);
- const editWindow=document.querySelector('.task-short');
+ const editWindow=document.querySelector('.task-short[open]');
  check(same(taskCalls,['qa','qa',null])&&editWindow.querySelector('select').value==='top',
    'edit obtains the complete directory for the displayed revision on demand');
  editWindow.close();await sleep(10);
  cardButton('All tasks').click();await sleep(30);
  check(taskCalls.length===3&&cardWindow.querySelectorAll('.task-name').length===2,'back uses the already loaded directory');
+ let rejectCard,removed=false,conflicts=0,cardRevision=3;
+ const navigation=[];
+ nextTaskApi=async path=>{
+   const q=new URL(path,'http://localhost').searchParams;
+   navigation.push(q.get('taskId'));
+   if(!q.has('taskId')){
+     const directory=[{...entry,summary:totals},{id:'top',title:'Parent task',parent:null,summary:totals,decision:'unrated'}];
+     const offset=Number(q.get('offset'));
+     return {revision:removed?5:cardRevision,summary:totals,unassigned:totals,rows:removed?[]:directory.slice(offset,offset+1),
+       next:removed||offset?null:1};
+   }
+   if(conflicts>0){conflicts--;throw Object.assign(Error('task revision changed'),{code:'conflict'});}
+   if(removed)throw Object.assign(Error('deleted'),{code:'conflict'});
+   if(!rejectCard)return new Promise((_,reject)=>{rejectCard=reject;});
+   if(q.has('revision')&&Number(q.get('revision'))!==cardRevision)throw Error('stale revision');
+   return {...page,revision:cardRevision};
+ };
+ const openQa=()=>[...cardWindow.querySelectorAll('.task-name')].find(n=>n.textContent.includes('QA')).click();
+ openQa();tasksChanged(cc.id,3);tasksChanged(cc.id,3);await sleep(20);
+ check(same(navigation,['qa','qa']),'duplicate revision preserves the in-flight card read');
+ rejectCard(Object.assign(Error('stale selection'),{code:'conflict'}));await sleep(10);
+ check(cardWindow.querySelector('h2').textContent==='QA · qa','task notification retains an in-flight navigation from the list');
+ cardButton('All tasks').click();await sleep(20);
+ cardWindow.querySelector('.task-node input').click();
+ tasksChanged(cc.id,4);openQa();await sleep(10);
+ cardButton('All tasks').click();await sleep(20);
+ check(cardWindow.querySelector('.task-node input').checked,'opening a direct card does not forget list grouping');
+ navigation.length=0;conflicts=1;cardRevision=4;
+ openQa();await sleep(25);
+ check(cardWindow.querySelector('h2').textContent==='QA · qa'&&same(navigation,['qa','qa']),
+   'a stale catalog revision triggers one direct card read without either directory page');
+ navigation.length=0;conflicts=2;
+ cardButton('Refresh').click();await sleep(25);
+ check(cardWindow.querySelector('h2').textContent==='QA · qa'&&cardWindow.textContent.includes('task revision changed')&&
+   same(navigation,['qa',null,null,'qa']),'a repeated conflict checks both directory pages and reports the failure without looping');
+ cardButton('All tasks').click();await sleep(20);
+ check(cardWindow.querySelector('.task-node input').checked,'verified navigation still retains the grouping');
+ openQa();await sleep(10);removed=true;
+ cardButton('Refresh').click();await sleep(20);
+ check(!cardWindow.textContent.includes('QA · qa')&&!cardWindow.querySelector('.task-name'),'refresh of a deleted task returns to the list');
  cardWindow.close();
  }catch(error){out.error=String(error.stack);}
  window.__result=JSON.stringify(out);document.title='done';

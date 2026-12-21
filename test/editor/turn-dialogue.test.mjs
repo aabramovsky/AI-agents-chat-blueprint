@@ -380,6 +380,48 @@ async function openCodeStream(t) {
   return { session, live, journal, json, turn, send, evt, step, manager, chat };
 }
 
+for (const close of ['form.replied', 'form.cancelled']) {
+  test('dialogue: OpenCode ' + close + ' after a gap preserves only the matching attempt', async t => {
+    const { session, live, journal, send, evt, manager, chat } = await openCodeStream(t);
+    const calls = [];
+    session.lifecycle = new AbortController();
+    session.endpoint = '/api/session/' + session.id;
+    session.request = async (method, url) => {
+      calls.push([method, url.split('?')[0]]);
+      if (method !== 'DELETE') throw new Error('offline');
+    };
+    send('prompt');
+    evt(1, 'execution.started');
+    const { turnKey, runId } = live;
+    const form = (seq, type, id, sessionID = session.id) => {
+      const data = { id, sessionID };
+      session.onEvent({ type, durable: { seq, aggregateID: session.id },
+        data: type === 'form.created' ? { form: { ...data, metadata: { kind: 'question' },
+          fields: [{ key: 'q0', type: 'string', description: 'Choice?', custom: true }] } } : data });
+    };
+    form(2, 'form.created', 'frm_first');
+    form(3, 'form.created', 'frm_other');
+    const [first, other] = live.questions.keys();
+    const answer = { answers: [{ text: 'original answer' }] };
+    await assert.rejects(manager.answerQuestion(chat.id, 'a', first, answer), { code: 'conflict' });
+    form(5, close, 'frm_first', 'ses_foreign');
+    assert.equal(live.questions.size, 2);
+    form(5, close, 'frm_first');
+    form(5, close, 'frm_first');
+    const warnings = journal.events.filter(e => e.data.code === 'question-unconfirmed');
+    assert.equal(warnings.length, 1);
+    assert.match(warnings[0].data.text, /original answer/);
+    assert.deepEqual([warnings[0].data.level, warnings[0].data.turnKey, warnings[0].data.runId],
+      ['warning', turnKey, runId]);
+    assert.notEqual(live.turnKey, turnKey);
+    assert.equal(live.questions.size, 0);
+    await assert.rejects(manager.answerQuestion(chat.id, 'a', other, answer), { code: 'conflict' });
+    const base = session.endpoint + '/form/';
+    assert.deepEqual(calls, [['POST', base + 'frm_first/reply'], ['GET', base + 'frm_first'], ['DELETE', base + 'frm_other']]);
+    evt(6, 'execution.succeeded');
+  });
+}
+
 test('dialogue: missing OpenCode start after A saves only the observed suffix of B and drains C once', async t => {
   const { session, live, journal, json, turn, send, evt, step, manager, chat } = await openCodeStream(t);
   const a = send('prompt-A');

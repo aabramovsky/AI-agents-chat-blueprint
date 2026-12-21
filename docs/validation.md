@@ -1,5 +1,19 @@
 # Validation and supported environments
 
+## 0.15.3
+
+[ZIP checksum](releases/0.15.3/artifact.json) · [Upgrade notes](releases/0.15.3/README.md)
+
+An isolated Windows x64 installation upgraded from 0.15.2 to 0.15.3.
+The Editor kept the same data root ID and all 256 installed files matched
+the new manifest. Firefox preparation produced the signed Browser Control
+0.5.0 package with the expected extension ID, without changing the registry.
+
+With synthetic projects, Codex CLI 0.177.1 displayed the assigned name in
+its resume list. Claude Code 2.1.353 kept the name across a restart but
+omitted the programmatic session from its picker. OpenCode 2.5.1 returned
+the assigned title before and after resuming the same session.
+
 ## 0.15.2
 
 [ZIP checksum](releases/0.15.2/artifact.json) · [Firefox setup](browser.md)

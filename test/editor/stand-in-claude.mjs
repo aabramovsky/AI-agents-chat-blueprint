@@ -54,6 +54,14 @@ async function turn({ text, uuid }) {
     busy = false;
     return;
   }
+  if (text === 'interactive') {
+    const request_id='ask-'+uuid;
+    const questions=[{question:'Colors?',header:'Palette',multiSelect:true,
+      options:[{label:'Red',description:'First'},{label:'Blue',description:'Second'}]}];
+    out({type:'control_request',request_id,request:{subtype:'can_use_tool',tool_name:'AskUserQuestion',input:{questions}}});
+    const answer=await new Promise(resolve=>{approval={request_id,resolve};});
+    steered.push(answer.updatedInput?.answers?.['Colors?']??answer.behavior);
+  }
   if (text.includes('use-tool')) {
     const message = `msg_${++count}`, id = `toolu_${count}`, input = { file_path: 'note.txt', content: 'x' };
     out({ type: 'stream_event', parent_tool_use_id: null, event: { type: 'message_start', message: { id: message } } });

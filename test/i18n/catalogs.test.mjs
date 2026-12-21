@@ -122,7 +122,7 @@ const MIGRATED_SERVER = ['src/editor/layout.mjs', 'src/editor/manager.mjs', 'src
 
 test('migrated window sources hold no Russian outside the catalogs; static markup defaults match Russian', () => {
   for (const file of ['src/editor/ui/app.js', 'src/editor/ui/desktop.js', 'src/editor/ui/attachments.js', 'src/editor/ui/i18n.js',
-    'src/editor/ui/links.js', 'src/editor/ui/sidebar.js', 'src/editor/ui/composer-resize.js', 'src/editor/ui/tool-rail.js',
+    'src/editor/ui/links.js', 'src/editor/ui/sidebar.js', 'src/editor/ui/questions.js', 'src/editor/ui/composer-resize.js', 'src/editor/ui/tool-rail.js',
     'src/editor/ui/limits.js', 'src/editor/ui/style.css', 'src/editor/native/desktop.mjs'])
     assert.deepEqual(unexplainedRussian(file), [], 'Russian outside the catalogs');
   // The server fills marked texts before sign-in; the Russian defaults are what a page without the server shows.

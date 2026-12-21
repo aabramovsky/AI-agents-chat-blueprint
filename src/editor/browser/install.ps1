@@ -1,7 +1,8 @@
 [CmdletBinding()]
 param(
     [Parameter(Mandatory=$true)][string]$Root,
-    [Parameter(Mandatory=$true)][string]$Browsers,
+    [Parameter(Mandatory=$true)][AllowEmptyString()][string]$Browsers,
+    [switch]$IncludeInstalled,
     [string]$BrowserBundle,
     [hashtable]$Results = @{}
 )
@@ -9,17 +10,36 @@ $ErrorActionPreference = 'Stop'
 if ($env:OS -ne 'Windows_NT' -or -not [Environment]::Is64BitProcess) { throw 'Use 64-bit PowerShell on Windows.' }
 . (Join-Path $PSScriptRoot '../opencode/installation.ps1')
 $install = Get-OpenCodeInstallation $Root
-$choices = @($Browsers.ToLowerInvariant().Split(',') | ForEach-Object { $_.Trim() })
+$choices = @()
+if ($Browsers) { $choices = @($Browsers.ToLowerInvariant().Split(',') | ForEach-Object { $_.Trim() }) }
+elseif (-not $IncludeInstalled) { throw 'Choose at least one browser.' }
 foreach ($choice in $choices) {
     if ($choice -notin @('chrome','edge','opera','firefox','foundry')) { throw 'Choose chrome, edge, opera, firefox or foundry.' }
 }
+$requested = $choices
 $node = Join-Path $install.Application $install.Selection.node
 $live = Join-Path $install.Application $install.Selection.app
 $prepare = Join-Path $live 'src/editor/browser/prepare.mjs'
 if (-not (Test-Path -LiteralPath $prepare)) { throw 'Update Agents Chat to a release with browser support first.' }
 $previousTemp = $env:TEMP
 $previousTmp = $env:TMP
+$lock = $null
 try {
+    $base = Join-Path $install.Application '.local/browser-control'
+    Assert-OpenCodeDirectory $base -Create
+    $lock = [IO.File]::Open((Join-Path $base 'install.lock'), 'OpenOrCreate', 'ReadWrite', 'None')
+    $config = Join-Path $base 'config.json'
+    if ($IncludeInstalled -and (Test-Path -LiteralPath $config)) {
+        $file = Get-Item -LiteralPath $config -Force
+        if ($file.PSIsContainer -or ($file.Attributes -band [IO.FileAttributes]::ReparsePoint)) { throw 'Unexpected browser configuration path.' }
+        try { $savedControl = Get-Content -LiteralPath $config -Raw -Encoding UTF8 | ConvertFrom-Json }
+        catch { throw 'Cannot read browser configuration.' }
+        if ($savedControl.rootId -cne $install.Selection.editorRootId) { throw 'Wrong browser installation.' }
+        foreach ($browser in @('chrome','edge','opera','firefox')) {
+            if ($savedControl.choices -ccontains $browser) { $choices += $browser }
+        }
+    }
+    if (-not $choices.Count) { return }
     $stage = Join-Path $install.Application '.local/install-temp'
     Assert-OpenCodeDirectory $stage -Create
     $env:TEMP=$stage
@@ -43,7 +63,8 @@ try {
     foreach ($choice in ($choices | Select-Object -Unique)) {
         try {
             if ($choice -eq 'foundry') { Install-DedicatedBrowser }
-            & $node $prepare $install.Application $install.Selection.editorRootId $choice
+            $mode = if ($requested -contains $choice) { 'install' } else { 'refresh' }
+            & $node $prepare $install.Application $install.Selection.editorRootId $choice $mode
             if ($LASTEXITCODE -ne 0) { throw 'Browser control setup failed.' }
             $Results[$choice] = 'prepared'
         } catch {
@@ -63,6 +84,7 @@ try {
         throw "Retry the remaining components after fixing the issue. $retry"
     }
 } finally {
+    if ($lock) { $lock.Dispose() }
     $env:TEMP=$previousTemp
     $env:TMP=$previousTmp
 }

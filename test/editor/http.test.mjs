@@ -2,9 +2,11 @@ import test from "node:test";
 import assert from "node:assert/strict";
 import { EventEmitter } from "node:events";
 import { request as httpRequest } from "node:http";
-import { mkdtempSync, readFileSync, rmSync, mkdirSync, writeFileSync } from "node:fs";
+import { mkdtempSync, readFileSync, rmSync, mkdirSync, writeFileSync, symlinkSync, unlinkSync } from "node:fs";
 import { join } from "node:path";
 import { tmpdir } from "node:os";
+import { open } from "node:fs/promises";
+import { readRegularFile } from "../../src/editor/sounds.mjs";
 import { startServer, findHost } from "../../src/editor/server.mjs";
 import { describedError } from "../../src/editor/layout.mjs";
 import { AttachmentStore } from "../../src/editor/attachments.mjs";
@@ -22,6 +24,7 @@ async function setup(t, options = {}) {
   writeFileSync(join(home, 'chat-one', 'chat.json'), JSON.stringify({ id: 'chat-one' }));
   const manager = {
     events: new EventEmitter(),
+    thinkingAgents: () => [],
     calls: [],
     attachments: (chat, agent = null) => { if (chat !== 'chat-one') throw Object.assign(new Error('no chat'), { code: 'not-found' }); return new AttachmentStore(join(home, chat), agent, {
       chatId: chat, paths: { files: join(home, chat, 'attachments', 'files'), records: join(home, chat, 'attachments', 'records') },
@@ -217,6 +220,53 @@ test("HTTP: one-use window key, HttpOnly cookie, cross-origin and host boundary"
   );
 });
 
+test("HTTP: two launcher windows keep separate file keys in a shared profile", async t => {
+  const x = await setup(t);
+  const attachments = x.manager.attachments;
+  let stores = 0;
+  x.manager.attachments = (...args) => { stores++; return attachments(...args); };
+  const endpoint = '/api/chats/chat-one/attachments?agent=a';
+  const file = join(x.home, 'paste.png');
+  const png = Buffer.from('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+X7bEAAAAASUVORK5CYII=', 'base64');
+  writeFileSync(file, png);
+  async function open(cookie) {
+    const key = new URL(x.host.windowUrl()).hash.slice('#key='.length);
+    const res = await x.request('/api/auth', 'POST', {key}, cookie ? {cookie} : {});
+    assert.equal(res.status, 200);
+    return {cookie:res.headers.get('set-cookie').split(';')[0], attachmentKey:(await res.json()).attachmentKey};
+  }
+  async function check(cookie, attachmentKey, status) {
+    const headers = {cookie, ...(attachmentKey && {'x-attachment-key':attachmentKey})};
+    const before = stores;
+    const pasted = await x.request(endpoint, 'POST', {path:file}, headers);
+    assert.equal(pasted.status, status);
+    if (status !== 200) assert.equal(stores, before, 'refuse before opening attachment storage');
+    if (status === 200) assert.equal((await pasted.json()).attachment.mode, 'image');
+    const preview = await x.request('/api/links/image', 'POST',
+      {chatId:'chat-one', agentId:'a', target:'paste.png'}, headers);
+    assert.equal(preview.status, status);
+    if (status === 200) assert.deepEqual(Buffer.from(await preview.arrayBuffer()), png);
+  }
+  await check(x.cookie, x.attachmentKey, 200);
+  const second = await open(x.cookie);
+  assert.notEqual(second.attachmentKey, x.attachmentKey);
+  await check(second.cookie, x.attachmentKey, 200);
+  await check(second.cookie, second.attachmentKey, 200);
+  assert.equal(second.cookie, x.cookie);
+  await check(second.cookie, undefined, 403);
+  await check(second.cookie, second.attachmentKey.slice(0,-1), 403);
+  const tampered = second.attachmentKey.slice(0,-1) + (second.attachmentKey.endsWith('0') ? '1' : '0');
+  await check(second.cookie, tampered, 403);
+  const otherProfile = await open();
+  assert.notEqual(otherProfile.cookie, second.cookie);
+  await check(otherProfile.cookie, x.attachmentKey, 403);
+  await check(second.cookie, otherProfile.attachmentKey, 403);
+  const otherHost = await setup(t);
+  await check(otherHost.cookie, x.attachmentKey, 401);
+  await check(second.cookie, otherHost.attachmentKey, 403);
+  await check(otherHost.cookie + '; ' + second.cookie, x.attachmentKey, 200);
+});
+
 test("HTTP: Markdown images require a window key and a known chat member, return only raster bytes", async t => {
   const x = await setup(t), url = "/api/links/image";
   const file = { chatId: "chat-one", agentId: "a", target: "preview.gif" };
@@ -268,6 +318,18 @@ test("HTTP: links require local authentication, resolve against the chat, and re
   assert.equal(opened.length, 2);
   assert.equal((await x.request("/links.js")).status, 200);
   assert.equal((await x.request("/markdown.js")).status, 200);
+});
+
+test('HTTP: question answers use the authenticated participant endpoint, separate from approvals',async t=>{
+  const s=await setup(t);
+  s.manager.answerQuestion=(...args)=>s.manager.calls.push(args);
+  const route='/api/chats/chat-one/agents/b/question';
+  const answer={id:'asked',answers:[{choices:[1]}]};
+  assert.equal((await s.request(route,'POST',answer)).status,401);
+  assert.equal((await s.api(route,'POST',answer)).status,200);
+  assert.deepEqual(s.manager.calls,[['chat-one','b','asked',answer]]);
+  assert.equal((await s.request('/questions.js')).status,200);
+  assert.equal((await s.request('/questions.mjs')).status,200);
 });
 
 test("HTTP: permission switches are authenticated and target only the named participant", async t => {
@@ -382,8 +444,224 @@ async function readUntil(reader, condition) {
   return result;
 }
 
+test("HTTP: local sounds require a window key, supported format and bounded regular file", async t => {
+  const x = await setup(t);
+  const endpoint = '/api/settings/sounds', audio = endpoint + '/audio';
+  const path = join(x.home, 'мой звук.wav');
+  const bytes = [];
+  for (const name of ['finished', 'attention']) {
+    const response = await x.request('/sounds/' + name + '.wav');
+    assert.equal(response.headers.get('content-type'), 'audio/wav');
+    const sound = Buffer.from(await response.arrayBuffer());
+    assert.equal(sound.toString('ascii', 8, 12), 'WAVE');
+    assert.ok(sound.length > 1000 && sound.length < 48044);
+    bytes.push(sound);
+  }
+  assert.notDeepEqual(bytes[0], bytes[1]);
+  writeFileSync(path, bytes[0]);
+  const changes = { finished: { enabled: true, path } };
+  x.manager.configureSounds = input => x.manager.sounds = input;
+  assert.equal((await x.request(audio, 'POST', { path })).status, 401);
+  assert.equal((await x.request(audio, 'POST', { path }, { cookie: x.cookie })).status, 403);
+  assert.equal((await x.request(endpoint, 'PATCH', changes, { cookie: x.cookie })).status, 403);
+  assert.equal(x.manager.sounds, undefined);
+  assert.deepEqual((await (await x.api(endpoint, 'PATCH', changes)).json()).sounds, changes);
+  assert.deepEqual((await (await x.api('/api/state')).json()).sounds, changes);
+  const preview = await x.api(audio, 'POST', { path });
+  assert.deepEqual(Buffer.from(await preview.arrayBuffer()), bytes[0]);
+  assert.equal(preview.headers.get('cache-control'), 'no-store');
+  if (process.platform !== 'win32') {
+    const child = join(x.home, 'chat-one', 'nested');
+    mkdirSync(child);
+    symlinkSync(child, join(x.home, 'alias'));
+    writeFileSync(join(x.home, 'chat-one', 'actual.wav'), bytes[1]);
+    writeFileSync(join(x.home, 'actual.wav'), bytes[0]);
+    const nested = await x.api(audio, 'POST', { path: x.home + '/alias/../actual.wav' });
+    assert.deepEqual(Buffer.from(await nested.arrayBuffer()), bytes[1]);
+  }
+  if (process.platform === 'win32') {
+    const alias = join(x.home, 'alias');
+    symlinkSync(join(x.home, 'chat-one'), alias, 'junction');
+    try {
+      const redirected = join(alias, 'sound.wav');
+      writeFileSync(join(x.home, 'chat-one', 'sound.wav'), bytes[0]);
+      assert.equal((await x.api(audio, 'POST', { path: redirected })).status, 400);
+    } finally { unlinkSync(alias); }
+  }
+  writeFileSync(path + '.txt', bytes[0]);
+  for (const bad of [null, 'relative.wav', 'https://example.org/sound.mp3', '//server/share/name.wav',
+    path + '.txt', path + '.ogg', x.home]) {
+    assert.equal((await x.api(audio, 'POST', { path: bad })).status, 400);
+  }
+  for (const bad of ['not a real wave file', Buffer.concat([bytes[0], Buffer.alloc(2 * 1024 * 1024)])]) {
+    writeFileSync(path, bad);
+    assert.equal((await x.api(audio, 'POST', { path })).status, 400);
+  }
+});
+
+test("HTTP: closing a sound response cancels just its own reader", { timeout: 10000 }, async t => {
+  const first = Promise.withResolvers(), second = Promise.withResolvers();
+  const aborted = Promise.withResolvers(), finish = Promise.withResolvers();
+  const bytes = Buffer.from('RIFF0000WAVE');
+  let calls = 0;
+  const x = await setup(t, { readSoundBytes: async (_, { signal } = {}) => {
+    if (++calls === 1) {
+      first.resolve(signal);
+      signal?.addEventListener('abort', () => aborted.resolve(), { once: true });
+      await Promise.race([aborted.promise, finish.promise]);
+      return null;
+    }
+    second.resolve(signal);
+    await finish.promise;
+    return bytes;
+  } });
+  const endpoint = '/api/settings/sounds/audio', body = { path: join(x.home, 'notification.wav') };
+  const stop = new AbortController();
+  const request = fetch(x.host.origin + endpoint, {
+    method: 'POST', signal: stop.signal, body: JSON.stringify(body),
+    headers: { cookie: x.cookie, 'x-attachment-key': x.attachmentKey, 'content-type': 'application/json' },
+  });
+  try {
+    const one = await first.promise;
+    const retained = x.api(endpoint, 'POST', body);
+    const two = await second.promise;
+    assert.ok(one && two && one !== two);
+    stop.abort();
+    await assert.rejects(request, { name: 'AbortError' });
+    await aborted.promise;
+    assert.ok(one.aborted && !two.aborted);
+    finish.resolve();
+    assert.deepEqual(Buffer.from(await (await retained).arrayBuffer()), bytes);
+    assert.equal(two.aborted, false);
+  } finally {
+    finish.resolve();
+  }
+});
+
+test("sound file cancellation prevents open or the next read and always closes the handle", async t => {
+  const x = await setup(t);
+  const path = join(x.home, 'multiple-blocks.wav');
+  const bytes = Buffer.alloc(2 * 1024 * 1024);
+  bytes.write('sound', 512 * 1024 - 2);
+  bytes[bytes.length - 1] = 255;
+  writeFileSync(path, bytes);
+  assert.deepEqual(await readRegularFile(path), bytes);
+  const cancel = new AbortController();
+  let reads = 0, opens = 0, handle;
+  const options = {
+    signal: cancel.signal,
+    openFile: async (file, flags) => {
+      opens++;
+      handle = await open(file, flags);
+      const read = handle.read.bind(handle);
+      handle.read = async (buffer, offset, length, position) => {
+        reads++;
+        assert.ok(length <= 512 * 1024);
+        const result = await read(buffer, offset, length, position);
+        cancel.abort();
+        return result;
+      };
+      return handle;
+    },
+  };
+  assert.equal(await readRegularFile(path, options), null);
+  assert.equal(handle.fd, -1);
+  assert.equal(reads, 1);
+  assert.equal(await readRegularFile(path, options), null);
+  assert.equal(opens, 1);
+});
+
+test("HTTP: sound drive classification runs before reading and is never cached across remapping", async t => {
+  let local = true;
+  const checked = [];
+  const x = await setup(t, { readSoundBytes: async path => { checked.push(path); return local ? readRegularFile(path) : null; } });
+  const path = join(x.home, 'sound.wav');
+  writeFileSync(path, Buffer.from(await (await x.request('/sounds/finished.wav')).arrayBuffer()));
+  const preview = name => x.api('/api/settings/sounds/audio', 'POST', { path: name });
+  assert.equal((await preview('//server/share/sound.wav')).status, 400);
+  assert.deepEqual(checked, []);
+  assert.equal((await preview(path)).status, 200);
+  local = false;
+  assert.equal((await preview(path)).status, 400);
+  assert.equal((await preview(path + '.missing.wav')).status, 400);
+  assert.deepEqual(checked, [path, path, path + '.missing.wav']);
+  const other = join(x.home, 'other.wav');
+  writeFileSync(other, readFileSync(path));
+  let handle;
+  assert.equal(await readRegularFile(path, { openFile: async (_, flags) => handle = await open(other, flags) }), null);
+  assert.equal(handle.fd, -1);
+});
+
+test("HTTP: only one listening window sounds, including background chats, without replay", async t => {
+  const x = await setup(t);
+  const next = join(x.home, 'next.wav');
+  x.manager.sounds = { finished: { enabled: true, path: '' }, attention: { enabled: false, path: '' } };
+  x.manager.soundRevision = 0;
+  x.manager.configureSounds = changes => {
+    x.manager.soundRevision++;
+    return Object.assign(x.manager.sounds, changes);
+  };
+  const channel = new Map();
+  x.log.push({ ...event('a', 1), type: 'turn-completed' });
+  const open = async query => {
+    const response = await x.api('/api/events?' + query);
+    const reader = response.body.getReader();
+    const replay = await readUntil(reader, s => s.includes('event: state'));
+    assert.doesNotMatch(replay, /event: sound/);
+    const initial = JSON.parse(replay.match(/event: state\ndata: (.+)/)[1]);
+    channel.set(reader, initial.soundChannel);
+    assert.equal(initial.soundRevision, initial.soundChannel ? 0 : undefined);
+    return reader;
+  };
+  const quiet = await open('chat=chat-one');
+  const first = await open('sounds=1');
+  const second = await open('sounds=1&chat=chat-one');
+  const read = reader => readUntil(reader, s => s.includes('event: state'));
+  const ready = async (reader, seq, value) => {
+    const body = { channel: channel.get(reader), seq, ready: value };
+    assert.equal((await x.api('/api/settings/sounds/ready', 'POST', body)).status, 200);
+  };
+  try {
+    assert.equal(channel.get(quiet), undefined);
+    assert.ok(channel.get(first) && channel.get(first) !== channel.get(second));
+    await ready(first, 2, false);
+    await ready(first, 1, true);
+    await ready(second, 1, true);
+    const changed = await x.api('/api/settings/sounds', 'PATCH', { attention: { enabled: true, path: next } });
+    assert.equal(changed.status, 200);
+    assert.equal((await changed.json()).soundRevision, 1);
+    assert.equal((await (await x.api('/api/state')).json()).soundRevision, 1);
+    x.manager.events.emit('state', { scope: 'sounds' });
+    assert.doesNotMatch(await read(quiet), /"path"/);
+    for (const reader of [first, second]) {
+      const update = await read(reader);
+      const data = JSON.parse(update.match(/event: state\ndata: (.+)/)[1]);
+      assert.deepEqual(data.sounds, x.manager.sounds);
+      assert.equal(data.soundRevision, 1);
+    }
+    x.manager.events.emit('sound', 'attention');
+    x.manager.events.emit('state', {});
+    assert.doesNotMatch(await read(quiet), /event: sound/);
+    assert.doesNotMatch(await read(first), /event: sound/);
+    const heard = await read(second);
+    assert.deepEqual(JSON.parse(heard.match(/^event: sound\ndata: (.+)/)[1]), { kind: 'attention', path: next });
+    await ready(first, 3, true);
+    x.manager.events.emit('sound', 'finished');
+    x.manager.events.emit('state', {});
+    assert.match(await read(first), /^event: sound\ndata: {"kind":"finished","path":""}\n\nevent: state/);
+    assert.doesNotMatch(await read(second), /event: sound/);
+    await first.cancel();
+    for (let i = 0; i < 100 && x.manager.events.listenerCount('event') > 2; i++)
+      await new Promise(resolve => setTimeout(resolve, 10));
+    x.manager.events.emit('sound', 'finished');
+    x.manager.events.emit('state', {});
+    assert.match(await read(second), /^event: sound\ndata: {"kind":"finished","path":""}\n\nevent: state/);
+  } finally { await Promise.all([quiet.cancel(), first.cancel(), second.cancel()]); }
+});
+
 test("HTTP: one SSE replays per-agent cursors, carries deltas and cleans listeners on disconnect", async (t) => {
   const x = await setup(t);
+  x.manager.thinkingAgents = id => id === "chat-one" ? ["b"] : [];
   x.log.push(event("a", 1), event("a", 2), event("b", 1), event("b", 2));
   const abort = new AbortController();
   const response = await fetch(x.host.origin + "/api/events?chat=chat-one", {
@@ -395,6 +673,12 @@ test("HTTP: one SSE replays per-agent cursors, carries deltas and cleans listene
   const initial = await readUntil(reader, (s) => s.includes("event: state"));
   assert.equal((initial.match(/event: agent/g) || []).length, 2);
   assert.match(initial, /id: a:2,b:2/);
+  assert.match(initial, /"thinking":\["b"\]/);
+  x.manager.events.emit("thinking", { chatId: "other-chat", agentId: "b", active: true });
+  x.manager.events.emit("thinking", { chatId: "chat-one", agentId: "b", active: false });
+  const activity = await readUntil(reader, s => s.includes('"active":false'));
+  assert.match(activity, /event: thinking/);
+  assert.doesNotMatch(activity, /other-chat|^id:|event: state/m);
   assert.doesNotMatch(initial, /"seq":1[,}]/);
   x.manager.events.emit("event", event("b", null, { delta: "streaming" }));
   const delta = await readUntil(reader, (s) => s.includes("streaming"));
@@ -420,12 +704,50 @@ test("HTTP: one SSE replays per-agent cursors, carries deltas and cleans listene
   for (let i = 0; i < 20 && x.manager.events.listenerCount("event"); i++)
     await new Promise((r) => setTimeout(r, 10));
   assert.equal(x.manager.events.listenerCount("event"), 0);
+  assert.equal(x.manager.events.listenerCount("thinking"), 0);
   assert.equal(x.manager.events.listenerCount("state"), 0);
   assert.equal(
     (await x.api("/api/events?chat=chat-one&after=alien:5")).status,
     400,
   );
 });
+
+for (const phase of ['first page', 'continuation']) {
+  test('HTTP: disconnect during replay releases SSE listeners before resolving the ' + phase,
+    { timeout: 10000 }, async t => {
+    const x = await setup(t);
+    const started = Promise.withResolvers(), release = Promise.withResolvers();
+    const calls = [];
+    const first = phase === 'first page';
+    x.manager.history = async (chat, agent, { after }) => {
+      calls.push([agent, after]);
+      if (agent === 'a' && after === (first ? 0 : 1000)) {
+        started.resolve();
+        await release.promise;
+      }
+      return { events: agent === 'a' && after < 2000
+        ? Array.from({length:1000}, (_,i) => event(agent, after + i + 1)) : [] };
+    };
+    const request = httpRequest(x.host.origin + '/api/events?chat=chat-one&after=a:0,b:0',
+      { headers: { cookie: x.cookie } }, res => res.resume());
+    request.on('error', error => { if (!request.destroyed) started.reject(error); });
+    request.end();
+    try {
+      await started.promise;
+      assert.equal(x.manager.events.listenerCount('thinking'), 1);
+      request.destroy();
+      for (let i = 0; i < 100 && x.manager.events.listenerCount('thinking'); i++)
+        await new Promise(resolve => setTimeout(resolve, 5));
+      for (const name of ['thinking', 'state', 'event'])
+        assert.equal(x.manager.events.listenerCount(name), 0, name);
+    } finally {
+      request.destroy();
+      release.resolve();
+    }
+    await new Promise(resolve => setImmediate(resolve));
+    assert.deepEqual(calls, first ? [['a',0]] : [['a',0],['b',0],['a',1000]]);
+  });
+}
 
 test("HTTP: history pagination does not skip after the first thousand events", async (t) => {
   const x = await setup(t);

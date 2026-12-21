@@ -6,8 +6,9 @@ export function pipePath(id) {
 }
 const MAX=128*1024;
 
-export function sendFrame(socket, value) {
+export function sendFrame(socket, value, overflow) {
   const body=Buffer.from(JSON.stringify(value));
+  if(body.length>MAX && overflow)return sendFrame(socket,overflow);
   if (body.length>MAX || socket.writableLength>2*MAX || socket.destroyed) {
     socket.destroy(); return;
   }

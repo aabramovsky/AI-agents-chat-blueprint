@@ -1,16 +1,19 @@
 import {createServer} from 'node:net';
-import {randomBytes,randomUUID} from 'node:crypto';
+import {createHash,randomBytes,randomUUID} from 'node:crypto';
 import {readFileSync} from 'node:fs';
 import {join} from 'node:path';
 import {pipePath,sendFrame,receive} from './framing.mjs';
-import {tabActions} from './foundry/tabs.mjs';
+import {tabActions} from './protocol.mjs';
 import {groups,isGroup,profileLabel} from './foundry/identity.mjs';
+
+// Stable names for recipients. Only an authenticated live run can send commands.
+const opaque=parts=>createHash('sha256').update(JSON.stringify(parts)).digest('hex');
 
 // Apply a group to the authenticated caller, including runs registered after
 // selection. Display names and fields supplied in the command are not identity.
 function permits(peer,agent){
   const run=peer?.run;
-  return run===agent.id || run===groups.any ||
+  return run===agent.id || (agent.member && run===agent.member) || run===groups.any ||
     (run===groups.codex && agent.provider==='codex') ||
     (run===groups.claude && agent.provider==='claude');
 }
@@ -36,17 +39,23 @@ export class BrowserBroker {
   #sockets=new Set();
   #server;
   #foundry;
-  constructor({pipe,secret}) {
+  #authority;
+  #timeout;
+  constructor({pipe,secret,rootId},timeout=12000) {
     if(!/^[a-f0-9]{64}$/.test(secret))throw Error('Invalid browser installation key');
     this.pipe=pipe;
+    this.#timeout=timeout;
+    this.#authority=opaque(['browser-control',rootId,secret]);
     this.#server=createServer(s=>this.#accept(s,secret));
     this.#server.maxConnections=128;
     this.#server.on('error',e=>console.warn('Browser control unavailable:',e.code));
     this.#server.listen(pipePath(pipe)).unref();
   }
   get listening(){return this.#server.listening}
-  register(label,isLive,caption,provider){
-    const agent={id:randomUUID(),label:label.slice(0,200),caption:caption?.slice(0,80),isLive,provider};
+  register(label,isLive,caption,provider,identity){
+    const member=identity?.generation && identity.chat && identity.id && provider
+      ? 'member:'+opaque([this.#authority,identity.chat,identity.id,identity.generation,provider]) : null;
+    const agent={id:randomUUID(),member,label:label.slice(0,200),caption:caption?.slice(0,80),isLive,provider};
     const token=randomBytes(32).toString('hex');
     this.#agents.set(agent.id,agent);
     this.#tokens.set(token,agent);
@@ -60,7 +69,7 @@ export class BrowserBroker {
     }};
   }
   // A departing member loses its reply immediately. Keep the shared channel
-  // busy until the extension completes the action or the request times out.
+  // busy until the extension finishes or the transport goes away.
   #reply(peer,result){
     const q=peer.request;
     if(!q?.client)return;
@@ -83,12 +92,26 @@ export class BrowserBroker {
   }
   #handle(peer,msg){
     if(msg.type==='agents'){
+      const persistent=msg.persistent===true;
+      const binding={type:'agents',version:1,agents:[],supportsGroups:true,
+        ...(persistent && {authority:this.#authority})};
+      // Automatic reconnection needs neither the roster nor access to chat names.
+      if(persistent && msg.bindingOnly===true)return sendFrame(peer.socket,{...binding,bindingOnly:true});
       const agents=[];
-      for(const a of this.#agents.values()) if(a.isLive())agents.push({id:a.id,label:a.label,caption:a.caption});
-      sendFrame(peer.socket,{type:'agents',version:1,agents,supportsGroups:true});
+      for(const a of this.#agents.values()){
+        const id=persistent?a.member:a.id;
+        if(id && a.isLive())agents.push({id,label:a.label,caption:a.caption});
+      }
+      sendFrame(peer.socket,{...binding,agents},persistent ? {...binding,oversized:true} : undefined);
     } else if(msg.type==='select'){
       if(msg.version!==1)return this.#unselect(peer);
-      if(isGroup(msg.run)){
+      const persistent=Object.hasOwn(msg,'authority');
+      if(persistent){
+        // A saved recipient can be offline. A mismatched installation never inherits access.
+        if(msg.authority!==this.#authority || msg.foundry || !['one','all'].includes(msg.mode) ||
+          !(isGroup(msg.run) || (typeof msg.run==='string' && /^member:[a-f0-9]{64}$/.test(msg.run))))
+          return this.#unselect(peer,'binding');
+      }else if(isGroup(msg.run)){
         if(msg.foundry || !['one','all'].includes(msg.mode))return this.#unselect(peer);
       }else if(!this.#agents.get(msg.run)?.isLive())return this.#unselect(peer);
       // A bound Editor has one dedicated Browser installation. Reject a competing
@@ -97,13 +120,21 @@ export class BrowserBroker {
         if(this.#foundry && this.#foundry!==peer)return this.#unselect(peer,'already-sharing');
         this.#foundry=peer;
       }
-      this.#finish(peer,{error:'revoked'});
+      // A selection changes routing, never the in-flight slot. Old extensions
+      // suppress replies after a switch, so require a fresh port in that case.
+      if(peer.request && !(peer.persistent && persistent)){
+        this.#unselect(peer,'busy-check-before-retry');
+        peer.socket.end();
+        return;
+      }
+      this.#reply(peer,{error:'revoked'});
       // A new selection invalidates targets from the previous grant, even on
       // the same long-lived native connection.
       this.#peers.delete(peer.id);
       peer.id=randomUUID();
       this.#peers.set(peer.id,peer);
       peer.run=msg.run;
+      peer.persistent=persistent;
       // Snapshot labels at selection. A legacy extension has no family or label.
       peer.identity={
         browser:msg.foundry?'foundry':['chrome','edge','opera','firefox'].includes(msg.browser)?msg.browser:null,
@@ -113,7 +144,7 @@ export class BrowserBroker {
       sendFrame(peer.socket,{type:'selected',run:peer.run,connection:peer.id});
     } else if(msg.type==='response' && peer.request && peer.request.id===msg.id){
       if(!peer.request.client || !peer.request.agent.isLive()){
-        if(isGroup(peer.run))return this.#finish(peer,{error:'revoked'});
+        if(!peer.request.client || peer.persistent || isGroup(peer.run))return this.#finish(peer,{error:'revoked'});
         return this.#unselect(peer);
       }
       this.#finish(peer,msg.result || {error:'missing-result'});
@@ -154,13 +185,14 @@ export class BrowserBroker {
     const id=randomUUID();
     const discovery=command.op==='tabs' || command.op==='capabilities';
     peer.request={client,id,agent:a,discovery,timer:setTimeout(()=>{
-      this.#finish(peer,{error:'timeout-check-before-retry'});
-      peer.socket.destroy();
-    },12000)};
+      // Release the caller, not the slot. Even a cancelled browser operation
+      // can have an outstanding side effect until its final response arrives.
+      this.#reply(peer,{error:'timeout-check-before-retry'});
+      if(peer.persistent)sendFrame(peer.socket,{type:'expired',id});
+    },this.#timeout)};
     client.once('close',()=>{
       if(peer.request?.id!==id)return;
-      if(isGroup(peer.run))peer.request.client=null;
-      else peer.socket.destroy();
+      peer.request.client=null;
     });
     sendFrame(peer.socket,{type:'request',id,command});
   }

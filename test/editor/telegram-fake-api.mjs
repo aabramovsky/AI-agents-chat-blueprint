@@ -40,6 +40,13 @@ export async function startFakeTelegram({ bot = BOT, token = TOKEN } = {}) {
       for (const wake of waiting.splice(0)) wake();
       return update;
     },
+    callback(message,data,from=OWNER) {
+      const update={update_id:fake.nextUpdate++,callback_query:{id:'cb-'+fake.nextUpdate,data,from:{id:from,is_bot:false},
+        message:{...message,date:Math.floor(Date.now()/1000),chat:{id:message.chat_id,type:message.chat_id===from?'private':'supergroup'}}}};
+      updates.push(update);
+      for (const wake of waiting.splice(0)) wake();
+      return update;
+    },
     hold(method) { let release; holds.set(method, new Promise(resolve => { release = resolve; })); return () => { holds.delete(method); release(); }; },
     fail(method, answer, times = 1) { if (answer) failures.set(method, { answer, times }); else failures.delete(method); },
     async close() { for (const wake of waiting.splice(0)) wake(); server.closeAllConnections?.(); await new Promise(resolve => server.close(resolve)); },
@@ -55,6 +62,8 @@ export async function startFakeTelegram({ bot = BOT, token = TOKEN } = {}) {
       if (!updates.length && timeout > 0) await new Promise(resolve => { const timer = setTimeout(resolve, timeout * 1000); waiting.push(() => { clearTimeout(timer); resolve(); }); });
       return updates.slice();
     },
+    answerCallbackQuery() {return true;},
+    editMessageReplyMarkup() {return true;},
     sendMessage(params) { const message = { message_id: fake.nextMessage++, ...params }; fake.sent.push(message); return message; },
     createForumTopic({ chat_id, name }) { const topic = { message_thread_id: fake.nextTopic++, name, chat_id }; fake.topics.push(topic); return topic; },
     getChat({ chat_id }) { const group = fake.groups.get(chat_id); if (!group) throw { error_code: 400, description: 'Bad Request: chat not found' }; return group.chat; },
@@ -85,6 +94,8 @@ export async function startFakeTelegram({ bot = BOT, token = TOKEN } = {}) {
     } else params = body.length ? JSON.parse(body.toString('utf8')) : {};
     fake.calls.push({ method, params });
     if (holds.has(method)) await holds.get(method);
+    const groupHold = holds.get(`${method}:${params.chat_id}`);
+    if (groupHold) await groupHold;
     const failure = failures.get(method);
     if (failure) {
       if (--failure.times <= 0) failures.delete(method);

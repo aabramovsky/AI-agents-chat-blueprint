@@ -2,7 +2,7 @@
 // live record of Codex 0.171.0-alpha.13. It calls no model. Words in the input steer it:
 //   use-tool   a command that asks for approval unless the policy is `never`
 //   slow       the turn lasts about a second       no-steer   turn/steer is refused during this turn
-//   ask-user   a request this client does not support
+//   ask-user   malformed empty questions, interactive   valid structured questions
 // STANDIN_LOG records requests. STANDIN_OUTPUT_LOG optionally records replies and notifications.
 import { appendFileSync, existsSync } from 'node:fs';
 import { createInterface } from 'node:readline';
@@ -49,6 +49,12 @@ async function turn(text, id) {
     if (policy !== 'never') decision = (await ask('item/commandExecution/requestApproval', { ...common, itemId: item.id, command: item.command, commandActions: item.commandActions, cwd: '.', availableDecisions: ['accept', 'cancel'] })).decision;
     const accepted = decision === 'accept';
     notify('item/completed', { item: { ...item, status: accepted ? 'completed' : 'declined', aggregatedOutput: accepted ? 'done\r\n' : 'exec command rejected by user', exitCode: accepted ? 0 : -1 }, ...common });
+  }
+  if (text === 'interactive') {
+    const answer=await ask('item/tool/requestUserInput',{...common,itemId:'qa-'+id,questions:[
+      {id:'theme',header:'Theme',question:'Which?',options:[{label:'Dark',description:'Dark theme'}]},
+      {id:'comment',header:'Note',question:'What else?',isOther:true}]});
+    state.steered.push(JSON.stringify(answer.answers));
   }
   if (text.includes('ask-user')) {
     const answer = await ask('item/tool/requestUserInput', { ...common, itemId: `input-${id}`, questions: [] });
@@ -115,6 +121,10 @@ createInterface({ input: process.stdin }).on('line', line => {
     case 'thread/start':
       thread = 'thread-1'; policy = params.approvalPolicy ?? 'never';
       return reply(startSettings(params));
+    case 'thread/name/set':
+      if (process.env.STANDIN_NAME === 'ignore') return;
+      if (process.env.STANDIN_NAME === 'reject') return refuse('unknown method: thread/name/set');
+      return reply({});
     case 'thread/resume':
       if (params.threadId === 'thread-missing') return refuse('thread not found: thread-missing');
       thread = process.env.STANDIN_WRONG_SESSION ? 'unexpected-thread' : params.threadId; policy = params.approvalPolicy ?? 'never';

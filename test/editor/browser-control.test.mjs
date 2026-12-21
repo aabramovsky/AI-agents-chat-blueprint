@@ -1,4 +1,11 @@
 import test from 'node:test';
+
+test('Editor protocol matches the imported Foundry operations',async ()=>{
+  const {commonOperations}=await import('../../src/editor/browser/foundry/operations.mjs');
+  const {tabActions}=await import('../../src/editor/browser/foundry/tabs.mjs');
+  assert.deepEqual(protocol.commonOperations,commonOperations);
+  assert.deepEqual(protocol.tabActions,tabActions);
+});
 import assert from 'node:assert/strict';
 import {once} from 'node:events';
 import {randomBytes,randomUUID} from 'node:crypto';
@@ -7,6 +14,7 @@ import {join} from 'node:path';
 import {existsSync,mkdirSync,readFileSync} from 'node:fs';
 import {spawn} from 'node:child_process';
 import {fileURLToPath} from 'node:url';
+import * as protocol from '../../src/editor/browser/protocol.mjs';
 import {BrowserBroker} from '../../src/editor/browser/broker.mjs';
 import {codexBrowserTool} from '../../src/editor/browser/codex-tool.mjs';
 import {codexDriver} from '../../src/editor/providers/codex.mjs';
@@ -47,6 +55,133 @@ async function chooseGroup(p,run,mode='one'){
   return ack.connection;
 }
 const sessions=async a=>(await callBrowser(a.channel,{op:'sessions'})).sessions;
+
+async function durable(p){
+  p.send({type:'agents',persistent:true});
+  const {agents,authority}=await p.next();
+  assert.match(authority,/^[a-f0-9]{64}$/);
+  return {agents,authority,async select(run,editor=authority){
+    p.send({type:'select',run,version:1,authority:editor,mode:'all',browser:'chrome'});
+    return p.next();
+  }};
+}
+
+check('background binding skips a roster larger than a frame, menus can still revoke',async t=>{
+  const {config,broker}=setup(t);
+  const p=await peer(config);
+  let checks=0;
+  for(let i=0;i<600;i++)broker.register('x'.repeat(200),()=>{checks++;return true},
+    'Chat','codex',{chat:'c',id:String(i),generation:randomUUID()});
+  p.send({type:'agents',persistent:true,bindingOnly:true});
+  const binding=await p.next();
+  assert.equal(checks,0);
+  assert.equal(binding.bindingOnly,true);
+  assert.deepEqual(binding.agents,[]);
+  p.send({type:'select',run:'*',version:1,authority:binding.authority,mode:'all'});
+  assert.equal((await p.next()).type,'selected');
+  p.send({type:'agents',persistent:true});
+  const limited=await p.next();
+  assert.equal(limited.oversized,true);
+  assert.deepEqual(limited.agents,[]);
+  assert.equal(checks,600);
+  p.send({type:'agents',persistent:true,bindingOnly:true});
+  assert.deepEqual(await p.next(),binding);
+  assert.equal(checks,600);
+});
+
+check('persistent access follows just the same Editor member, even when selected before start',async t=>{
+  const {config,broker}=setup(t);
+  const identity={chat:'c',id:'owner',generation:randomUUID()};
+  const a=broker.register('A',()=>true,'Lead','codex',identity);
+  const p=await peer(config), list=await durable(p);
+  const member=list.agents[0].id;
+  assert.match(member,/^member:[0-9a-f]{64}$/);
+  assert.notEqual(member,p.agents[0].id);
+  const {connection}=await list.select(member);
+  assert.deepEqual(await sessions(a),[connection]);
+  a.close();
+  for(const [info,provider] of [[{chat:'d'},'codex'],[{id:'other'},'codex'],[{generation:randomUUID()},'codex'],[{},'claude']]){
+    const b=broker.register('A',()=>true,'Lead',provider,{...identity,...info});
+    assert.deepEqual(await sessions(b),[]);
+    b.close();
+  }
+  const rebound=broker.register('New name',()=>true,'Lead','codex',identity);
+  assert.deepEqual(await sessions(rebound),[connection]);
+  assert.equal((await list.select('*','0'.repeat(64))).type,'stop');
+  assert.deepEqual(await sessions(rebound),[]);
+  assert.equal((await list.select('member:fake')).type,'stop');
+  assert.equal((await list.select(p.agents[0].id)).type,'stop');
+  const again=new BrowserBroker({...config,pipe:options().pipe});
+  t.after(()=>again.close());
+  const second=await durable(await peer({...config,pipe:again.pipe}));
+  assert.equal(second.authority,list.authority);
+  assert.deepEqual(second.agents,[]);
+  const restored=await second.select(member);
+  const next=again.register('A',()=>true,'Lead','codex',identity);
+  assert.deepEqual(await sessions(next),[restored.connection]);
+  assert.notEqual(connection,restored.connection);
+  assert.equal((await callBrowser(next.channel,{op:'click',connection})).error,'connection-changed');
+});
+
+for(const mode of ['member','group','legacy']){
+  check('timeout, late answer and abandoned caller preserve '+mode+' selection without replay',async t=>{
+    const config=options(),broker=new BrowserBroker(config,180);
+    t.after(()=>broker.close());
+    const a=broker.register('A',()=>true,'Lead','codex',{chat:'c',id:'owner',generation:randomUUID()});
+    const p=await peer(config),list=await durable(p);
+    const {connection}=await (mode==='legacy'?p.select(0):list.select(mode==='group'?'*':list.agents[0].id));
+    const slow=callBrowser(a.channel,{op:'click',connection});
+    const first=await p.next();
+    assert.equal((await callBrowser(a.channel,{op:'read',connection})).error,'busy');
+    assert.equal((await slow).error,'timeout-check-before-retry');
+    if(mode!=='legacy')assert.deepEqual(await p.next(),{type:'expired',id:first.id});
+    const other=broker.register('B',()=>true,'Second','codex');
+    assert.equal((await callBrowser(a.channel,{op:'inspect',connection})).error,'busy');
+    assert.equal((await callBrowser(other.channel,{op:'read',connection})).error,mode==='group'?'busy':'denied');
+    assert.deepEqual(await sessions(a),[connection]);
+    p.send({type:'response',id:first.id,result:{old:true}});
+    p.send({type:'agents'});
+    assert.equal((await p.next()).type,'agents');
+    const fresh=callBrowser(a.channel,{op:'read',connection});
+    const second=await p.next();
+    assert.equal(second.command.op,'read');
+    p.send({type:'response',id:second.id,result:{ok:true}});
+    assert.deepEqual(await fresh,{ok:true});
+    const client=connect(pipePath(config.pipe));
+    await once(client,'connect');
+    sendFrame(client,{token:a.channel.split(':')[1],command:{op:'read',connection}});
+    const lost=await p.next();
+    client.destroy();
+    p.send({type:'response',id:lost.id,result:{ok:true}});
+    assert.deepEqual(await sessions(a),[connection]);
+  });
+}
+
+for(const legacy of [false,true])check('reselection during an expired operation, legacy='+legacy,async t=>{
+  const config=options(),broker=new BrowserBroker(config,150);
+  t.after(()=>broker.close());
+  const a=broker.register('A',()=>true,'Lead','codex',{chat:'c',id:'owner',generation:randomUUID()});
+  const b=broker.register('B',()=>true,'Next','claude');
+  const p=await peer(config),list=await durable(p);
+  const initial=await (legacy?p.select(0):list.select(list.agents[0].id));
+  const slow=callBrowser(a.channel,{op:'click',connection:initial.connection});
+  const old=await p.next();
+  assert.equal((await slow).error,'timeout-check-before-retry');
+  if(legacy){
+    assert.equal((await p.select(1)).reason,'busy-check-before-retry');
+    assert.deepEqual(await sessions(b),[]);
+    return;
+  }
+  assert.equal((await p.next()).type,'expired');
+  const {connection}=await list.select('*:claude');
+  assert.equal((await callBrowser(b.channel,{op:'read',connection})).error,'busy');
+  p.send({type:'response',id:old.id,result:{error:'expired'}});
+  p.send({type:'agents'});assert.equal((await p.next()).type,'agents');
+  const fresh=callBrowser(b.channel,{op:'read',connection});
+  const q=await p.next();
+  p.send({type:'response',id:q.id,result:{ok:true}});
+  assert.deepEqual(await fresh,{ok:true});
+});
 
 check('any agent can be selected before registration, outlive all agents and be revoked for future runs',async t=>{
   const {broker,config}=setup(t);
@@ -428,7 +563,7 @@ check('Codex browser tool uses only the active turn and the current grant',async
   try {assert.ok((await disabled.request()).error)} finally {await disabled.close()}
 });
 
-check('Manager issues one channel per run, CLI uses it, stop and resume require consent again',async()=>{
+check('Manager replaces run tokens on resume and keeps only member and group selections',async()=>{
   const root=scratch('browser-manager'),repo=join(root,'workspace');
   mkdirSync(repo);
   const channels=[],tools=[],instructions=[];
@@ -470,6 +605,8 @@ check('Manager issues one channel per run, CLI uses it, stop and resume require 
     p.send({type:'response',id:query.id,result:{tabs:[{id:9}]}});
     assert.equal((await done)[0],0);
     assert.deepEqual(JSON.parse(output),{tabs:[{id:9}],connection});
+    const saved=await durable(await peer(config));
+    const bound=await saved.select(saved.agents[0].id);
     await manager.stopChat(chat.id);
     assert.equal((await p.next()).type,'stop');
     await manager.startChat(chat.id);
@@ -481,12 +618,13 @@ check('Manager issues one channel per run, CLI uses it, stop and resume require 
       assert.match(text,/connection-changed.*capabilities without connection.*recheck browser and target.*never replay/i);
       assert.doesNotMatch(text,/Start with (browser )?tabs/i);
     }
-    for(const channel of channels)assert.equal((await callBrowser(channel,{op:'tabs'})).error,'denied');
+    assert.equal((await callBrowser(channels[0],{op:'tabs'})).error,'denied');
+    assert.deepEqual(await sessions({channel:channels[1]}),[bound.connection]);
     const group=await chooseGroup(p,'*:codex');
-    assert.deepEqual(await sessions({channel:channels[1]}),[group]);
+    assert.deepEqual(await sessions({channel:channels[1]}),[bound.connection,group]);
     await manager.stopChat(chat.id);
     await manager.startChat(chat.id);
-    assert.deepEqual(await sessions({channel:channels[2]}),[group]);
+    assert.deepEqual(await sessions({channel:channels[2]}),[bound.connection,group]);
     assert.equal((await callBrowser(channels[1],{op:'sessions'})).error,'denied');
   }finally{
     try{await manager.close({stopAgents:true})}finally{cleanup(root);assert.equal(existsSync(root),false)}

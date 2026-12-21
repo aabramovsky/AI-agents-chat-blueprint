@@ -46,6 +46,7 @@ import { checkSetting, createTelegramStore, forwardingKeys, onlyForwarding } fro
 import { Outbox, forwardingKey, renderEvent } from './stream.mjs';
 import { VOICE_LIMITS } from '../speech/recognizer.mjs';
 import { createReplySpeech } from '../speech/replies.mjs';
+import { telegramQuestions } from './questions.mjs';
 import { createVoiceReplies } from './voice-replies.mjs';
 
 const UNSUPPORTED = ['voice', 'audio', 'photo', 'document', 'video', 'video_note', 'sticker', 'animation', 'location', 'contact', 'poll'];
@@ -67,7 +68,7 @@ export function createTelegramBridge({ home, manager, onCommand = null, onContro
   };
   const store = createTelegramStore({ configFile: files.config, stateFile: files.state });
   const replySpeech = options.replySpeech ?? createReplySpeech(home);
-  let voiceReplies = null, controlRevision = 0;
+  let voiceReplies = null, controlRevision = 0, questionsReady = false;
   const secrets = options.secretStore ?? createSecretStore({ file: files.secret });
   const pollSeconds = options.pollSeconds ?? 25;
   const handlerTimeoutMs = options.handlerTimeoutMs ?? 120000;
@@ -206,6 +207,8 @@ export function createTelegramBridge({ home, manager, onCommand = null, onContro
     outbox = new Outbox({ send, onProblem: sendProblem, language, ...(options.outbox ?? {}) });
     abort = new AbortController();
     await syncReplies();
+    manager.events.on('question', questions.open);
+    manager.events.on('question-closed', questions.close);
     manager.events.on('event', onEvent);
     manager.events.on('state', onManagerState);
     set('connecting');
@@ -215,6 +218,10 @@ export function createTelegramBridge({ home, manager, onCommand = null, onContro
   async function halt() {
     generation += 1;
     cancelVoices(() => true);
+    manager.events.off('question', questions.open);
+    manager.events.off('question-closed', questions.close);
+    questionsReady = false;
+    questions.clear();
     manager.events.off('event', onEvent);
     manager.events.off('state', onManagerState);
     abort?.abort();
@@ -247,7 +254,7 @@ export function createTelegramBridge({ home, manager, onCommand = null, onContro
   }
 
   async function run(client, signal) {
-    let wait = 1000, me = null;
+    let wait = 1000, me = null, lastPoll = Date.now(), catchingUp = false;
     while (!signal.aborted) {
       try {
         if (!me) {
@@ -255,14 +262,29 @@ export function createTelegramBridge({ home, manager, onCommand = null, onContro
           if (webhook?.url) { set('conflict', programText('service.telegram.webhook')); return; }
           const got = await client.call('getMe', {}, { signal }); await adoptBot(client, got);
           await startPeer(client, got, signal); me = got; peerBot = got;
+          if (signal.aborted) return;
+          // adoptBot invalidates old mappings when the bot identity changes.
+          questionsReady = true;
+          questions.restore();
         }
         if (signal.aborted) break;
         set('online');
         const last = store.state.lastUpdateId;
-        const updates = await client.call('getUpdates', { ...(last === null ? {} : { offset: last + 1 }), timeout: pollSeconds, allowed_updates: ['message'] },
-          { timeoutMs: (pollSeconds + 15) * 1000, signal });
+        // Leave two seconds of transport margin for callbacks without a click timestamp.
+        // The actual gap check below remains authoritative, even on a slow connection.
+        const timeout = Math.min(pollSeconds, store.config.staleSeconds - 2);
+        const updates = await client.call('getUpdates', { ...(last === null ? {} : { offset: last + 1 }), timeout, allowed_updates: ['message','callback_query'] },
+          { timeoutMs: (timeout + 15) * 1000, signal });
         wait = 1000;
-        for (const update of Array.isArray(updates) ? updates : []) { if (signal.aborted) break; take(update); }
+        // A callback dates the original message, not the click. After a long gap discard
+        // old button presses through the last backlog page and ask for a fresh click.
+        const batch = Array.isArray(updates) ? updates : [];
+        const received = Date.now();
+        const stale = catchingUp || received - lastPoll > store.config.staleSeconds * 1000;
+        // A failed cursor write causes redelivery. Keep the age of that page until it succeeds.
+        takeBatch(batch,stale,signal);
+        lastPoll = received;
+        catchingUp = stale && batch.length >= 100;
         staleSummary();
       } catch (error) {
         if (signal.aborted) break;
@@ -300,12 +322,27 @@ export function createTelegramBridge({ home, manager, onCommand = null, onContro
 
   // ---- incoming -----------------------------------------------------------------------------------
 
-  function take(update) {
-    if (!Number.isSafeInteger(update?.update_id)) return;
-    if (store.state.lastUpdateId !== null && update.update_id <= store.state.lastUpdateId) return;      // seen already
-    // Written before anything runs: after a crash this update is lost, not repeated.
-    store.saveState(s => { s.lastUpdateId = update.update_id; });
-    counters.received += 1;
+  function takeBatch(batch, staleButtons, signal) {
+    for (let i = 0; i < batch.length && !signal.aborted; i++) {
+      const update = batch[i];
+      if (!Number.isSafeInteger(update?.update_id)) continue;
+      if (store.state.lastUpdateId !== null && update.update_id <= store.state.lastUpdateId) continue;
+      // Consecutive button presses share one durable cursor. Keep ordinary messages
+      // independent. A crash can lose acknowledged inputs but never replays them.
+      const first = i;
+      if (update.callback_query) {
+        while (batch[i+1]?.callback_query && Number.isSafeInteger(batch[i+1].update_id) &&
+               batch[i+1].update_id > batch[i].update_id) i++;
+      }
+      store.saveState(s => { s.lastUpdateId = batch[i].update_id; });
+      counters.received += i - first + 1;
+      if (!update.callback_query) takeMessage(update);
+      else for (let j = first; j <= i && !signal.aborted; j++)
+        void track(() => questions.callback(batch[j].callback_query, store.config.ownerId, staleButtons));
+    }
+  }
+
+  function takeMessage(update) {
     const message = update.message;
     // Another machine's bot: offered to the machine bridge before the owner filter, never treated as the owner.
     if (peerOn && message?.from?.is_bot === true && message.chat?.type === 'private') {
@@ -321,6 +358,7 @@ export function createTelegramBridge({ home, manager, onCommand = null, onContro
       if (supplied.length === expected.length && timingSafeEqual(supplied, expected)) {
         store.saveConfig({ ownerId: message.from.id }); clearPairing();
         store.saveState(s => { s.control = { ...s.control, telegramChatId: message.chat.id }; });
+        questions.restore();
         say({ kind: 'control', telegramChatId: message.chat.id }, tr('bot.ownerLinked')); emit(); return;
       }
     }
@@ -344,6 +382,11 @@ export function createTelegramBridge({ home, manager, onCommand = null, onContro
       } else staleExtra += 1;
       return;
     }
+    const formReply = questions.answerText(message,state.bot?.id);
+    if (formReply) return void track(async () => {
+      const rejection = await formReply;
+      if (rejection) say(place, rejection, answer);
+    });
     if (message.voice) {
       if (place.kind === 'control' && state.control?.telegramChatId !== message.chat.id) {
         say(place, tr('bot.sendStart'), answer); return;
@@ -372,6 +415,7 @@ export function createTelegramBridge({ home, manager, onCommand = null, onContro
     if (place.kind === 'control') {
       if (command?.name === 'start') {
         store.saveState(s => { s.control = { chatId: s.control?.chatId ?? null, agentId: s.control?.agentId ?? null, telegramChatId: message.chat.id }; });
+        if (store.state.control?.chatId) questions.restore(store.state.control.chatId);
         say(place, config.machineName ? tr('bot.controlsMachine', { name: config.machineName }) : tr('bot.controlsThisMachine'));
         emit();
         return;
@@ -545,6 +589,27 @@ export function createTelegramBridge({ home, manager, onCommand = null, onContro
     ? { key: 'control', chat: place.telegramChatId, private: true, telegramChatId: place.telegramChatId }
     : { key: `${place.chatId}/${place.agentId}`, chat: place.telegramChatId, private: false, telegramChatId: place.telegramChatId, chatId: place.chatId, agentId: place.agentId };
 
+  const questions = telegramQuestions({
+    manager, api: () => api, tr,
+    enqueue: (target,text,how) => outbox?.push(target,text,how),
+    discard: (target,category) => outbox?.discardCategory(category,target.key),
+    route({chatId,agentId}) {
+      if (!questionsReady || !store.config.ownerId) return;
+      const { control, chats } = store.state;
+      if (control?.telegramChatId && control.chatId === chatId && control.agentId === agentId)
+        return {...targetOf({kind:'control',telegramChatId:control.telegramChatId}), revision:controlRevision};
+      const item = chats[chatId];
+      if (item?.telegramChatId && !item.problem)
+        return {...targetOf({kind:'agent',chatId,agentId,telegramChatId:item.telegramChatId}), revision:unmaps.get(chatId) ?? 0};
+    },
+    current({target,receipt,chatId,agentId}) {
+      const item = target.private ? store.state.control : store.state.chats[chatId];
+      return item && !item.problem && item.telegramChatId === target.telegramChatId &&
+        (target.private ? target.revision === controlRevision && item.chatId === chatId && item.agentId === agentId :
+          target.revision === (unmaps.get(chatId) ?? 0) && !!receipt?.threadId && item.topics?.[agentId] === receipt.threadId);
+    },
+  });
+
   function say(place, text, how = {}) { if (text) outbox?.push(targetOf(place), text, how); }
 
   function stopReplies() {
@@ -569,6 +634,10 @@ export function createTelegramBridge({ home, manager, onCommand = null, onContro
 
   function onEvent(event) {
     if (!outbox || event?.seq === null || event?.seq === undefined) return;
+    // Telegram answers already have a route-bound result. Even a delayed warning
+    // belongs to the original conversation, never to the current mapping.
+    if (event.type === 'notice' && event.data?.via === 'telegram' &&
+        (event.data.code === 'question-result' || event.data.code === 'question-unconfirmed')) return;
     voiceReplies?.event(event);
     const category = forwardingKey(event);
     if (category && !store.config[category]) return;
@@ -590,9 +659,12 @@ export function createTelegramBridge({ home, manager, onCommand = null, onContro
       push(targetOf({ kind: 'agent', chatId: event.chatId, agentId: event.agentId, telegramChatId: item.telegramChatId }), rendered.text);
   }
 
-  async function send(target, text, { quiet, extra }, currentBlock) {
+  async function send(target, text, { quiet, extra, expected }, currentBlock) {
     if (!api) throw telegramError('network', 'errors.telegram.bridgeStopped');
-    const threadId = target.agentId ? await ensureTopic(api, target.chatId, target.agentId) : null;
+    // An answer receipt belongs only to its original topic, even after a retry.
+    // Never create a replacement topic just to reject a stale receipt.
+    const threadId = expected ? expected.receipt.threadId :
+      target.agentId ? await ensureTopic(api, target.chatId, target.agentId) : null;
     // The topic may have taken a while to make: the chat can have been unmapped meanwhile.
     if (target.agentId && store.state.chats[target.chatId]?.telegramChatId !== target.telegramChatId) throw telegramError('unmapped', 'errors.telegram.chatUnmapped');
     if (target.agentId) {
@@ -600,6 +672,7 @@ export function createTelegramBridge({ home, manager, onCommand = null, onContro
       if (!current) return false;
       ({ text, quiet, extra } = current);
     }
+    if (!questions.canSend(extra, threadId, expected, target)) return false;
     const sent = await api.call('sendMessage', {
       chat_id: target.telegramChatId, ...(threadId ? { message_thread_id: threadId } : {}), text,
       ...(quiet ? { disable_notification: true } : {}), link_preview_options: { is_disabled: true }, ...(extra ?? {}),
@@ -609,6 +682,7 @@ export function createTelegramBridge({ home, manager, onCommand = null, onContro
 
   /** Telegram refused a block. A topic that is gone is made anew later; a group that is gone stops being used. */
   function sendProblem(target, error) {
+    if (target.agentId && store.state.chats[target.chatId]?.telegramChatId !== target.telegramChatId) return;
     if (error?.kind === 'unmapped') return;                       // the owner unmapped the chat: nothing to report
     const text = String(error?.description ?? error?.message ?? error);
     if (target.agentId && /thread not found|TOPIC_DELETED|TOPIC_ID_INVALID/i.test(text)) {
@@ -634,7 +708,7 @@ export function createTelegramBridge({ home, manager, onCommand = null, onContro
     const item = store.state.chats[chatId];
     if (!item?.telegramChatId || item.problem) return Promise.reject(telegramError('unmapped', 'errors.telegram.chatNotMapped'));
     if (item.topics?.[agentId]) return Promise.resolve(item.topics[agentId]);
-    const key = `${chatId}/${agentId}`;
+    const key = `${item.telegramChatId}/${chatId}/${agentId}`;
     if (topics.has(key)) return topics.get(key);
     const making = (async () => {
       const { agent } = describe(chatId, agentId);
@@ -656,18 +730,21 @@ export function createTelegramBridge({ home, manager, onCommand = null, onContro
     load(); describe(chatId, agentId);
     if (store.state.control?.chatId !== chatId || store.state.control?.agentId !== agentId) {
       controlRevision++;
+      questions.clear(form => form.target.private);
       voiceReplies?.cancel(job => job.target.private);
     }
     // Private input addresses this machine's controller, including one recreated
     // after deletion. An explicit stop still cancels jobs for the active chat.
     for (const job of voices) if (job.place.kind === 'control') Object.assign(job, { chatId, agentId });
     store.saveState(s => { s.control = { telegramChatId: s.control?.telegramChatId ?? null, chatId, agentId }; });
+    questions.restore(chatId);
     emit();
     return status().control;
   }
   function unbindControl() {
     load();
     controlRevision++;
+    questions.clear(form => form.target.private);
     voiceReplies?.cancel(job => job.target.private);
     store.saveState(s => { if (s.control) { s.control.chatId = null; s.control.agentId = null; } });
     emit();
@@ -736,6 +813,8 @@ export function createTelegramBridge({ home, manager, onCommand = null, onContro
       // The group is written down before anything else is asked of Telegram: a repeat finds it and makes no second group.
       const kept = existing?.telegramChatId === groupId ? existing.topics ?? {} : {};
       store.saveState(s => { s.chats[chatId] = { telegramChatId: groupId, title, topics: kept }; setProblem(s.chats[chatId], programText('service.telegram.groupChecking')); });
+      if (existing?.telegramChatId && existing.telegramChatId !== groupId)
+        outbox?.forget(item => item.chatId === chatId && item.telegramChatId !== groupId);
       try { await verifyGroup(client, groupId, bot.id); }
       catch (error) {
         if (halted()) throw halt();
@@ -750,6 +829,7 @@ export function createTelegramBridge({ home, manager, onCommand = null, onContro
         try { await ensureTopic(client, chatId, agent.id); } catch (error) { throw halted() ? halt() : error; }
         if (halted()) throw halt();
       }
+      questions.restore(chatId);
       emit();
       return view(chatId);
     })().finally(() => mapping.delete(chatId));
@@ -763,6 +843,7 @@ export function createTelegramBridge({ home, manager, onCommand = null, onContro
     voiceReplies?.cancel(job => !job.target.private && job.chatId === chatId);
     cancelVoices(job => job.chatId === chatId);
     unmaps.set(chatId, (unmaps.get(chatId) ?? 0) + 1);
+    questions.clear(form => !form.target.private && form.chatId === chatId);
     if (store.state.chats[chatId]) store.saveState(s => { delete s.chats[chatId]; });
     outbox?.forget(item => item.chatId === chatId);
     emit();

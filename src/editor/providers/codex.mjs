@@ -9,6 +9,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { PERMISSIONS, DriverError, IdleBoundary, driverError, describedFailure, discoveryError, lines, excerpt, findOnPath, fileExists, run, providerEnv, command } from './contract.mjs';
 import { canonicalPermission, permissionOptions } from '../permissions.mjs';
+import { questionsFor } from '../questions.mjs';
 import { codexInput } from './inputs.mjs';
 import { samePath } from '../session-binding.mjs';
 import { codexCost } from '../turn-cost.mjs';
@@ -135,8 +136,10 @@ function isModelError(info, message = '') {
     || /\bmodel (?:is not available|not found)\b|\b(?:unsupported|incompatible) reasoning effort\b|\breasoning effort\b[^.]*\b(?:not supported|incompatible)\b/i.test(message);
 }
 
-function startServer(executable, { cwd, env }) {
-  const [file, args] = command(executable, ['app-server', '--listen', 'stdio://']);
+function startServer(executable, { cwd, env }, interactive = false) {
+  // Per process only. Older builds ignore unknown config keys.
+  const flags = interactive ? ['-c', 'features.default_mode_request_user_input=true'] : [];
+  const [file, args] = command(executable, ['app-server', '--listen', 'stdio://', ...flags]);
   const child = spawn(file, args, { cwd, env, windowsHide: true, stdio: ['pipe', 'pipe', 'pipe'] });
   child.on('error', () => {});
   return child;
@@ -168,7 +171,7 @@ class CodexSession {
     this.modelFailure = null; this.deferredInput = [];
     this.idle = new IdleBoundary(() => this.isIdle());
     this.configuredPermission = null; this.turnPermission = null; this.permissionChange = null; this.permissionWaiter = null;
-    this.child = startServer(options.executable, options);
+    this.child = startServer(options.executable, options, true);
     this.child.stderr.setEncoding('utf8');
     this.child.stderr.on('data', data => { this.stderr = (this.stderr + data).slice(-2000); });
     this.rpc = new Rpc(this.child, { onNotification: message => this.guard(() => this.onNotification(message)), onRequest: message => this.guard(() => this.onRequest(message)) });
@@ -210,6 +213,10 @@ class CodexSession {
       throw new DriverError(options.resume ? 'resume-failed' : 'start-failed', text, { i18n });
     }
     this.threadId = result.thread.id;
+    if (!options.resume && options.sessionTitle) {
+      // Queue before the first input. Older servers may ignore or reject naming.
+      this.rpc.call('thread/name/set', { threadId: this.threadId, name: options.sessionTitle }, 2000).catch(() => {});
+    }
     this.currentModel = result.model ?? options.model;
     this.configuredPermission = permissionMode(result);
     this.reportPermissions();
@@ -424,7 +431,7 @@ class CodexSession {
   }
 
   /** The turn is known by its id from the answer to turn/start or from the notification, whichever comes first. */
-  begin(turnId) {
+  begin(turnId, completing = false) {
     const flight = this.startFlight;
     if (!flight || typeof turnId !== 'string' || !turnId || this.finished === turnId || (flight.turnId && flight.turnId !== turnId)) return;
     if (!this.turnId) {
@@ -435,6 +442,7 @@ class CodexSession {
       flight.models ??= new Set([this.currentModel]);
       this.turnPermission ??= this.configuredPermission;
       this.emit('turn-started', { turnId, ...(flight.observation && { turnKey: flight.observation.key }) });
+      if (!completing) this.emit('thinking', { turnId });
     }
     if (!this.stoppingInput && !this.inputBlock()) for (const held of this.waiting.splice(0)) this.steer(held);
   }
@@ -557,6 +565,19 @@ class CodexSession {
       this.emit('approval', { approvalId, status: 'requested', ...field('title', title), ...field('detail', detail ?? '') });
     };
     switch (method) {
+      case 'item/tool/requestUserInput': {
+        const fields = questionsFor('codex', params.questions);
+        if (!fields) break;
+        if (!this.turnId || params.threadId !== this.threadId || params.turnId !== this.turnId ||
+            this.stoppingInput || this.closing) return this.rpc.refuse(id, 'invalid or stale questions');
+        this.emit('question', { nativeId: id, fields, reply: answers => {
+          if (this.turnId !== params.turnId || this.stoppingInput || !this.child.stdin.writable)
+            throw driverError('conflict','errors.question.closed');
+          this.rpc.respond(id, { answers: answers ? Object.fromEntries(params.questions.map((q,i) =>
+            [q.id, { answers: answers[i] }])) : {} });
+        } });
+        return;
+      }
       case 'item/tool/call': {
         const tool = this.options.browserTool;
         const active = () => this.turnId && params.threadId === this.threadId &&
@@ -580,15 +601,17 @@ class CodexSession {
         return ask('legacy', `Shell: ${[].concat(params.command ?? []).join(' ').slice(0, 200)}`, params.reason ?? '');
       case 'applyPatchApproval':
         return ask('legacy', own('notices.driver.approvalFileChanges'), params.reason ?? '');
-      default:
-        this.rpc.refuse(id, `not supported by this client: ${method}`);
-        this.emit('notice', { level: 'warning', code: 'unsupported-request', ...programText('notices.driver.codexUnsupportedRequest', { method }) });
     }
+    this.rpc.refuse(id, `not supported by this client: ${method}`);
+    this.emit('notice', { level: 'warning', code: 'unsupported-request', ...programText('notices.driver.codexUnsupportedRequest', { method }) });
   }
 
   onNotification({ method, params = {} }) {
     if (this.closing || (params.threadId && this.threadId && params.threadId !== this.threadId)) return;
     switch (method) {
+      case 'serverRequest/resolved':
+        this.emit('question-closed', { nativeId: params.requestId });
+        return;
       case 'account/updated': return this.emit('limits-reset', {});
       case 'account/rateLimits/updated': return this.emit('limits', params);
       case 'model/rerouted':
@@ -626,7 +649,7 @@ class CodexSession {
         const flight = this.startFlight, turn = params.turn ?? {}, turnId = turn.id;
         if (!flight || params.threadId !== this.threadId || typeof turnId !== 'string' || !turnId || this.finished === turnId
             || (flight.turnId && flight.turnId !== turnId)) return;
-        if (!this.turnId) this.begin(turnId);                         // completion can precede start notification
+        if (!this.turnId) this.begin(turnId, true);                   // completion can precede start notification
         flight.completed = true;
         if (flight.acknowledged) this.startFlight = null;
         this.finished = turnId; this.turnId = null; this.approvals.clear();
@@ -650,6 +673,9 @@ class CodexSession {
         if (params.delta) this.emit('text', { itemId: params.itemId, channel: 'reasoning', delta: params.delta });
         return;
       case 'item/started': {
+        if (this.turnId && params.threadId === this.threadId && params.turnId === this.turnId &&
+            (params.item?.type === 'reasoning' || params.item?.type === 'userMessage'))
+          this.emit('thinking', { turnId: this.turnId });
         const tool = toolOf(params.item ?? {});
         if (tool) this.emit('tool', { itemId: params.item.id, name: tool.name, title: tool.title, status: 'started' });
         return;

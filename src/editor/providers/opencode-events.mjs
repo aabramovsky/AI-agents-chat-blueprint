@@ -35,15 +35,26 @@ export class OpenCodeTurn {
     this.sequences = new Set();
   }
 
-  accept(event) {
+  accept(event, provenInExecution = false) {
     const {type,data,durable} = event;
     if (Number.isSafeInteger(durable?.seq)) {
       if (this.sequences.has(durable.seq)) return;
       this.sequences.add(durable.seq);
     }
     if (type==='session.step.started') {
-      if (!this.steps.has(data.assistantMessageID))
-        this.steps.set(data.assistantMessageID,{model:openCodeModelId(data.model)});
+      const id=data.assistantMessageID;
+      let step=this.steps.get(id);
+      if (!step) {
+        step={model:openCodeModelId(data.model)};
+        this.steps.set(id,step);
+      }
+      // Keep partial usage data. Only a verified start can signal a live step,
+      // even if the same ID was first observed outside the sequenced stream.
+      if (provenInExecution && !this.detached && typeof id==='string' && id &&
+          !step.signalled && !Object.hasOwn(step,'usage')) {
+        step.signalled=true;
+        this.emit('thinking',{turnId:this.id});
+      }
     } else if (type==='session.step.ended'||type==='session.step.failed') {
       const step = this.steps.get(data.assistantMessageID)??{};
       if (Object.hasOwn(step,'usage')) return;

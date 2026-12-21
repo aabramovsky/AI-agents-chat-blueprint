@@ -228,16 +228,29 @@ export class Tasks {
       if (task.parent) result.titles[task.parent] = data.tasks[task.parent].title;
     }
     if (section === 'history') return { ...result, task, ...page(historyFor(data, taskId), offset) };
-    const branch = tree.get(taskId) ?? [];
-    const own = branch.filter(k => data.links[k].main.taskId === taskId);
-    const secondary = Object.keys(data.links).filter(k => data.links[k].others.some(o => o.taskId === taskId));
     if (!['own','branch','secondary'].includes(section)) invalid();
     const available = availability(this.manager, chat, data);
-    const list = (section === 'secondary' ? secondary : section === 'branch' ? branch : own).slice()
-      .sort((a,b) => data.facts[b].metrics.finished.localeCompare(data.facts[a].metrics.finished));
-    const pending = Object.values(data.flow?.starts ?? {}).filter(s => !s.end && s.taskId === taskId).length;
-    return { ...result, task, pending, summary: summary(data, branch), own: summary(data, own),
-      groups: breakdown(data, section === 'own' ? own : branch), secondary: secondary.length,
+    // Only retain one ordered page source per immutable revision. Availability
+    // and the referenced titles are checked for the requested rows on every read.
+    let list = view.last?.id === taskId && view.last.section === section ? view.last.list : null;
+    if (!offset || !list) {
+      const branch = tree.get(taskId) ?? [];
+      const own = (!offset || section === 'own') && branch.filter(k => data.links[k].main.taskId === taskId);
+      const secondary = (!offset || section === 'secondary') &&
+        Object.keys(data.links).filter(k => data.links[k].others.some(o => o.taskId === taskId));
+      if (!list) {
+        list = (section === 'secondary' ? secondary : section === 'branch' ? branch.slice() : own.slice())
+          .sort((a,b) => data.facts[b].metrics.finished.localeCompare(data.facts[a].metrics.finished));
+        view.last = {id:taskId, section, list};
+      }
+      if (!offset) Object.assign(result, {
+        pending: Object.values(data.flow?.starts ?? {}).filter(s => !s.end && s.taskId === taskId).length,
+        summary: summary(data, branch), own: summary(data, own),
+        ...(section !== 'secondary' && { groups: breakdown(data, section === 'own' ? own : branch) }),
+        secondary: secondary.length,
+      });
+    }
+    return { ...result, task,
       ...page(list, offset, key => {
         const link = data.links[key];
         if (result.titles) {

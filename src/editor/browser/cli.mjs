@@ -43,7 +43,7 @@ Keep the connection returned by capabilities or tabs. Pass it on subsequent requ
 On connection-changed run browser capabilities without connection. Recheck browser and target. Never replay the action.
 On choose-connection use browser sessions and pass the intended ID in {"op":"capabilities","connection":"…"}. Stop on denied.
 On busy the command was not sent. Recheck the target before trying later.
-On timeout-check-before-retry the connection closed for everyone. Check the outcome after access is granted again.
+On timeout-check-before-retry the action may have happened. Check the outcome before any further action. Never replay automatically.
 The following are JSON fields, not positional arguments.
 tabs [offset] [domain if domainFilter] returns total and a page. Example {"op":"tabs","connection":"…","domain":"mail.ru"}
 Only when advertised by capabilities (extension, All tabs):

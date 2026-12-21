@@ -23,8 +23,14 @@ export function writeAtomic(file, bytes, { rename = renameSync, durable = true, 
     // Node cannot open/flush a directory handle this way on Windows. The file
     // contents are still flushed there; this is not a hardware-failure guarantee.
     if (durable && process.platform !== 'win32') {
-      const dir = openSync(path.dirname(file), 'r');
-      try { fsyncSync(dir); } finally { closeSync(dir); }
+      try {
+        const dir = openSync(path.dirname(file), 'r');
+        try { fsyncSync(dir); } finally { closeSync(dir); }
+      } catch (error) {
+        // Callers must not infer that the previous contents are still visible.
+        error.atomicPublished = true;
+        throw error;
+      }
     }
   } finally {
     if (owned) { try { unlinkSync(temporary); } catch { /* retain the original failure */ } }

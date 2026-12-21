@@ -8,7 +8,8 @@
 //       models: [{ id, label, efforts[], defaultEffort, isDefault }]
 //   open(options, emit)            -> session
 //       options: { executable, cwd, addDirs[], model, effort, permissions, instructions,
-//                  resume (provider session id or null), env, dataDir, profileId? }
+//                  resume (provider session id or null), env, dataDir, profileId?,
+//                  providerVersion?, sessionTitle? (new sessions only) }
 //
 // A session:
 //
@@ -36,6 +37,7 @@
 // (session, prompt, update, permission request, cancel, load), so an ACP driver can be added later:
 //
 //   turn-started   { turnId }
+//   thinking       { turnId } transient signal of a provider starting work, never local send/queue
 //   limits         raw local event filtered by Manager before storage or display
 //   limits-reset   authentication changed; discard old live samples
 //   context-window { turnId, contextWindow: { used, limit } | null }  latest call, transient until completion
@@ -59,6 +61,12 @@ import { describedText, programText } from '../layout.mjs';
 
 export const PERMISSIONS = ['full', 'edits', 'ask'];
 export const OUTPUT_EXCERPT = 2000;
+
+export function sessionTitle(project, chat, participant) {
+  const parts = [project, chat, participant].map(name =>
+    name.replace(/[\x00-\x1f\x7f-\x9f\u2028-\u202e\u2066-\u2069]+/g, ' ').trim());
+  return '[AC]' + parts.join('-');
+}
 
 export class DriverError extends Error {
   constructor(code, message, { i18n = null } = {}) { super(message); this.code = code; if (i18n) this.i18n = i18n; }

@@ -8,6 +8,7 @@ import { lstat, open, readdir, unlink } from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
 import { PERMISSIONS, DriverError, IdleBoundary, driverError, describedFailure, discoveryError, lines, excerpt, toolTitle, findOnPath, fileExists, run, providerEnv, command } from './contract.mjs';
+import { questionsFor } from '../questions.mjs';
 import { canonicalPermission, permissionOptions } from '../permissions.mjs';
 import { claudeInput } from './inputs.mjs';
 import { samePath } from '../session-binding.mjs';
@@ -22,6 +23,12 @@ const MODE_ARGS = { full: ['--dangerously-skip-permissions'], edits: ['--permiss
   ask: ['--permission-mode', 'manual'], manual: ['--permission-mode', 'manual'], auto: ['--permission-mode', 'auto'], plan: ['--permission-mode', 'plan'] };
 const FROM_MODE = { bypassPermissions: 'full', acceptEdits: 'edits', default: 'manual', manual: 'manual', auto: 'auto', plan: 'plan' };
 const STREAM = ['-p', '--input-format', 'stream-json', '--output-format', 'stream-json', '--verbose'];
+function supportsName(version) {
+  // The session --name flag was introduced in Claude Code 2.1.76.
+  if (!/^\d+\.\d+\.\d+$/.test(version)) return false;
+  const [major, minor, patch] = version.split('.').map(Number);
+  return major > 2 || (major === 2 && (minor > 1 || (minor === 1 && patch >= 76)));
+}
 const START_TIMEOUT_MS = 60000;
 const EFFORT_ENV = 'CLAUDE_CODE_EFFORT_LEVEL';
 const EFFORT_SETTINGS = ['--settings', JSON.stringify({ env: { [EFFORT_ENV]: '' } })];
@@ -66,7 +73,7 @@ class ClaudeSession {
   constructor(options, emit) {
     this.emit = emit; this.options = options;
     this.id = options.resume ?? randomUUID();
-    this.busy = false; this.turn = 0; this.turnId = null; this.unreplayed = new Set(); this.observations = new Map(); this.interrupting = false; this.closing = false;
+    this.busy = false; this.turn = 0; this.turnId = null; this.unreplayed = new Set(); this.observations = new Map(); this.interrupting = null; this.closing = false;
     this.blocks = new Map();               // message id -> number of content blocks seen
     this.tools = new Map();                // tool use id -> { name, title }
     this.requests = new Map();             // approval id -> the tool input to return on allow
@@ -82,6 +89,7 @@ class ClaudeSession {
       ...(options.effort ? ['--effort', options.effort] : []),
       ...(options.instructions ? ['--append-system-prompt', options.instructions] : []),
       ...(options.addDirs ?? []).flatMap(dir => ['--add-dir', dir]),
+      ...(!options.resume && options.sessionTitle && supportsName(options.providerVersion) ? ['--name', options.sessionTitle] : []),
       ...(options.resume ? ['--resume', options.resume] : ['--session-id', this.id])];
     this.child = spawn(...command(options.executable, args), { cwd: options.cwd, env: this.processEnv, windowsHide: true, stdio: ['pipe', 'pipe', 'pipe'] });
     this.child.stdin.on('error', () => {});                         // a closed pipe shows as the exit below
@@ -111,6 +119,7 @@ class ClaudeSession {
     });
     this.ready.catch(() => {});
     this.exited.then(code => {
+      this.interrupting = null;
       this.stopInput();
       for (const pending of this.controls.values()) { clearTimeout(pending.timer); pending.reject(driverError('not-running', 'errors.driver.claudeEnded')); }
       this.controls.clear();
@@ -282,10 +291,11 @@ class ClaudeSession {
   }
 
   async interrupt() {
-    if (!this.busy) return;
+    if (!this.busy || this.interrupting) return;
     this.candidate = null;
-    this.interrupting = true;
-    this.write({ type: 'control_request', request_id: `interrupt-${randomUUID()}`, request: { subtype: 'interrupt' } });
+    const id = `interrupt-${randomUUID()}`;
+    this.write({ type: 'control_request', request_id: id, request: { subtype: 'interrupt' } });
+    this.interrupting = {id, turn: this.turnId, confirmed: false, questions: new Map()};
   }
 
   approve(approvalId, decision) {
@@ -309,6 +319,20 @@ class ClaudeSession {
     if (this.identityFailure || (event.session_id && event.session_id !== this.id && !(event.type === 'system' && event.subtype === 'init'))) return;
     switch (event.type) {
       case 'control_response':
+        // A refusal leaves the current question open. Success still needs a terminal result.
+        if (this.interrupting && this.interrupting.turn === this.turnId &&
+            event.response?.request_id === this.interrupting.id) {
+          const pending = this.interrupting;
+          if (pending.confirmed) return;
+          if (event.response.subtype === 'error') {
+            this.interrupting = null;
+            for (const question of pending.questions.values()) this.emit('question', question);
+          } else if (event.response.subtype === 'success') {
+            pending.confirmed = true;
+            pending.questions.clear();
+          }
+          return;
+        }
         if (this.controls.has(event.response?.request_id)) {
           const pending = this.controls.get(event.response.request_id);
           this.controls.delete(event.response.request_id); clearTimeout(pending.timer);
@@ -327,6 +351,10 @@ class ClaudeSession {
           if (event.response.subtype === 'success') this.child.emit('initialized', event.response.response ?? {});
         }
         return;
+      case 'control_cancel_request':
+        this.interrupting?.questions.delete(event.request_id);
+        this.emit('question-closed', { nativeId: event.request_id });
+        return;
       case 'control_request': return this.onRequest(event);
       case 'system': return this.onSystem(event);
       case 'stream_event': return this.onStream(event);
@@ -344,6 +372,27 @@ class ClaudeSession {
     const request = event.request ?? {};
     if (request.subtype !== 'can_use_tool') {
       this.write({ type: 'control_response', response: { subtype: 'error', request_id: event.request_id, error: `unsupported request: ${request.subtype}` } });
+      return;
+    }
+    if (request.tool_name === 'AskUserQuestion') {
+      const { questions } = request.input ?? {};
+      const fields = questionsFor('claude', questions);
+      const turn = this.turnId;
+      const send = response => this.write({ type: 'control_response', response: {
+        subtype: 'success', request_id: event.request_id, response,
+      } });
+      if (this.interrupting?.confirmed) return send({ behavior: 'deny', message: 'Turn interrupted' });
+      if (!turn || !fields) return send({ behavior: 'deny', message: 'Invalid question' });
+      const question = { nativeId: event.request_id, fields, reply: answers => {
+        if (turn !== this.turnId || !this.child.stdin.writable) throw driverError('conflict','errors.question.closed');
+        if (this.interrupting) throw Object.assign(driverError('conflict','errors.question.closed'), {questionPending:true});
+        if (!answers) return send({ behavior: 'deny', message: 'User skipped the question' });
+        send({ behavior: 'allow', updatedInput: { ...request.input,
+          answers: Object.fromEntries(questions.map((q,i) => [q.question, answers[i].join(', ')])) } });
+      } };
+      // Don't answer on the owner's behalf or publish a transient form to Telegram.
+      if (this.interrupting) this.interrupting.questions.set(question.nativeId, question);
+      else this.emit('question', question);
       return;
     }
     this.requests.set(event.request_id, request.input ?? {});
@@ -411,6 +460,8 @@ class ClaudeSession {
         (!this.seenMessages.has(id) || this.turnMessages.has(id))) {
       const model = message.model ?? this.turnMessages.get(id);
       if (model !== '<synthetic>') {
+        if (stream && !this.seenMessages.has(id) && !this.turnMessages.has(id) && !this.closing && !this.interrupting)
+          this.emit('thinking', { turnId: this.turnId });
         if (this.turnMessages.has(id) || this.turnMessages.size < 256) this.turnMessages.set(id, model);
         else this.measurement.truncated = true;
         this.measurement.claude({ ...message, model }, Boolean(model));
@@ -507,7 +558,7 @@ class ClaudeSession {
     if (!this.started && event.is_error) { this.child.emit('refused', String(event.result || (event.errors ?? []).join('; ') || event.subtype)); return; }
     if (!this.busy) return;
     const interrupted = this.interrupting;
-    this.interrupting = false;
+    this.interrupting = null;
     const outcome = interrupted ? { outcome: 'interrupted' }
       : event.subtype === 'success' && !event.is_error ? { outcome: 'ok' }
         : { outcome: 'failed', error: String(event.result || (event.errors ?? []).join('; ') || event.subtype || 'error').slice(0, 1000) };

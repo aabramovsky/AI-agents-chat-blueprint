@@ -104,14 +104,14 @@ export function showTasks({ el, button, api, messageText, chat, source, initial 
 
   const ui = windowFor(tr(source ? 'assign' : 'title'), Boolean(source));
   const { d, content, note, controls } = ui;
-  let version, epoch = 0, busy = false, form, viewer, section = 'own', current = initial, search = '';
+  let version, epoch = 0, busy = false, form, viewer, section = 'own', current = initial, requested = initial, search = '';
   const selected = new Map(), groups = new Set();
-  let tasks = new Map(), loaded;
+  let tasks = new Map(), loaded, pendingRevision;
   const name = id => id ? (tasks.get(id)?.title ?? '') + ' · ' + id.slice(0, 6) : tr('none');
   const options = (except, closed = false) => [...tasks.values()].filter(a => a.id !== except && (closed || !a.closed))
     .map(task => [task.id, name(task.id)]);
   function refreshButton() {
-    return button(t('ui.common.refresh'), () => load(current, true), 'quiet small');
+    return button(t('ui.common.refresh'), () => load(current, { explicit: true }), 'quiet small');
   }
 
   function target(body, except, create = 'create') {
@@ -151,7 +151,7 @@ export function showTasks({ el, button, api, messageText, chat, source, initial 
     }
   }
 
-  // Editing and reviewing changes need the complete set of names and choices.
+  // Only forms with task pickers and cross-task previews need the directory.
   // Never mix these with a different revision of the open task.
   async function ensureDirectory(caller) {
     const serial = epoch;
@@ -173,7 +173,8 @@ export function showTasks({ el, button, api, messageText, chat, source, initial 
     caller.note.textContent = '';
     const revision = version;
     try {
-      if (!loaded && current && !source && !await ensureDirectory(caller)) return;
+      if (!loaded && current && !source && !['requirements','assess','annotate'].includes(body.kind) &&
+          !await ensureDirectory(caller)) return;
       const preview = await api(url + '/preview', 'POST', { ...body, revision });
       if (!caller.d.open || !d.open) return;
       const confirm = windowFor(tr('review'));
@@ -235,7 +236,7 @@ export function showTasks({ el, button, api, messageText, chat, source, initial 
   async function edit(kind) {
     const x = form = windowFor(tr(kind), true);
     x.d.addEventListener('close', () => { form = null; }, { once: true });
-    if (!loaded) {
+    if (!loaded && ['edit','move','mixed','group'].includes(kind)) {
       x.note.textContent = t('ui.tasks.calculating');
       if (!await ensureDirectory(x)) return;
       x.note.textContent = '';
@@ -498,19 +499,22 @@ export function showTasks({ el, button, api, messageText, chat, source, initial 
     append(data);
   }
 
-  async function load(id, explicit = false) {
+  async function load(id, { explicit = false, verifyTarget = false, revision } = {}) {
+    requested = id;
+    pendingRevision = revision;
     const serial = ++epoch;
     note.textContent = t('ui.tasks.calculating');
+    const team = section === 'team' || section === 'unresolved';
+    const fromDirectory = !explicit && !!loaded;
     try {
       const preservePosition = !explicit && id === current && !source &&
         content.dataset.section === section && version !== undefined;
       const top = content.scrollTop, focus = preservePosition && d.contains(document.activeElement)
         ? [...d.querySelectorAll('button,input,select')].indexOf(document.activeElement) : -1;
-      const team = section === 'team' || section === 'unresolved';
       // A direct link needs only the card. Back, team and assignment views
       // use the full directory and share it for the rest of this revision.
-      let catalog = !explicit && loaded ? { all: loaded, entries: tasks } : null;
-      if (!catalog && (!id || team || source)) {
+      let catalog = fromDirectory ? { all: loaded, entries: tasks } : null;
+      if (!catalog && (!id || team || source || verifyTarget)) {
         catalog = await directory(serial);
         if (!catalog || serial !== epoch || !d.open) return;
       }
@@ -525,9 +529,9 @@ export function showTasks({ el, button, api, messageText, chat, source, initial 
       const inputs = preserve ? [...content.querySelectorAll('input,select')].map(e => e.value) : [];
       version = all.revision;
       loaded = catalog?.all;
-      current = id;
+      current = requested = id;
       tasks = catalog?.entries ?? new Map([[id, data.task]]);
-      for (const key of groups) if (!tasks.has(key)) groups.delete(key);
+      if (catalog) for (const key of groups) if (!tasks.has(key)) groups.delete(key);
       if (!team && !id && section !== 'own') section = 'own';
       ui.heading.textContent = source ? tr('assign') : id ? name(id) : tr('title');
       content.replaceChildren(); controls.replaceChildren();
@@ -557,11 +561,21 @@ export function showTasks({ el, button, api, messageText, chat, source, initial 
     } catch (e) {
       if (serial !== epoch) return;
       loaded = null;
+      // A cached revision may be stale. Retry that card without the revision
+      // first. A direct read has no revision to drop, so check the directory.
+      if (id && !verifyTarget && !source && !form && !viewer && !team
+          && ['conflict','not-found'].includes(e.code)) {
+        const staleRevision = fromDirectory && e.code === 'conflict';
+        return load(id, { explicit: true, verifyTarget: !staleRevision, revision });
+      }
+      requested = current;
       note.textContent = e.message;
       if (!controls.childElementCount) {
         controls.append(refreshButton());
         if (id && !source) controls.append(small('back', () => load(null)));
       }
+    } finally {
+      if (serial === epoch) pendingRevision = undefined;
     }
   }
 
@@ -571,7 +585,10 @@ export function showTasks({ el, button, api, messageText, chat, source, initial 
     if (source || form || viewer || selected.size || groups.size || busy) {
       if (form) form.note.textContent = tr('refresh');
       note.textContent = tr('refresh');
-    } else load(current);
+    } else if (revision == null || revision !== pendingRevision) {
+      // Navigation resets pendingRevision. Only coalesce notifications for the ongoing read.
+      load(requested, { revision });
+    }
   });
   d.addEventListener('close', () => { viewer?.close(); form?.d.close(); }, { once: true });
   load(initial);

@@ -1,11 +1,12 @@
 import { RetainedHistory } from './retained-history.mjs';
+import { readRegularFile, readSound } from './sounds.mjs';
 import { Comparisons } from './comparisons.mjs';
 import { Tasks } from './tasks.mjs';
 import { TurnViews } from './turn-view.mjs';
 import { HistoryProposals } from './history-proposals.mjs';
 import { TurnSelections } from './turn-selections.mjs';
 import { createServer } from "node:http";
-import { randomBytes, timingSafeEqual } from "node:crypto";
+import { createHmac, randomBytes, timingSafeEqual } from "node:crypto";
 import {
   readFileSync,
   writeFileSync,
@@ -18,7 +19,7 @@ import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { execFile } from "node:child_process";
 import { resolveLink, linkContext, markdownImage } from "./links.mjs";
-import { openSystemLink } from "./native/desktop.mjs";
+import { openSystemLink, windowsSoundReader } from "./native/desktop.mjs";
 import { COPY_LIMIT } from "./attachments.mjs";
 import { homePaths, editorError } from "./layout.mjs";
 import { createCommands } from "./commands.mjs";
@@ -26,7 +27,6 @@ import { readLanguage, normalizeLanguage, renderMessage, renderFields } from '..
 import { localizeHtml } from '../i18n/html.mjs';
 
 const HERE = dirname(fileURLToPath(import.meta.url));
-const COOKIE = "achat_editor_session";
 const MAX_BODY = 1024 * 1024;
 const assets = new Map([
   ["/", ["index.html", "text/html; charset=utf-8"]],
@@ -43,6 +43,9 @@ const assets = new Map([
   ["/permission-modes.js", ["../permissions.mjs", "text/javascript; charset=utf-8"]],
   ["/attachments.js", ["attachments.js", "text/javascript; charset=utf-8"]],
   ["/appearance.js", ["appearance.js", "text/javascript; charset=utf-8"]],
+  ["/sounds.js", ["sounds.js", "text/javascript; charset=utf-8"]],
+  ["/sounds/finished.wav", ["sounds/finished.wav", "audio/wav"]],
+  ["/sounds/attention.wav", ["sounds/attention.wav", "audio/wav"]],
   ["/task-control.js", ["task-control.js", "text/javascript; charset=utf-8"]],
   ["/task-marker.js", ["task-marker.js", "text/javascript; charset=utf-8"]],
   ["/history-proposals.js", ["history-proposals.js", "text/javascript; charset=utf-8"]],
@@ -52,7 +55,10 @@ const assets = new Map([
   ["/turn-selection.js", ["turn-selection.js", "text/javascript; charset=utf-8"]],
   ["/sidebar.js", ["sidebar.js", "text/javascript; charset=utf-8"]],
   ["/limits.js", ["limits.js", "text/javascript; charset=utf-8"]],
+  ["/questions.mjs", ["../questions.mjs", "text/javascript; charset=utf-8"]],
+  ["/questions.js", ["questions.js", "text/javascript; charset=utf-8"]],
   ["/composer-resize.js", ["composer-resize.js", "text/javascript; charset=utf-8"]],
+  ["/hints.js", ["hints.js", "text/javascript; charset=utf-8"]],
   ["/tool-rail.js", ["tool-rail.js", "text/javascript; charset=utf-8"]],
   ["/style.css", ["style.css", "text/css; charset=utf-8"]],
   ["/favicon.ico", ["icon.ico", "image/vnd.microsoft.icon"]],
@@ -116,12 +122,29 @@ function atomicJson(file, value) {
   });
   renameSync(tmp, file);
 }
+// Cookies on 127.0.0.1 are shared across ports. Keep different Managers independent.
+function cookieName(req) {
+  return "achat_editor_session_" + req.socket.localPort;
+}
 function cookie(req) {
+  const prefix = cookieName(req) + "=";
   return (req.headers.cookie || "")
     .split(";")
     .map((x) => x.trim())
-    .find((x) => x.startsWith(`${COOKIE}=`))
-    ?.slice(COOKIE.length + 1);
+    .find((x) => x.startsWith(prefix))
+    ?.slice(prefix.length);
+}
+
+// Each launched window gets a fresh signed nonce. Keep one signing key per
+// authenticated profile, without accumulating keys for windows that have closed.
+function windowKey(signingKey, nonce = secret()) {
+  return nonce + "." + createHmac("sha256", signingKey).update(nonce).digest("hex");
+}
+function requireWindowKey(req, signingKey) {
+  const key = req.headers["x-attachment-key"];
+  if (typeof key !== "string" || !/^[0-9a-f]{64}\.[0-9a-f]{64}$/.test(key) ||
+      !equal(key, windowKey(signingKey, key.slice(0, 64))))
+    throw failKey("errors.attachments.pathNeedsLauncher", "forbidden");
 }
 export async function pickFolder() {
   if (process.platform !== "win32")
@@ -181,6 +204,7 @@ export async function startServer({
   ui = join(HERE, "ui"),
   port = 0,
   folderPicker = pickFolder,
+  readSoundBytes = process.platform === 'win32' ? windowsSoundReader(home) : readRegularFile,
   linkOpener = (link) => openSystemLink(home, link),
   publish = true,
   telegramService = null,
@@ -191,7 +215,26 @@ export async function startServer({
     instanceId = secret(),
     windows = new Map(),
     sessions = new Map(),
-    streams = new Set();
+    streams = new Set(),
+    soundWindows = new Map();
+  function soundSnapshot(sounds = manager.sounds) {
+    return { sounds, soundRevision: manager.soundRevision };
+  }
+  // Prefer confirmed audio. If every context is blocked or still connecting,
+  // a single window can try the live cue and explain how to enable audio.
+  function notifySound(kind) {
+    let target;
+    for (const { response, ready } of soundWindows.values()) {
+      if (response.destroyed || response.writableEnded) continue;
+      target ??= response;
+      if (ready) { target = response; break; }
+    }
+    if (!target) return;
+    // The manager already checked 'enabled'. A different window can have
+    // just changed the path while the selected player's state read is pending.
+    const path = manager.sounds[kind].path;
+    target.write(`event: sound\ndata: ${JSON.stringify({ kind, path })}\n\n`);
+  }
   let origin,
     host,
     closing = false,
@@ -248,7 +291,7 @@ export async function startServer({
     res.setHeader("X-Frame-Options", "DENY");
     res.setHeader(
       "Content-Security-Policy",
-      "default-src 'self'; script-src 'self'; style-src 'self'; img-src 'self' data:; connect-src 'self'; object-src 'none'; base-uri 'none'; frame-ancestors 'none'",
+      "default-src 'self'; script-src 'self'; style-src 'self'; img-src 'self' data:; media-src 'self' blob:; connect-src 'self'; object-src 'none'; base-uri 'none'; frame-ancestors 'none'",
     );
     try {
       if (req.headers.host !== host)
@@ -276,6 +319,8 @@ export async function startServer({
           pid: process.pid,
         });
       }
+      const session = cookie(req);
+      const signingKey = sessions.get(session);
       if (url.pathname === "/api/auth" && req.method === "POST") {
         const { key } = await body(req);
         const expires = typeof key === "string" ? windows.get(key) : null;
@@ -287,15 +332,18 @@ export async function startServer({
             { key: 'server.auth.denied' },
           );
         windows.delete(key);
-        const session = secret();
-        const attachmentKey = secret();
-        sessions.set(session, attachmentKey);
+        // A second window in the same WebView profile must not replace the
+        // cookie backing previously opened windows and their pending operations.
+        const profile = signingKey ? session : secret();
+        const keyForProfile = signingKey ?? secret();
+        if (!signingKey) sessions.set(profile, keyForProfile);
+        const attachmentKey = windowKey(keyForProfile);
         return json(
           res,
           200,
           { ok: true, attachmentKey },
           {
-            "Set-Cookie": `${COOKIE}=${session}; HttpOnly; SameSite=Strict; Path=/`,
+            "Set-Cookie": `${cookieName(req)}=${profile}; HttpOnly; SameSite=Strict; Path=/`,
           },
         );
       }
@@ -309,7 +357,7 @@ export async function startServer({
         res.end(name === 'index.html' ? localizeHtml(contents.toString('utf8'), language()) : contents);
         return;
       }
-      if (!sessions.has(cookie(req)))
+      if (!signingKey)
         throw fail(
           // i18n-exempt: the older canonical text; a person reads server.auth.denied
           "Откройте редактор через launcher, чтобы подключиться.",
@@ -340,12 +388,13 @@ export async function startServer({
       if (attachmentPath) {
         const agentId = url.searchParams.get('agent');
         if (req.method === 'POST' && !agentId) throw failKey('errors.attachments.noAgent');
+        const upload = req.method === "POST" && !attachmentPath[2];
+        const byPath = upload && (req.headers["content-type"] || "").startsWith("application/json");
+        if (byPath) requireWindowKey(req, signingKey);
         const store = manager.attachments(decodeURIComponent(attachmentPath[1]), agentId);
-        if (req.method === "POST" && !attachmentPath[2]) {
+        if (upload) {
           let attachment;
-          if ((req.headers["content-type"] || "").startsWith("application/json")) {
-            if (req.headers['x-attachment-key'] !== sessions.get(cookie(req)))
-              throw failKey('errors.attachments.pathNeedsLauncher', 'forbidden');
+          if (byPath) {
             const data = await body(req);
             if (typeof data.path !== "string") throw failKey("errors.attachments.pathRequired");
             attachment = await store.add({ path: data.path });
@@ -378,7 +427,8 @@ export async function startServer({
       }
       if (url.pathname === "/api/state" && req.method === "GET")
         return json(res, 200, {
-          ...manager.snapshot(),
+          ...manager.snapshot({withQuestions:true}),
+          ...soundSnapshot(),
           dataDir: home,
           providers: providersView(catalogue),
           machines: machinesSummary(),
@@ -391,6 +441,38 @@ export async function startServer({
         return json(res, 200, { sidebar: manager.configureSidebar(await body(req)) });
       if (url.pathname === '/api/settings/appearance' && req.method === 'PATCH')
         return json(res, 200, { appearance: manager.configureAppearance(await body(req)) });
+      if (url.pathname === '/api/settings/sounds' && req.method === 'PATCH') {
+        requireWindowKey(req, signingKey);
+        return json(res, 200, soundSnapshot(manager.configureSounds(await body(req))));
+      }
+      if (url.pathname === '/api/settings/sounds/ready' && req.method === 'POST') {
+        requireWindowKey(req, signingKey);
+        const { channel, ready, seq } = await body(req) ?? {};
+        const window = soundWindows.get(channel);
+        if (typeof ready !== 'boolean' || !Number.isSafeInteger(seq) || seq < 1)
+          throw failKey('settings.sounds.invalid');
+        // A late report from a closed stream or older state cannot win.
+        if (window && window.owner === signingKey && seq > window.seq) {
+          window.ready = ready;
+          window.seq = seq;
+        }
+        return json(res, 200, { ok: true });
+      }
+      if (url.pathname === '/api/settings/sounds/audio' && req.method === 'POST') {
+        requireWindowKey(req, signingKey);
+        const input = await body(req);
+        if (res.destroyed) return;
+        const controller = new AbortController();
+        const cancel = () => controller.abort();
+        res.once('close', cancel);
+        const bytes = await readSound(input?.path, readSoundBytes, controller.signal).catch(() => null);
+        res.off('close', cancel);
+        if (controller.signal.aborted || res.destroyed) return;
+        if (!bytes) throw failKey('settings.sounds.invalid');
+        res.writeHead(200, { 'Content-Type': 'application/octet-stream', 'Content-Length': bytes.length,
+          'Cache-Control': 'no-store', 'Content-Security-Policy': "default-src 'none'" });
+        return res.end(bytes);
+      }
       if (url.pathname === '/api/settings/language' && req.method === 'PATCH')
         return json(res, 200, manager.configureLanguage(await body(req)));
       if (url.pathname === "/api/discover" && req.method === "POST") {
@@ -401,7 +483,7 @@ export async function startServer({
       if (past && req.method === 'POST') {
         const input = await body(req);
         try {
-          const value = await retained.request(cookie(req),past[1],input);
+          const value = await retained.request(session,past[1],input);
           if (past[1] !== 'preview') return json(res,200,value);
           res.writeHead(200,{'Content-Type':value.mime,'Content-Length':value.bytes.length,
             'Cache-Control':'no-store','X-Content-Type-Options':'nosniff','Content-Security-Policy':"default-src 'none'"});
@@ -413,7 +495,7 @@ export async function startServer({
         const payload = req.method === 'POST' ? await body(req) : null;
         try {
           if (req.method === 'POST' && !payload) throw failKey('errors.tasks.invalid');
-          const result = await comparisons.request(cookie(req),comparison[1],url.searchParams,payload);
+          const result = await comparisons.request(session,comparison[1],url.searchParams,payload);
           if (comparison[1] !== 'preview') return json(res,result.accepted ? 202 : 200,result);
           res.writeHead(200, { 'Content-Type':result.mime, 'Content-Length':result.bytes.length,
             'Cache-Control':'no-store','X-Content-Type-Options':'nosniff','Content-Security-Policy':"default-src 'none'" });
@@ -428,7 +510,7 @@ export async function startServer({
         const payload = req.method === 'POST' ? await body(req) : null;
         try {
           if (req.method === 'POST' && !payload) throw failKey('errors.tasks.invalid');
-          const value = await proposals.request(cookie(req),decodeURIComponent(historyPath[1]),historyPath[2],url.searchParams,payload);
+          const value = await proposals.request(session,decodeURIComponent(historyPath[1]),historyPath[2],url.searchParams,payload);
           return json(res,value.accepted ? 202 : 200,value);
         } catch (error) {
           if (error.i18n) throw error;
@@ -448,7 +530,7 @@ export async function startServer({
             const result = url.searchParams.size ? manager.accounting.page(chat,options) : manager.teamLinks.onOpen(chat);
             return json(res,200,await result);
           }
-          return json(res, 200, await tasks.request(cookie(req), chatId, taskPath[2], url.searchParams, payload));
+          return json(res, 200, await tasks.request(session, chatId, taskPath[2], url.searchParams, payload));
         } catch (error) {
           if (error.i18n) throw error;
           throw failKey('errors.tasks.changed', 'conflict');
@@ -458,7 +540,7 @@ export async function startServer({
       if (selectionPath && ['GET', 'POST'].includes(req.method)) {
         const payload = req.method === 'POST' ? await body(req) : null;
         try {
-          const result = selections.request(cookie(req), decodeURIComponent(selectionPath[1]),
+          const result = selections.request(session, decodeURIComponent(selectionPath[1]),
             decodeURIComponent(selectionPath[2]), selectionPath[3] ?? '', url.searchParams, payload);
           if (!result.bytes) return json(res, result.jobId && payload ? 202 : 200, result);
           res.writeHead(200, { 'Content-Type': result.mime, 'Content-Length': result.bytes.length,
@@ -472,7 +554,7 @@ export async function startServer({
       const turnPath = url.pathname.match(/^\/api\/chats\/([^/]+)\/agents\/([^/]+)\/turns\/([^/]+)(?:\/(preview|export))?$/);
       if (turnPath && req.method === (turnPath[4] === "export" ? "POST" : "GET")) {
         if (turnPath[4] === "export" && Object.keys(await body(req)).length) throw failKey("errors.turn.invalid");
-        const result = turnViews.request(cookie(req), decodeURIComponent(turnPath[1]), decodeURIComponent(turnPath[2]),
+        const result = turnViews.request(session, decodeURIComponent(turnPath[1]), decodeURIComponent(turnPath[2]),
           turnPath[3], url.searchParams, turnPath[4]);
         if (turnPath[4] !== "preview") return json(res, 200, result);
         res.writeHead(200, { "Content-Type": result.mime, "Content-Length": result.bytes.length,
@@ -521,7 +603,8 @@ export async function startServer({
             throw fail("Invalid event cursor");
           cursors[match[1]] = Number(match[2]);
         }
-        let replaying = true;
+        if (res.destroyed || res.writableEnded) return;
+        let replaying = true, timer, soundChannel;
         const buffer = [];
         const emit = (event) => {
           if (event.chatId !== chatId) return;
@@ -539,30 +622,42 @@ export async function startServer({
           res.write(`${id}event: agent\ndata: ${JSON.stringify(event)}\n\n`);
         };
         const agentListener = (event) => {
-          if (replaying) buffer.push(event);
-          else emit(event);
+          if (!replaying) emit(event);
+          else if (event.chatId === chatId) buffer.push(event);
         };
         const stateListener = (event) => {
-          if (!replaying)
-            res.write(`event: state\ndata: ${JSON.stringify(event)}\n\n`);
+          if (replaying) return;
+          const data = soundChannel && event.scope === 'sounds' ? { ...event, ...soundSnapshot() } : event;
+          res.write(`event: state\ndata: ${JSON.stringify(data)}\n\n`);
+        };
+        const thinkingListener = (event) => {
+          if (!replaying && event.chatId === chatId)
+            res.write(`event: thinking\ndata: ${JSON.stringify(event)}\n\n`);
         };
         manager.events.on("event", agentListener);
         manager.events.on("state", stateListener);
+        if (chatId) manager.events.on("thinking", thinkingListener);
         const cleanup = () => {
+          clearInterval(timer);
+          buffer.length = 0;
           manager.events.off("event", agentListener);
           manager.events.off("state", stateListener);
+          manager.events.off("thinking", thinkingListener);
+          if (soundChannel) soundWindows.delete(soundChannel);
           streams.delete(res);
         };
+        // The window can close before even the first page or headers are ready.
+        res.once("close", cleanup);
+        streams.add(res);
         try {
           const pages = [];
           for (const agent of chat?.agents || []) {
             const options = supplied
               ? { after: cursors[agent.id], limit: 1000 }
               : { tail: 200, limit: 1000 };
-            pages.push({
-              agent,
-              page: await manager.history(chatId, agent.id, options),
-            });
+            const page = await manager.history(chatId, agent.id, options);
+            if (res.destroyed || res.writableEnded) return;
+            pages.push({ agent, page });
           }
           res.writeHead(200, {
             "Content-Type": "text/event-stream",
@@ -570,7 +665,6 @@ export async function startServer({
             Connection: "keep-alive",
           });
           res.write(": connected\n\n");
-          streams.add(res);
           for (let { agent, page } of pages) {
             while (true) {
               for (const event of page.events) emit(event);
@@ -579,19 +673,26 @@ export async function startServer({
                 after: cursors[agent.id],
                 limit: 1000,
               });
+              if (res.destroyed || res.writableEnded) return;
             }
           }
           replaying = false;
           buffer.forEach(emit);
-          res.write("event: state\ndata: {}\n\n");
-          const timer = setInterval(() => res.write(": keep-alive\n\n"), 20000);
+          buffer.length = 0;
+          // Only current activity survives replay or reconnect, regardless of the history cursor.
+          const initial = chatId ? { thinking: manager.thinkingAgents(chatId) } : {};
+          if (url.searchParams.get("sounds") === "1") {
+            initial.soundChannel = soundChannel = secret();
+            Object.assign(initial, soundSnapshot());
+            soundWindows.set(soundChannel, { response: res, owner: signingKey, ready: false, seq: 0 });
+          }
+          res.write(`event: state\ndata: ${JSON.stringify(initial)}\n\n`);
+          timer = setInterval(() => res.write(": keep-alive\n\n"), 20000);
           timer.unref();
-          req.on("close", () => {
-            clearInterval(timer);
-            cleanup();
-          });
         } catch (error) {
+          res.off("close", cleanup);
           cleanup();
+          if (res.destroyed || res.writableEnded) return;
           throw error;
         }
         return;
@@ -693,7 +794,7 @@ export async function startServer({
 
       }
       const participant = url.pathname.match(
-        /^\/api\/chats\/([^/]+)\/(?:participants|agents)\/([^/]+)\/(task-context(?:\/cancel)?|input-status|input|interrupt|start|recover|permissions|model-settings|decision|approvals\/([^/]+))$/,
+        /^\/api\/chats\/([^/]+)\/(?:participants|agents)\/([^/]+)\/(task-context(?:\/cancel)?|input-status|input|interrupt|start|recover|permissions|model-settings|question|decision|approvals\/([^/]+))$/,
       );
       if (participant) {
         const [, rawChat, rawAgent, operation, approvalId] = participant;
@@ -724,6 +825,10 @@ export async function startServer({
             await manager.recover(chatId, agentId);
             return json(res, 200, { ok: true });
           }
+          if (operation === "question") {
+            await manager.answerQuestion(chatId, agentId, data.id, data);
+            return json(res, 200, { ok: true });
+          }
           if (operation === "decision" || operation.startsWith("approvals/")) {
             await manager.resolveApproval(
               chatId,
@@ -736,8 +841,7 @@ export async function startServer({
         }
       }
       if (url.pathname === "/api/links/image" && req.method === "POST") {
-        if (req.headers["x-attachment-key"] !== sessions.get(cookie(req)))
-          throw failKey("errors.attachments.pathNeedsLauncher", "forbidden");
+        requireWindowKey(req, signingKey);
         const data = await body(req);
         const context = linkContext(manager.catalog ?? manager.snapshot(), data);
         const preview = await markdownImage(data.target, context).catch(() => null);
@@ -821,6 +925,7 @@ export async function startServer({
       instanceId,
     });
   }
+  manager.events.on("sound", notifySound);
   // HTTP shutdown must reply before closing its socket. Share the same
   // reversible stop phase with callers that close the host directly.
   let stopping;
@@ -847,6 +952,7 @@ export async function startServer({
     await stopServices(stopAgents, closeManager);
     if (closing) return;
     closing = true;
+    manager.events.off("sound", notifySound);
     for (const stream of streams) stream.end();
     await new Promise((ok) => {
       server.close(ok);

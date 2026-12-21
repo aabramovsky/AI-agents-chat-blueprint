@@ -24,7 +24,7 @@ export function details(el, s) {
     s.costs.map(cost => el('p', {}, cost.amount + ' ' + cost.unit + ' · ' + cost.source + ' · ' + cost.measured + '/' + s.selected)));
 }
 
-export function turnSelection({ el, button, api, messageText, dialog, rows, current, openOne, focus, endpoint, assign }) {
+export function turnSelection({ el, button, api, messageText, dialog, rows, current, openOne, focus, endpoint, assign, reload }) {
   const chosen = new Map();
   let anchor, set, epoch = 0, timer, request, popup, member;
   const count = el('span', { class: 'selection-count' });
@@ -41,7 +41,8 @@ export function turnSelection({ el, button, api, messageText, dialog, rows, curr
   const panel = el('section', { class: 'selection-panel' },
     el('div', { class: 'selection-bar' }, count, amount, group, add, save, clear),
     el('details', { class: 'selection-expand' }, el('summary', {}, t('ui.selection.details')), refresh, revision, summary, list));
-  const newer = el('span', { class: 'selection-new', hidden: '' }, t('ui.selection.newer'));
+  const newer = button(t('ui.selection.newer'), reload, 'selection-new small');
+  newer.hidden = true;
   panel.append(newer);
 
   function paint() {

@@ -36,6 +36,7 @@ if (Test-Path -LiteralPath $hostFile) {
     if ($running) { throw 'Stop this installation Manager normally before updating its program or settings. Closing the window is not enough.' }
 }
 $preferencesFile = Join-Path $editor 'config/installation.json'
+$saved = $null
 $preferences = @{ v=1; desktopShortcut='no'; startShortcut='no'; telegram='none'; telegramAccess='program'; voice='no' }
 if (Test-Path -LiteralPath $preferencesFile) {
     $saved = Get-Content -Raw -Encoding UTF8 -LiteralPath $preferencesFile | ConvertFrom-Json
@@ -101,15 +102,25 @@ try {
     $node = Join-Path $application $selection.node
     $release = Join-Path $application $selection.app
     $optional = @{}
-    if ($Browsers) {
+    if ($Browsers -or (Test-Path -LiteralPath (Join-Path $application '.local/browser-control/config.json'))) {
         $browserResults = @{}
         try {
-            & (Join-Path $release 'src/editor/browser/install.ps1') -Root $installRoot -Browsers $Browsers -BrowserBundle $BrowserBundle -Results $browserResults
+            & (Join-Path $release 'src/editor/browser/install.ps1') -Root $installRoot -Browsers "$Browsers" -IncludeInstalled -BrowserBundle $BrowserBundle -Results $browserResults
         } catch {
             if (-not $browserResults.Count) { $browserResults.setup = 'failed' }
             Write-Warning ("Optional browser control failed. The editor remains available. " + $_.Exception.Message)
         }
         $optional.browsers = $browserResults
+    }
+    # Optional results describe each component's last preparation.
+    # Carry forward unselected browsers without triggering any new installation.
+    if ($saved.optional.browsers) {
+        if (-not $optional.browsers) { $optional.browsers = @{} }
+        foreach ($name in @('chrome','edge','opera','firefox','foundry')) {
+            if ($saved.optional.browsers.$name -in @('prepared','failed') -and -not $optional.browsers.ContainsKey($name)) {
+                $optional.browsers[$name] = $saved.optional.browsers.$name
+            }
+        }
     }
     if ($preferences.telegram -eq 'personal') {
         try {

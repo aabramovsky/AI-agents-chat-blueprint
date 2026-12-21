@@ -12,8 +12,12 @@ export function i18nSupport(language = 'ru') {
     + inline('src/editor/ui/i18n.js', 't,tNodes,tStored,currentLanguage,setLanguage,loadCatalogs,useCatalogs,localizeStatic,formatDateTime,formatCount')
     + inline('src/editor/ui/sidebar.js', 'createSidebar,createSidebarReorder,orderedById,orderedProjectChats')
     + inline('src/editor/ui/limits.js', 'createLimits,displayCost')
+    + inline('src/editor/questions.mjs', 'questionAnswers')
+    + inline('src/editor/ui/questions.js', 'questionCards')
     + inline('src/editor/ui/composer-resize.js', 'createComposerResize')
+    + inline('src/editor/ui/hints.js', 'createHints')
     + inline('src/editor/ui/tool-rail.js', 'createToolRail')
+    + inline('src/editor/ui/sounds.js', 'createSounds')
     + inline('src/editor/ui/markdown.js', 'renderMarkdown')
     + `useCatalogs({ru:${read('src/i18n/locales/ru.json')},en:${read('src/i18n/locales/en.json')}});setLanguage(${JSON.stringify(language)});\n`;
 }

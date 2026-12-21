@@ -1,9 +1,11 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { EventEmitter } from 'node:events';
-import { copyFileSync, mkdtempSync, readFileSync, readdirSync, rmSync } from 'node:fs';
+import { copyFileSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, renameSync, rmSync } from 'node:fs';
 import { join } from 'node:path';
 import { tmpdir } from 'node:os';
+import { telegramQuestions } from '../../src/editor/telegram/questions.mjs';
+import { Outbox } from '../../src/editor/telegram/stream.mjs';
 import { createTelegramBridge } from '../../src/editor/telegram/bridge.mjs';
 import { startFakeTelegram, until, OWNER, STRANGER, TOKEN, BOT } from './telegram-fake-api.mjs';
 
@@ -59,6 +61,366 @@ async function mapped(t, options = {}) {
   env.topic = Object.fromEntries(env.mapping.topics.map(item => [item.agentId, item.threadId]));
   return env;
 }
+
+test('question delivery preflights all fields, ignores stale buttons and coalesces keyboard edits',async ()=>{
+  const sent=[], calls=[], answers=[];
+  const target={key:'control',private:true,telegramChatId:OWNER};
+  let release;
+  const wait=new Promise(resolve=>{release=resolve;});
+  const client={async call(method,body){
+    calls.push({method,body});
+    if (method==='editMessageReplyMarkup') await wait;
+  }};
+  const q=telegramQuestions({manager:{answerQuestion:(...args)=>answers.push(args)},api:()=>client,
+    tr:key=>key,enqueue:(_,text,how)=>sent.push({text,...how}),route:()=>target,current:()=>true});
+  const field={prompt:'Short?',options:[{label:'Red'},{label:'Blue'}],multiple:true};
+  const form={id:'abc',fields:[field]};
+  q.open({...form,id:'long',fields:[field,{...field,prompt:'a'.repeat(3801)}]});
+  assert.equal(sent.length,1);
+  assert.equal(sent[0].text,'bot.question.long');
+  const message={chat:{id:OWNER,type:'private'},date:1,message_id:7};
+  assert.equal(q.answerText({...message,reply_to_message:{message_id:8,text:'❓ Normal text',from:BOT}},BOT.id),null);
+  q.open(form);
+  sent[1].onSent({messageId:7});
+  const keys=sent[1].extra.reply_markup.inline_keyboard.map(row=>row[0].callback_data);
+  const click=(i,stale=false)=>q.callback({id:'x',message,from:{id:OWNER},data:keys[i]},OWNER,stale);
+  await click(3,true);
+  assert.equal(answers.length,0);
+  assert.equal(calls.at(-1).body.text,'bot.question.stale');
+  await Promise.all([click(0),click(1),click(0)]);
+  const edits=()=>calls.filter(c=>c.method==='editMessageReplyMarkup');
+  assert.equal(edits().length,1);
+  release();
+  await until(()=>edits().length===2,'coalesced update');
+  assert.match(edits()[1].body.reply_markup.inline_keyboard[1][0].text,/^✓/);
+  await click(2);
+  assert.deepEqual(answers[0][3].answers[0].choices,[1]);
+});
+
+test('acknowledge before waiting for provider, ignore expired clicks and suppress results after remapping',async ()=>{
+  let finish, active=true;
+  const events=[],sent=[];
+  const client={async call(method,body){
+    events.push([method,body]);
+    throw Error('expired');
+  }};
+  const q=telegramQuestions({manager:{answerQuestion(){
+    events.push(['provider']);
+    return new Promise(resolve=>{finish=resolve;});
+  }},api:()=>client,tr:key=>key,route:()=>({telegramChatId:OWNER,private:true}),
+    enqueue:(_,text,how)=>sent.push({text,...how}),current:()=>active});
+  const message={chat:{id:OWNER,type:'private'},date:1,message_id:7};
+  const click=(from=OWNER)=>q.callback({id:'click',message,from:{id:from},data:'qa:abc:0:skip'},OWNER,false);
+  for(const remap of [false,true]){
+    q.open({id:'abc',fields:[{prompt:'?',options:[]}]});
+    sent.at(-1).onSent({messageId:7});
+    await click(STRANGER);
+    assert.deepEqual(events.pop(),['answerCallbackQuery',{callback_query_id:'click'}]);
+    const pending=click();
+    assert.deepEqual(events.splice(0).map(e=>e[0]),['answerCallbackQuery','provider']);
+    await click();
+    assert.equal(events.splice(0).length,1);
+    active=!remap;
+    finish();await pending;
+    const results=sent.filter(s=>s.text==='bot.question.dismissed');
+    assert.equal(results.length,1);
+    const {expected}=results[0];
+    assert.equal(q.canSend(null,null,expected,{telegramChatId:OWNER}),active);
+    assert.equal(q.canSend(null,null,expected,{telegramChatId:OTHER_GROUP}),false);
+    const topic={...expected,target:{private:false,telegramChatId:GROUP},receipt:{threadId:3}};
+    assert.equal(q.canSend(null,3,topic,topic.target),active);
+    assert.equal(q.canSend(null,4,topic,topic.target),false);
+  }
+});
+
+test('restores live forms on mapping and restart, redacts private prompts and invalidates old buttons',async t=>{
+  const {fake,manager,bridge}=await bound(t);
+  const fields=[{prompt:'Still pending?',options:[{label:'A'}]}];
+  const pending=[{id:'one',chatId:'chat-1',agentId:'coder',fields},
+    {id:'two',chatId:'chat-1',agentId:'coder',editorOnly:true}];
+  manager.pendingQuestionNotices=()=>pending.values();
+  const answers=[];
+  manager.answerQuestion=(...args)=>answers.push(args);
+  fake.group(GROUP);
+  const map=()=>bridge.mapChat('chat-1',{telegramChatId:GROUP});
+  await map();
+  const forms=()=>fake.sent.filter(m=>m.reply_markup);
+  const notices=()=>fake.sent.filter(m=>m.text.includes('секреты'));
+  await until(()=>forms().length===1 && notices().length===1,'restored on mapping');
+  const first=forms()[0];
+  assert.ok(!notices()[0].reply_markup);
+  await map();
+  await bridge.configure({enabled:true});
+  await until(()=>forms().length===2 && notices().length===2,'restored after bridge restart');
+  const skip=first.reply_markup.inline_keyboard.at(-1)[0].callback_data;
+  fake.group(GROUP,{forum:false});
+  await assert.rejects(map());
+  fake.group(OTHER_GROUP);
+  await bridge.mapChat('chat-1',{telegramChatId:OTHER_GROUP});
+  await until(()=>forms().length===3 && notices().length===3,'pending forms move to repaired mapping');
+  await bridge.mapChat('chat-1',{telegramChatId:OTHER_GROUP});
+  fake.callback(first,skip);
+  fake.callback(forms()[1],skip);
+  fake.callback(forms()[2],skip);
+  await until(()=>answers.length,'new button');
+  assert.equal(answers.length,1);
+  assert.equal(answers[0][2],'one');
+  assert.equal(forms().length,3);
+  assert.equal(notices().length,3);
+});
+
+for (const editorOnly of [false,true]) test('same-group repair restores a refused '+(editorOnly?'private notice':'question')+' only once',async t=>{
+  const {fake,manager,bridge,state,topic}=await mapped(t);
+  const answers=[];
+  manager.answerQuestion=(...args)=>answers.push(args);
+  const field={prompt:'Public choice?',options:[{label:'Blue'}]};
+  const form={chatId:'chat-1',agentId:'coder',id:'pending',...(editorOnly?{editorOnly}:{fields:[field,field]})};
+  const repair=()=>bridge.mapChat('chat-1',{telegramChatId:GROUP});
+  const fail=()=>fake.fail('sendMessage',{error_code:400,description:'message thread not found'});
+  if (editorOnly) fail();
+  manager.pendingQuestionNotices=()=>[form];
+  manager.events.emit('question',form);
+  let old;
+  if (!editorOnly) {
+    old=await until(()=>fake.sent.find(m=>m.reply_markup),'first field');
+    fail();
+    for (const [button] of old.reply_markup.inline_keyboard.slice(0,2)) fake.callback(old,button.callback_data);
+  }
+  await until(()=>!state().chats['chat-1'].topics.coder,'definitive refusal');
+  await repair();
+  const thread=state().chats['chat-1'].topics.coder;
+  assert.notEqual(thread,topic.coder);
+  const delivered=()=>fake.sent.filter(m=>m.message_thread_id===thread);
+  const fresh=await until(()=>delivered()[0],'recovered form');
+  await repair();
+  if (editorOnly) {
+    assert.match(fresh.text,/секреты/);
+    assert.ok(!fresh.reply_markup);
+    assert.ok(!fresh.text.includes('pending'));
+  } else {
+    const skip=msg=>fake.callback(msg,msg.reply_markup.inline_keyboard.at(-1)[0].callback_data);
+    skip(old);
+    skip(fresh);
+    await until(()=>answers.length,'replacement button');
+    assert.equal(answers.length,1);
+    assert.equal(answers[0][2],form.id);
+  }
+  manager.emit('chat-1','coder','text',{channel:'answer',text:'end',done:true});
+  await until(()=>delivered().some(m=>m.text==='end'),'queue drained');
+  assert.equal(delivered().filter(m=>editorOnly?m.text.includes('секреты'):m.reply_markup).length,1);
+});
+
+test('restore keeps a temporarily failed question in its existing retry queue',async t=>{
+  let attempts=0;
+  const box=new Outbox({retryMs:50,privateIntervalMs:1,send:async()=>{
+    if (!attempts++) throw Object.assign(Error('offline'),{kind:'network'});
+    return {messageId:42};
+  }});
+  t.after(()=>box.close());
+  const event={id:'one',fields:[{prompt:'Color?',options:[{label:'Blue'}]}]};
+  const q=telegramQuestions({manager:{pendingQuestionNotices:()=>[event]},tr:key=>key,current:()=>true,
+    route:()=>({key:'control',chat:OWNER,private:true,telegramChatId:OWNER}),
+    enqueue:(...args)=>box.push(...args),discard:(target,category)=>box.discardCategory(category,target.key)});
+  q.restore();
+  await until(()=>attempts===1 && box.pending()>0,'retained network retry');
+  q.restore();
+  await until(()=>!box.streams.size,'queue drained');
+  assert.equal(attempts,2);
+  assert.equal(box.sent,1);
+});
+
+test('a delayed Telegram question notice cannot follow the mapping to a different group',async t=>{
+  const {fake,manager,bridge,state}=await mapped(t);
+  await bridge.configure({forwardService:true});
+  const attempts=[];
+  manager.answerQuestion=(...args)=>{attempts.push(args);throw Error('unknown');};
+  manager.events.emit('question',{id:'late',chatId:'chat-1',agentId:'coder',
+    fields:[{prompt:'Which theme?',options:[{label:'Blue'}]}]});
+  const msg=await until(()=>fake.sent.find(m=>m.reply_markup),'original question');
+  for (const [button] of msg.reply_markup.inline_keyboard.slice(0,2)) fake.callback(msg,button.callback_data);
+  await until(()=>attempts.length,'original answer');
+  bridge.unmapChat('chat-1');
+  fake.group(OTHER_GROUP);
+  await bridge.mapChat('chat-1',{telegramChatId:OTHER_GROUP});
+  fake.fail('sendMessage',{error_code:400,description:'message thread not found'});
+  manager.emit('chat-1','coder','text',{channel:'answer',text:'lost topic',done:true});
+  await until(()=>!state().chats['chat-1'].topics.coder && !bridge.status().counters.pendingChars,'topic removed');
+  const count=fake.topics.length;
+  manager.events.emit('question-closed','late');
+  for(const code of ['question-result','question-unconfirmed'])
+    manager.emit('chat-1','coder','notice',{code,via:attempts[0][4],text:'private-answer'});
+  manager.emit('chat-1','coordinator','notice',{code:'question-unconfirmed',text:'local-notice'});
+  await until(()=>fake.sent.some(m=>m.chat_id===OTHER_GROUP && m.text.includes('local-notice')),'forwarding enabled');
+  assert.equal(attempts.length,1);
+  assert.equal(attempts[0][4],'telegram');
+  assert.ok(!fake.calls.some(c=>c.params.chat_id===OTHER_GROUP && c.params.text?.includes('private-answer')));
+  assert.equal(fake.topics.length,count);
+});
+
+test('a queued question result cannot reopen a deleted topic',async t=>{
+  const {fake,manager,bridge,state}=await mapped(t);
+  const calls=()=>fake.calls.filter(c=>c.method==='sendMessage' && c.params.chat_id===GROUP);
+  const count=fake.topics.length;
+  manager.answerQuestion=()=>{};
+  manager.events.emit('question',{id:'gone',chatId:'chat-1',agentId:'coder',
+    fields:[{prompt:'Test?',options:[]}]});
+  const msg=await until(()=>fake.sent.find(m=>m.reply_markup),'initial form');
+  const release=fake.hold('sendMessage');
+  try {
+    manager.emit('chat-1','coder','text',{channel:'answer',text:'held',done:true});
+    await until(()=>calls().length===2,'pending request');
+    fake.callback(msg,msg.reply_markup.inline_keyboard.at(-1)[0].callback_data);
+    await until(()=>bridge.status().counters.pendingChars>0,'queued question receipt');
+    fake.fail('sendMessage',{error_code:400,description:'message thread not found'});
+  } finally {release();}
+  await until(()=>!state().chats['chat-1'].topics.coder && !bridge.status().counters.pendingChars,'stale result discarded');
+  manager.emit('chat-1','coordinator','text',{channel:'answer',text:'next',done:true});
+  await until(()=>fake.sent.some(m=>m.text==='next'),'queue advanced');
+  assert.equal(fake.topics.length,count);
+  assert.equal(calls().length,3);
+  manager.emit('chat-1','coder','text',{channel:'answer',text:'reopened',done:true});
+  await until(()=>fake.sent.some(m=>m.text==='reopened'),'regular message creates a topic');
+  assert.equal(fake.topics.length,count+1);
+});
+
+test('remapping creates topics without waiting on a former group',async t=>{
+  const {fake,manager,bridge,state}=await mapped(t);
+  const topicCalls=id=>fake.calls.filter(c=>c.method==='createForumTopic'&&c.params.chat_id===id);
+  fake.fail('sendMessage',{error_code:400,description:'message thread not found'});
+  const send=text=>manager.emit('chat-1','coder','text',{channel:'answer',text,done:true});
+  send('missing');
+  await until(()=>!state().chats['chat-1'].topics.coder,'topic removed');
+  const release=fake.hold('createForumTopic:'+GROUP);
+  const answers=[];
+  manager.answerQuestion=(...args)=>answers.push(args);
+  try {
+    send('retry');
+    await until(()=>topicCalls(GROUP).length===3,'old creation in flight');
+    fake.group(GROUP,{forum:false});
+    await assert.rejects(bridge.mapChat('chat-1',{telegramChatId:GROUP}));
+    fake.group(OTHER_GROUP);
+    manager.pendingQuestionNotices=()=>[{id:'pending',chatId:'chat-1',agentId:'coder',fields:[{prompt:'Test?',options:[]}]}];
+    await bridge.mapChat('chat-1',{telegramChatId:OTHER_GROUP});
+    await until(()=>fake.sent.some(m=>m.chat_id===OTHER_GROUP&&m.reply_markup),'new form before old topic response');
+    fake.fail('createForumTopic',{error_code:400,description:'chat not found'});
+  } finally {release();}
+  const msg=fake.sent.find(m=>m.reply_markup);
+  fake.callback(msg,msg.reply_markup.inline_keyboard.at(-1)[0].callback_data);
+  await until(()=>answers.length,'new button works');
+  assert.equal(topicCalls(OTHER_GROUP).length,2);
+  assert.equal(state().chats['chat-1'].topics.coder,msg.message_thread_id);
+  assert.equal(bridge.status().mappings[0].problem,null);
+});
+
+test('late failure of an old group cannot disable a remapped question',async t=>{
+  const {fake,manager,bridge}=await bound(t);
+  const question={id:'later',chatId:'chat-1',agentId:'coder',fields:[{prompt:'Test?',options:[]}]};
+  manager.pendingQuestionNotices=()=>[question];
+  const answers=[];
+  manager.answerQuestion=(...args)=>answers.push(args);
+  fake.group(GROUP);
+  fake.group(OTHER_GROUP);
+  const release=fake.hold('sendMessage');
+  try {
+    await bridge.mapChat('chat-1',{telegramChatId:GROUP});
+    const started=id=>fake.calls.some(c=>c.method==='sendMessage' && c.params.chat_id===id);
+    await until(()=>started(GROUP),'old request started');
+    fake.group(GROUP,{forum:false});
+    await assert.rejects(bridge.mapChat('chat-1',{telegramChatId:GROUP}));
+    await bridge.mapChat('chat-1',{telegramChatId:OTHER_GROUP});
+    await until(()=>started(OTHER_GROUP),'new group independent of old request');
+    fake.fail('sendMessage',{error_code:400,description:'chat not found'});
+  } finally {release();}
+  const msg=await until(()=>fake.sent.find(m=>m.reply_markup),'replacement form');
+  assert.equal(msg.chat_id,OTHER_GROUP);
+  fake.callback(msg,msg.reply_markup.inline_keyboard.at(-1)[0].callback_data);
+  await until(()=>answers.length,'new button still works');
+  assert.equal(bridge.status().mappings[0].problem,null);
+  assert.equal(answers.length,1);
+});
+
+test('short callback validity leaves transport margin without halving idle polls', async t=>{
+  const {fake}=await bound(t,{settings:{enabled:true,ownerId:OWNER,staleSeconds:10},options:{pollSeconds:25}});
+  assert.equal(fake.calls.find(call=>call.method==='getUpdates').params.timeout,8);
+});
+
+test('a question closed while Telegram is offline is never requeued',async t=>{
+  let release,attempts=0;
+  const wait=new Promise(resolve=>{release=resolve;});
+  const box=new Outbox({send:async()=>{ attempts++; await wait; throw Object.assign(new Error('offline'),{kind:'network'}); }});
+  t.after(()=>box.close());
+  const q=telegramQuestions({tr:key=>key,route:()=>({key:'control',chat:OWNER,private:true,telegramChatId:OWNER}),
+    enqueue:(...args)=>box.push(...args),discard:(target,category)=>box.discardCategory(category,target.key)});
+  const fields=[{prompt:'Which color?',options:[{label:'Red'}]}];
+  q.open({id:'one',fields});
+  q.open({id:'two',fields});
+  q.open({id:'long',fields:[{...fields[0],prompt:'x'.repeat(3801)}]});
+  await until(()=>attempts,'first attempt');
+  assert.ok(box.pending()>0);
+  q.close('one');
+  q.close('two');
+  q.close('long');
+  assert.equal(box.pending(),0);
+  release();
+  await until(()=>!box.streams.size,'no retries');
+  assert.equal(attempts,1);
+});
+
+test('a stale question button stays stale when the cursor write fails on the first delivery',async t=>{
+  const {fake,manager,bridge,home}=await mapped(t);
+  const answers=[];
+  manager.answerQuestion=(...args)=>answers.push(args);
+  manager.events.emit('question',{id:'stale',chatId:'chat-1',agentId:'coder',
+    fields:[{prompt:'Skip?',options:[{label:'Continue'}]}]});
+  const msg=await until(()=>fake.sent.find(m=>m.reply_markup),'question');
+  const skip=msg.reply_markup.inline_keyboard.at(-1)[0].callback_data;
+  // Use a directory at the destination to reject just the first cursor replacement.
+  const file=join(home,'state','telegram.json');
+  renameSync(file,file+'.saved');
+  mkdirSync(file);
+  const now=Date.now;
+  t.mock.method(Date,'now',()=>now()+310000);
+  const first=fake.callback(msg,skip);
+  await until(()=>bridge.status().state==='offline','write failed');
+  renameSync(file,file+'.blocked');
+  renameSync(file+'.saved',file);
+  const notice=await until(()=>fake.calls.find(c=>c.method==='answerCallbackQuery' &&
+    c.params.callback_query_id===first.callback_query.id),'delayed button');
+  assert.match(notice.params.text,/прерывалась/);
+  assert.equal(answers.length,0);
+  fake.callback(msg,skip);
+  await until(()=>answers.length===1,'fresh button');
+  assert.deepEqual(answers[0][3],{skip:true});
+});
+
+test('inline questions require the owner, the right topic and message, consume replies once',async t=>{
+  const {fake,manager,topic}=await mapped(t);
+  const answers=[];
+  manager.answerQuestion=(...args)=>{ answers.push(args);manager.events.emit('question-closed',args[2]); };
+  const id='bd58c629-f3e4-4530-b43a-13dcc7a7761d';
+  const form={chatId:'chat-1',agentId:'coder',id,fields:[
+    {prompt:'Which colors?',multiple:true,options:[{label:'Blue'},{label:'Red'}]},
+    {prompt:'Name?',other:true,options:[]}]};
+  manager.events.emit('question',form);
+  const msg=await until(()=>fake.sent.find(m=>m.reply_markup),'buttons');
+  const keys=msg.reply_markup.inline_keyboard.map(row=>row[0].callback_data);
+  assert.ok(keys.every(data=>Buffer.byteLength(data)<=64));
+  fake.callback(msg,keys[3],STRANGER);
+  fake.callback({...msg,message_thread_id:topic.coordinator},keys[3]);
+  fake.callback({...msg,message_id:msg.message_id+10},keys[3]);
+  for (const key of keys.slice(0,3)) fake.callback(msg,key);
+  const next=await until(()=>fake.sent.find(m=>m.text.includes('Name?')),'second question');
+  fake.callback(msg,keys[3]);
+  fake.message({chat:GROUP,thread:topic.coder,reply_to_message:next,text:'/allow example'});
+  await until(()=>answers.length,'custom answer');
+  assert.deepEqual(answers,[['chat-1','coder',id,{answers:[{choices:[0,1],text:''},{choices:[],text:'/allow example'}]},'telegram']]);
+  fake.callback(next,next.reply_markup.inline_keyboard.at(-1)[0].callback_data);
+  fake.message({chat:GROUP,thread:topic.coder,reply_to_message:next,text:'old'});
+  fake.message({chat:GROUP,thread:topic.coder,reply_to_message:{message_id:next.message_id,text:next.text,from:BOT},text:'/allow old'});
+  await until(()=>fake.sent.filter(m=>m.reply_parameters?.message_id && m.text.includes('закрыт')).length===2,'expired replies');
+  assert.equal(answers.length,1);
+  assert.deepEqual(manager.inputs,[]);
+});
 
 test('controller failure has recovery advice without replay; a managed control cannot be mapped as a work group', async t => {
   const env = await bound(t, { handlers: { onCommand: async () => ({ text: 'status still works' }) } });

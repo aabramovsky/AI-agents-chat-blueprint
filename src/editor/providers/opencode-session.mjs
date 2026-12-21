@@ -1,4 +1,7 @@
+import { questionsFor } from '../questions.mjs';
 import { randomUUID } from 'node:crypto';
+import { isDeepStrictEqual } from 'node:util';
+import { programText } from '../layout.mjs';
 import { realpathSync } from 'node:fs';
 import path from 'node:path';
 import { setTimeout as delay } from 'node:timers/promises';
@@ -77,13 +80,15 @@ export class OpenCodeSession {
     this.claimed=true;
 
     if (options.resume) {
-      await this.confirmSession();
+      const saved=(await this.request('GET',this.endpoint))?.data;
+      const upgrade=this.checkSession(saved,false,true);
       const active=await this.request('GET','/api/session/active');
       if (!active?.data||typeof active.data!=='object'||Array.isArray(active.data)||Object.hasOwn(active.data,this.id))
         throw new Error('The OpenCode session is already running');
+      if (upgrade) await this.request('PATCH',this.endpoint,{body:{permissions:this.permissions}});
     } else {
       const created=await this.request('POST','/api/session',{body:{
-        id:this.id,title:'Agents Chat',agent:OPEN_CODE_AGENT,model:selected.ref,location:{directory:cwd},
+        id:this.id,title:options.sessionTitle || 'Agents Chat',agent:OPEN_CODE_AGENT,model:selected.ref,location:{directory:cwd},
         permissions:this.permissions,metadata:{agentsChatProfile:profileId},
       }});
       this.checkSession(created?.data);
@@ -120,11 +125,12 @@ export class OpenCodeSession {
     return this.server.api(method,endpoint,{signal:this.lifecycle.signal,...options});
   }
 
-  checkSession(session,modelRequired=false) {
+  checkSession(session,modelRequired=false,allowLegacy=false) {
     if (session?.id!==this.id||session.metadata?.agentsChatProfile!==this.server.profile.profileId)
       throw new Error('OpenCode session identity differs');
-    verifyOpenCodeSession(session,this.location,this.permissions);
+    const legacy=verifyOpenCodeSession(session,this.location,this.permissions,allowLegacy);
     if (modelRequired&&openCodeModelId(session.model)!==this.model) throw new Error('OpenCode selected another model');
+    return legacy;
   }
 
   async confirmSession(modelRequired=false) {
@@ -282,7 +288,7 @@ export class OpenCodeSession {
     try {
       for await (const event of stream) {
         if (this.closed) break;
-        if (event?.data?.sessionID===this.id) this.onEvent(event);
+        this.onEvent(event);
       }
     } catch { /* A lost stream cannot prove that a pending input was refused. */ }
     if (this.closed) return;
@@ -291,7 +297,9 @@ export class OpenCodeSession {
   }
 
   onEvent(event) {
-    const {type,data,durable}=event;
+    if (!event) return;
+    const {type,durable}=event;
+    const data=type==='form.created'?event.data?.form:event.data;
     if (data?.sessionID!==this.id||(durable&&durable.aggregateID!==this.id)) return;
     const proven=durable?.aggregateID===this.id && Number.isSafeInteger(durable.seq) && durable.seq>=0;
     if (proven&&this.lastSequence!==undefined&&durable.seq<=this.lastSequence) return;
@@ -303,6 +311,10 @@ export class OpenCodeSession {
     if (proven) this.lastSequence=durable.seq;
     const start=type==='session.execution.started';
     const interrupted=Boolean(this.turn&&(gap||start));
+    const formClosed=type==='form.replied' || type==='form.cancelled';
+    // A sequenced close still identifies the exact form across a gap. Settle it
+    // before turn-gap releases the remaining forms and replaces their turn key.
+    if (formClosed && (!interrupted || proven)) this.emit('question-closed',{nativeId:data.id});
     if (interrupted) {
       // A missed boundary invalidates the accumulator. Keep the session busy
       // and the outstanding RPC intact until a real terminal event arrives.
@@ -316,6 +328,7 @@ export class OpenCodeSession {
         this.turn.detached=true;
       }
     }
+    if (formClosed) return;
     if (start) {
       this.provenExecution=proven;
       const id=(!interrupted&&this.flight?.id)||event.id||randomUUID();
@@ -325,6 +338,7 @@ export class OpenCodeSession {
       });
       if (proven) this.turn.measurement.execution='started';
       this.emit('turn-started',{turnId:id,...(interrupted&&{incomplete:true})});
+      if (proven) this.emit('thinking',{turnId:id});
     } else if (type==='session.inbox.delivered') {
       if (!proven||!messageId(data.inboxID)) return;
       const flight=this.flight;
@@ -341,6 +355,59 @@ export class OpenCodeSession {
         if (flight?.id===data.inboxID && !interrupted) this.turn.measurement.sent=flight.sent;
         this.emit('input-delivered',{messageId:data.inboxID});
       }
+    } else if (type==='form.created' && data.metadata?.kind==='question') {
+      if (this.input.signal.aborted || !/^frm_[a-zA-Z0-9_-]{1,128}$/.test(data.id)) return;
+      const turn=this.turn;
+      const endpoint=this.endpoint+'/form/'+data.id;
+      const fields=questionsFor('opencode',data.fields);
+      const signal=AbortSignal.any([this.lifecycle.signal,this.input.signal]);
+      const cancel=message=>this.request('DELETE',endpoint+'?'+new URLSearchParams({message}),{signal});
+      const release=()=>cancel('Question unavailable after a gap or unsupported form').catch(()=>{
+        if (signal.aborted) return;
+        this.emit('notice',{level:'warning',code:'question-unreleased',...programText('notices.driver.opencodeQuestionPending')});
+        if (this.turn===turn && turn) return this.interrupt()?.catch(()=>{});
+      });
+      let uncertain=false;
+      const skipped='User skipped the question';
+      // A failed HTTP response may follow a committed answer. Verify this exact
+      // form and payload without sending another reply or cancelling a new turn.
+      const confirmed=async (answer,error)=>{
+        const detail=(await this.request('GET',endpoint,{signal}).catch(()=>null))?.data;
+        if (signal.aborted) throw error;
+        if (!detail) {
+          error.questionProbe=uncertain;
+          uncertain=true;
+          error.questionUnknown=true;
+          throw error;
+        }
+        if (detail.id!==data.id || detail.sessionID!==this.id) throw error;
+        const state=detail.state;
+        if (answer && state?.status==='answered' && isDeepStrictEqual(state.answer,answer)) return true;
+        if (!answer && state?.status==='cancelled' && state.message===skipped) return true;
+        if (uncertain && ['answered','cancelled'].includes(state?.status)) {
+          // The verification belongs to the previous attempt. The new one was never sent.
+          error.previousQuestionClosed=true;
+          throw error;
+        }
+        if (state?.status!=='pending' || this.turn!==turn) throw error;
+        uncertain=false;
+        error.questionPending=true;
+        return false;
+      };
+      const reply=async answers=>{
+        if (this.closed || this.turn!==turn) throw driverError('conflict','errors.question.closed');
+        const answer=answers && Object.fromEntries(data.fields.map(({key},i)=>[key,fields[i].multiple?answers[i]:answers[i][0]]));
+        if (uncertain && await confirmed(answer,new Error('Cannot verify the pending question'))) return;
+        try {
+          // Without a message, cancellation ends the step instead of reporting a skipped question.
+          if (!answer) return await cancel(skipped);
+          return await this.request('POST',endpoint+'/reply',{body:{answer},signal});
+        } catch (error) {
+          if (signal.aborted || !await confirmed(answer,error)) throw error;
+        }
+      };
+      if (!turn || !fields) release();
+      else this.emit('question',{nativeId:data.id,fields,reply,release});
     } else if (type==='permission.asked') {
       if (this.input.signal.aborted||this.approvals.has(data.id)) return;
       if (!permissionId(data.id)||!allowedApprovals.has(data.action)) {
@@ -368,7 +435,7 @@ export class OpenCodeSession {
       this.emit('turn-completed',result);
       this.idle.changed();
     } else if (this.turn) {
-      this.turn.accept(event);
+      this.turn.accept(event, proven && this.provenExecution);
       if (type==='session.step.ended'&&!this.turn.detached) this.contextWindow(data);
     }
   }

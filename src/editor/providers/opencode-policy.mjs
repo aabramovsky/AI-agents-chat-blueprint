@@ -4,7 +4,7 @@ import { sameOpenCodePath } from './opencode-profile.mjs';
 const rule = (action,effect,resource='*') => ({action,resource,effect});
 export const OPEN_CODE_AGENT = 'build';
 const gated = ['edit','shell','external_directory'].map(action=>rule(action,'ask'));
-const defaults = [rule('*','deny'),rule('read','ask'),rule('glob','ask'),rule('grep','ask'),...gated];
+const defaults = [rule('*','deny'),rule('read','ask'),rule('glob','ask'),rule('grep','ask'),...gated,rule('question','allow')];
 const defaultAgentRules = [
   rule('*','allow'),rule('read','ask','*.env'),rule('read','ask','*.env.*'),rule('read','allow','*.env.example'),
 ];
@@ -62,9 +62,12 @@ export async function verifyOpenCodeAuthority(server,location,signal) {
     throw new Error('OpenCode has saved permissions for this project');
 }
 
-export function verifyOpenCodeSession(session,location,permissions) {
+// Allow a pre-questions ruleset only for the initial identity check on resume or deletion.
+export function verifyOpenCodeSession(session,location,permissions,allowLegacy=false) {
+  const legacy=allowLegacy && isDeepStrictEqual(session?.permissions,permissions.filter(p=>p.action!=='question'));
   if (!session || session.projectID!==location.project.id || !sameOpenCodePath(session.location?.directory,location.directory)
     || session.agent!==OPEN_CODE_AGENT || session.parentID || session.fork || session.time?.archived
-    || !isDeepStrictEqual(session.permissions,permissions))
+    || (!legacy && !isDeepStrictEqual(session.permissions,permissions)))
     throw new Error('OpenCode session location, agent or permissions differ');
+  return legacy;
 }

@@ -43,6 +43,279 @@ const team = (extra = {}) => [
   { id: 'lead', name: 'Координатор', provider: 'fake', model: 'large', effort: 'high', prompt: 'Веди команду.', coordinator: true, ...extra },
 ];
 
+test('only new sessions receive a single-line title made from the three display names', async t => {
+  const driver = fakeDriver(), original = driver.open, launches = [];
+  driver.open = (options, emit) => {
+    launches.push(options);
+    return original(options, emit);
+  };
+  const { manager, folders } = await setup(t, { driver });
+  const project = manager.saveProject({ name: 'Демо\nпроект', paths: folders });
+  const { id } = await manager.createChat({ projectId: project.id, name: 'Общий чат', agents: team({ name: 'Тест автора', prompt: '' }) });
+  await manager.startChat(id);
+  assert.deepEqual(launches.map(o => o.sessionTitle).sort(), [
+    '[AC]Демо проект-Общий чат-Исполнитель', '[AC]Демо проект-Общий чат-Тест автора',
+  ]);
+  await manager.stopChat(id);
+  await manager.startChat(id);
+  assert.equal(launches.length, 4);
+  assert.ok(launches.slice(2).every(o => o.resume && !o.sessionTitle));
+});
+
+test('sound cues require a new request or the matching completion, with separate installation preferences', async t => {
+  const { manager, folders, home, log } = await setup(t);
+  const project = manager.saveProject({ name: 'Sounds', paths: folders });
+  const { id } = await manager.createChat({ projectId: project.id, name: 'Sounds', agents: team({ prompt: '' }) });
+  await manager.startChat(id);
+  const live = manager.agentRuntime(id, 'lead'), chat = manager.chat(id), agent = manager.agent(chat, 'lead');
+  const event = (type, data) => manager.onDriver(chat, agent, live.session, type, data);
+  const sounds = [];
+  manager.events.on('sound', kind => sounds.push(kind));
+  const question = { nativeId: 'q', fields: [{ prompt: 'Choose', options: [{ label: 'One' }] }] };
+  event('question', question);
+  event('turn-started', { turnId: 't1' });
+  event('text', { channel: 'answer', itemId: 'a', delta: 'Is that OK?' });
+  manager.onDriver(chat, agent, {}, 'question', question);
+  assert.deepEqual(sounds, []);
+  event('question', question);
+  event('question', question);
+  event('approval', { approvalId: 'a', title: 'Allow?' });
+  event('approval', { approvalId: 'a', title: 'Allow?' });
+  assert.deepEqual(sounds, ['attention', 'attention']);
+  event('turn-completed', { turnId: 't1', outcome: 'ok' });
+  event('turn-completed', { turnId: 't1', outcome: 'ok' });
+  event('turn-started', { turnId: 't2' });
+  event('turn-completed', { turnId: 't2', outcome: 'interrupted' });
+  assert.deepEqual(sounds.splice(0), ['attention', 'attention', 'finished']);
+
+  assert.deepEqual(manager.sounds.finished, { enabled: true, path: '' });
+  assert.equal(manager.soundRevision, 0);
+  const custom = { enabled: true, path: path.join(home, 'My file.wav') };
+  manager.configureSounds({ finished: { path: custom.path } });
+  manager.configureSounds({ finished: { enabled: false } });
+  assert.deepEqual(manager.sounds.finished, { ...custom, enabled: false });
+  manager.configureSounds({ finished: { enabled: true } });
+  manager.configureSounds({ attention: { enabled: false, path: '' } });
+  const saved = JSON.parse(readFileSync(path.join(home, 'config', 'settings.json'), 'utf8')).sounds;
+  assert.deepEqual(saved, { finished: custom, attention: { enabled: false, path: '' } });
+  for (const changes of [null, [], { attention: {} }, { surprise: custom }, { finished: { enabled: 1 } },
+    { finished: { ...custom, extra: 1 } }, { attention: { path: null } },
+    { finished: { enabled: true, path: 'https://example.org/chime.mp3' } }])
+    assert.throws(() => manager.configureSounds(changes), { code: 'invalid' });
+  const original = manager.storage.saveSettings;
+  try {
+    manager.storage.saveSettings = () => { throw new Error('write error'); };
+    manager.configureSounds(saved);
+    assert.throws(() => manager.configureSounds({ attention: custom }), /write error/);
+    assert.deepEqual(manager.sounds, saved);
+    assert.equal(manager.soundRevision, 4);
+  } finally { manager.storage.saveSettings = original; }
+  event('turn-started', { turnId: 't3' });
+  event('question', question);
+  event('approval', { approvalId: 'b' });
+  event('turn-completed', { turnId: 't3', outcome: 'failed' });
+  manager.configureSounds({ finished: { ...custom, enabled: false } });
+  event('turn-started', { turnId: 't4' });
+  event('turn-completed', { turnId: 't4', outcome: 'ok' });
+  assert.deepEqual(sounds, ['finished']);
+  assert.ok(!log(id, 'lead').some(e => e.type === 'sound'));
+});
+
+test('sound settings distinguish an early failure from a late directory flush failure', async t => {
+  const { manager, home } = await setup(t);
+  const updates = [];
+  manager.events.on('state', data => { if (data.scope === 'sounds') updates.push(manager.sounds); });
+  const { storage } = manager;
+  const write = storage.saveSettings.bind(storage);
+  const reconcile = storage.reconcilePublishedSounds.bind(storage);
+  let reads = 0;
+  storage.reconcilePublishedSounds = () => { reads++; reconcile(); };
+  storage.saveSettings = () => { throw new Error('before rename'); };
+  assert.throws(() => manager.configureSounds({ finished: { enabled: false } }), /before rename/);
+  assert.equal(manager.sounds.finished.enabled, true);
+  assert.deepEqual(updates, []);
+  assert.equal(reads, 0);
+  storage.saveSettings = () => {
+    write();
+    throw Object.assign(new Error('after rename'), { atomicPublished: true });
+  };
+  assert.throws(() => manager.configureSounds({ finished: { enabled: false } }), { code: 'storage-unavailable' });
+  assert.equal(reads, 1);
+  assert.equal(manager.sounds.finished.enabled, false);
+  assert.deepEqual(updates, [manager.sounds]);
+  assert.equal(manager.soundRevision, 1);
+  const repeat = () => manager.configureSounds({ finished: { enabled: false } });
+  assert.throws(repeat, { code: 'storage-unavailable' });
+  assert.equal(reads, 2);
+  storage.saveSettings = () => { throw new Error('retry before rename'); };
+  assert.throws(repeat, /retry before rename/);
+  assert.equal(manager.sounds.finished.enabled, false);
+  let writes = 0;
+  storage.saveSettings = () => { writes++; write(); };
+  const revision = manager.soundRevision;
+  repeat();
+  assert.equal(writes, 1);
+  repeat();
+  assert.equal(writes, 1);
+  assert.equal(manager.soundRevision, revision);
+  manager.configureSounds({ attention: { enabled: false } });
+  assert.equal(writes, 2);
+  assert.equal(reads, 2);
+  const disk = JSON.parse(readFileSync(path.join(home, 'config', 'settings.json'), 'utf8'));
+  assert.deepEqual(disk.sounds, manager.sounds);
+  assert.equal(disk.sounds.finished.enabled, false);
+});
+
+test('thinking is a live edge of the current session and turn, never a journal entry', async t => {
+  const { manager, folders, log } = await setup(t);
+  const project = manager.saveProject({ name: 'Activity', paths: folders });
+  const { id } = await manager.createChat({ projectId: project.id, name: 'Activity', agents: team({ prompt: '' }) });
+  await manager.startChat(id);
+  const live = manager.agentRuntime(id, 'lead'), chat = manager.chat(id), agent = manager.agent(chat, 'lead');
+  const event = (type, data) => manager.onDriver(chat, agent, live.session, type, data);
+  const edges = [];
+  manager.events.on('thinking', e => edges.push(e));
+  const turn = { turnId: 't1' };
+  event('turn-started', turn);
+  event('thinking', { turnId: 'old' });
+  manager.onDriver(chat, agent, {}, 'thinking', turn);
+  assert.deepEqual(edges, []);
+  const count = log(id, 'lead').length;
+  event('thinking', turn);
+  event('thinking', turn);
+  assert.deepEqual(edges, [{ chatId: id, agentId: 'lead', active: true }]);
+  assert.equal(log(id, 'lead').length, count);
+  event('text', { channel: 'reasoning', itemId: 'r', delta: 'reasoning' });
+  assert.deepEqual(manager.thinkingAgents(id), ['lead']);
+  assert.deepEqual(manager.thinkingAgents('another'), []);
+  event('tool', { itemId: 'cmd', name: 'read', title: 'Read', status: 'started' });
+  event('thinking', turn);
+  event('tool', { itemId: 'cmd', name: 'read', title: 'Read', status: 'completed' });
+  assert.deepEqual(manager.thinkingAgents(id), []);
+  event('thinking', turn);
+  event('text', { channel: 'answer', itemId: 'a', delta: 'answer' });
+  assert.deepEqual(manager.thinkingAgents(id), []);
+  event('thinking', turn);
+  event('turn-completed', { ...turn, status: 'completed' });
+  event('thinking', turn);
+  assert.deepEqual(manager.thinkingAgents(id), []);
+  assert.deepEqual(edges.map(e => e.active), [true, false, true, false, true, false]);
+  assert.ok(!log(id, 'lead').some(e => e.type === 'thinking'));
+});
+
+test('question cards are scoped to the live turn and never grant actions or persist secret replies',async t=>{
+  const {manager,folders,log}=await setup(t);
+  const project=manager.saveProject({name:'Questions',paths:folders});
+  const {id}=await manager.createChat({projectId:project.id,name:'Questions',agents:team({prompt:''})});
+  await manager.startChat(id);
+  const live=manager.agentRuntime(id,'lead'), chat=manager.chat(id), agent=manager.agent(chat,'lead');
+  const request=()=>manager.snapshot({withQuestions:true}).chats.find(c=>c.id===id).agents.find(a=>a.id==='lead').questions?.[0];
+  const event=(name,data)=>manager.onDriver(chat,agent,live.session,name,data);
+  const field={header:'Theme',prompt:'Which theme?',other:true,options:[{label:'Dark'},{label:'Light'}]};
+  const asked=[],answers=[];
+  manager.events.on('question',e=>asked.push(e));
+  event('turn-started',{turnId:'t1'});
+  event('thinking',{turnId:'t1'});
+  assert.deepEqual(manager.thinkingAgents(id),['lead']);
+  event('question',{nativeId:'1',fields:[field],reply:a=>answers.push(a)});
+  event('thinking',{turnId:'t1'});
+  assert.deepEqual(manager.thinkingAgents(id),[]);
+  const q=request();
+  const submit=data=>manager.answerQuestion(id,'lead',q.id,data);
+  assert.equal(asked.length,1);
+  assert.deepEqual(Object.keys(q).sort(),['fields','id']);
+  assert.throws(()=>manager.resolveApproval(id,'lead',q.id,{decision:'allow'}));
+  for(const choices of [[],[2],[0,0],[0,1],['0']])
+    await assert.rejects(submit({answers:[{choices}]}),{code:'invalid'});
+  const response={answers:[{choices:[1]}]};
+  await assert.rejects(manager.answerQuestion(id,'worker',q.id,response));
+  manager.chatRuntime(id).state='starting';
+  await Promise.all([submit(response),assert.rejects(submit(response))]);
+  manager.chatRuntime(id).state='running';
+  assert.deepEqual(answers,[[['Light']]]);
+  assert.equal(request(),undefined);
+  assert.match(log(id,'lead').find(e=>e.data.code==='question-result').data.text,/Which theme\?[\s\S]*Light/);
+  event('question',{nativeId:'1',fields:[{...field,secret:true}],reply:()=>{}});
+  assert.deepEqual(asked[1],{id:request().id,chatId:id,agentId:'lead',editorOnly:true});
+  assert.deepEqual([...manager.pendingQuestionNotices()],[asked[1]]);
+  const status=manager.snapshot().chats.find(c=>c.id===id).agents.find(a=>a.id==='lead');
+  assert.equal(status.awaitingAnswer,true);
+  assert.equal(status.questions,undefined,'command status cannot serialize the question');
+  assert.equal(manager.viewChat(chat).agents.find(a=>a.id==='lead').questions,undefined);
+  await assert.rejects(submit(response));
+  await manager.answerQuestion(id,'lead',request().id,{answers:[{text:'do-not-store'}]});
+  assert.ok(!JSON.stringify(log(id,'lead')).includes('do-not-store'));
+  assert.deepEqual([...manager.pendingQuestionNotices()],[]);
+  let fail=true;
+  event('question',{nativeId:'2',fields:[field],reply:a=>{
+    if (fail) throw Object.assign(new Error('offline'),{questionPending:true});
+    answers.push(a);
+  }});
+  const retry=request().id;
+  await assert.rejects(manager.answerQuestion(id,'lead',retry,response),{code:'conflict'});
+  assert.equal(request().id,retry);
+  const interrupt=live.session.interrupt;
+  live.session.interrupt=async()=>{
+    await assert.rejects(manager.answerQuestion(id,'lead',retry,response),{code:'conflict'});
+    throw new Error('interruption failed');
+  };
+  fail=false;
+  await assert.rejects(manager.interrupt(id,'lead'),/interruption failed/);
+  live.session.interrupt=interrupt;
+  assert.equal(request().id,retry);
+  await manager.answerQuestion(id,'lead',retry,response);
+  assert.equal(answers.length,2);
+  for (const early of [true,false]) {
+    const nativeId='lost'+early;
+    let probe=false;
+    const close=()=>event('question-closed',{nativeId});
+    event('question',{nativeId,fields:[field],reply:()=>{
+      if (early) close();
+      throw Object.assign(new Error('offline'),{questionUnknown:true,questionProbe:probe});
+    }});
+    await assert.rejects(manager.answerQuestion(id,'lead',request().id,response,'telegram'));
+    if (!early) {
+      probe=true;
+      await assert.rejects(manager.answerQuestion(id,'lead',request().id,{skip:true}));
+      close();
+    }
+    close();
+    assert.equal(request(),undefined);
+  }
+  const lost=log(id,'lead').filter(e=>e.data.code==='question-unconfirmed');
+  assert.equal(lost.length,2);
+  for (const e of lost) assert.match(e.data.text,/Light/);
+  for (const early of [true,false]) {
+    const nativeId='terminal'+early;
+    const close=()=>event('question-closed',{nativeId});
+    event('question',{nativeId,fields:[field],reply:answers=>{
+      if (answers) throw Object.assign(Error(),{questionUnknown:true});
+      if (early) close();
+      throw Object.assign(Error(),{previousQuestionClosed:true});
+    }});
+    await assert.rejects(manager.answerQuestion(id,'lead',request().id,response,early?'telegram':undefined));
+    await assert.rejects(manager.answerQuestion(id,'lead',request().id,{skip:true},early?undefined:'telegram'));
+    close();
+    assert.equal(request(),undefined);
+  }
+  const terminal=log(id,'lead').filter(e=>e.data.code==='question-unconfirmed');
+  assert.equal(terminal.length,4);
+  assert.deepEqual(terminal.map(e=>e.data.via),['telegram','telegram','telegram',undefined]);
+  for(const e of terminal) assert.match(e.data.text,/Light/);
+  event('question',{nativeId:'wide',fields:[field,field,field],reply:()=>{}});
+  await manager.answerQuestion(id,'lead',request().id,{answers:Array(3).fill({text:'s'.repeat(4000)})});
+  const saved=log(id,'lead').filter(e=>e.data.code==='question-result').at(-1);
+  assert.ok(saved.data.text.length<8300 && saved.data.text.endsWith('…'));
+  event('question',{nativeId:'1',fields:[field],reply:()=>{}});
+  event('question-closed',{nativeId:'1'});
+  assert.equal(request(),undefined);
+  event('question',{nativeId:'1',fields:[field],reply:()=>{}});
+  const stale=request().id;
+  event('turn-completed',{turnId:'t1',outcome:'interrupted'});
+  assert.equal(request(),undefined);
+  await assert.rejects(manager.answerQuestion(id,'lead',stale,response));
+});
+
 test('attachments persist in journal and provider input; queued missing references fail visibly without blocking later input', async t => {
   const s = await setup(t);
   const project = s.manager.saveProject({ name: 'Files', paths: s.folders });
@@ -445,8 +718,11 @@ test('a provider process that ends is reported; retrying that participant resume
   const chat = await s.manager.createChat({ projectId: project.id, name: 'Чат', agents: [{ id: 'solo', provider: 'fake', model: 'large' }] });
   await s.manager.startChat(chat.id);
   await s.idle(chat.id, 'solo');
+  const sounds = [];
+  s.manager.events.on('sound', kind => sounds.push(kind));
   await s.manager.sendInput(chat.id, 'solo', { text: '/crash' });
   await until(() => s.stateOf(chat.id, 'solo') === 'failed', 'the failure');
+  assert.deepEqual(sounds, ['finished']);
   const agent = s.manager.snapshot().chats[0].agents[0];
   assert.equal(agent.error, 'процесс провайдера завершился с кодом 1');
   assert.deepEqual(s.log(chat.id, 'solo').slice(-2).map(e => [e.type, e.data.outcome ?? e.data.state]), [['turn-completed', 'failed'], ['session', 'failed']]);

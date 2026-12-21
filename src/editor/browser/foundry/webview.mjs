@@ -30,7 +30,7 @@ export function shellRequest(pipeName, command, args={}) {
 export async function captureGrant(request,mode){
   if(!['ONE','ALL'].includes(mode))throw Error('Unknown grant');
   const state=await request('GetShellState',{tabSummariesOnly:true});
-  if(!Array.isArray(state.summaries))throw Error('Update Browser for Agents before sharing.');
+  if(!Array.isArray(state.summaries))throw Error('Update the browser shell before using this adapter.');
   if(mode==='ALL')return {mode};
   const [tab]=state.summaries;
   if(!tab?.origin || tab.isLoading || !Number.isInteger(tab.navigationStartedCount))throw Error('Select a loaded website.');

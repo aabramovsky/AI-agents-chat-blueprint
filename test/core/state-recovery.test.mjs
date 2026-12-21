@@ -19,6 +19,33 @@ function setup(t) {
   state.updateParticipant('alice', () => ({ v: 1, participant: 'alice', baseline: 'b'.repeat(40), read: {}, chains: {}, session: null }));
   return { dir, state, file: state.participantPath('alice') };
 }
+test('atomic writes mark only errors after publication', t => {
+  const dir = scratch('atomic-publish');
+  t.after(() => cleanup(dir));
+  const file = path.join(dir, 'test.json');
+  writeFileSync(file, 'old');
+  assert.throws(() => writeAtomic(file, 'first', { rename() { throw new Error('before'); } }),
+    e => e.message === 'before' && !e.atomicPublished);
+  assert.equal(readFileSync(file, 'utf8'), 'old');
+  // Exercise the POSIX branch on Windows too. Only the directory open is simulated.
+  const platform = Object.getOwnPropertyDescriptor(process, 'platform');
+  const original = fs.openSync;
+  const watch = t.mock.method(fs, 'openSync', (name, ...args) => {
+    if (name === dir) throw new Error('directory unavailable');
+    return original(name, ...args);
+  });
+  syncBuiltinESMExports();
+  try {
+    Object.defineProperty(process, 'platform', { value: 'linux' });
+    assert.throws(() => writeAtomic(file, 'second'), e => e.message === 'directory unavailable' && e.atomicPublished === true);
+  } finally {
+    Object.defineProperty(process, 'platform', platform);
+    watch.mock.restore();
+    syncBuiltinESMExports();
+  }
+  assert.equal(readFileSync(file, 'utf8'), 'second');
+});
+
 function crash(dir, point) {
   return spawnSync(process.execPath, [worker, dir, point], { encoding: 'utf8', windowsHide: true, timeout: 20000 });
 }

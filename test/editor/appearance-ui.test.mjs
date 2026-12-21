@@ -15,6 +15,7 @@ test('appearance window: actual WebView2 previews, cancels, saves, resets, renam
   t.after(() => cleanup(temp));
   const executable = await prepareDesktop(temp);
   const read = file => readFileSync(join(root, file), 'utf8');
+  const sample = kind => readFileSync(join(root, 'src/editor/ui/sounds', kind + '.wav')).toString('base64');
   const moduleSource = (file, names) => `const {${names}} = (()=>{${read('src/editor/' + file).replace(/^import .*;\r?\n/gm, '').replace(/\bexport /g, '')}\nreturn {${names}};})();`;
   const support = i18nSupport() + moduleSource('ui/appearance.js', 'DEFAULT_APPEARANCE,COLOR_PRESETS,FONT_OPTIONS,FONT_MIN,FONT_MAX,normalizeAppearance,appearanceColors,applyAppearance,contrast')
     + moduleSource('ui/attachments.js', 'AttachmentDrafts,attachmentCaption,previewUrl,setAttachmentKey')
@@ -39,7 +40,11 @@ test('appearance window: actual WebView2 previews, cancels, saves, resets, renam
  if(failSettings)throw new Error('test disk failure'); state.appearance=normalizeAppearance({...state.appearance,...body});return {appearance:state.appearance};}
  if(path.startsWith('/api/chats/')&&method==='PATCH'){if(failRename)throw new Error('chat folder unavailable');const c=state.chats.find(c=>path==='/api/chats/'+c.id);Object.assign(c,body);return {chat:c};}
  throw new Error('unexpected '+path);};
- refresh=async()=>{renderSidebar();renderMain();}; connectEvents=()=>{};
+ const connectStream=connectEvents;
+ refresh=async()=>{renderSidebar();renderMain();}; connectEvents=()=>{
+   check(!document.querySelector('.start-agents'),'no center action before replay');
+   historyReady=selectedChat;renderTranscript();
+ };
  remember=()=>{}; // The off-screen about:blank page has no sessionStorage.
  selectedProject='p1';selectedChat='c1';selectedAgent='lead';connected=true;renderSidebar();renderMain();
  check(document.querySelector('.rail-actions').lastElementChild.getAttribute('aria-label')==='Настройки чата','chat gear is last action');
@@ -83,6 +88,149 @@ test('appearance window: actual WebView2 previews, cancels, saves, resets, renam
  await sleep(30);
  check(tip.hidden,'reactivating the window or closing a rebuilt dialog does not reopen help');
  delete gear.matches;
+ {
+   // Use WebView's actual decoder and gain nodes. Intercept start so tests stay silent.
+   const fetchBefore=window.fetch,startBefore=AudioBufferSourceNode.prototype.start,apiBefore=api;
+   const clips={finished:'${sample("finished")}',attention:'${sample("attention")}'};
+   const plays=[], saved=[], reads=[], reports=[], nodes=[];
+   const custom='D:/Audio/Звонок.wav',long='D:/Audio/Long.wav';
+   const playBefore=HTMLMediaElement.prototype.play,decodeBefore=AudioContext.prototype.decodeAudioData;
+   let decoded=0,longPlayed=false,releaseRead,readSignal;
+   AudioContext.prototype.decodeAudioData=function(...args){decoded++;return decodeBefore.apply(this,args);};
+   HTMLMediaElement.prototype.play=function(){
+     this.startedAt=performance.now();
+     plays.push(Math.round(this.duration*100));nodes.push(this);
+     this.stop=()=>this.dispatchEvent(new Event('ended'));
+     // Only the silent 12 second sample really plays. The others use synthetic completion.
+     if(this.duration>10){
+       this.muted=true;
+       return playBefore.call(this).then(()=>{longPlayed=true;});
+     }
+     return Promise.resolve();
+   };
+   sounds.setWindowKey('test-key');
+   window.fetch=async(url,options)=>{
+     reads.push(url);
+     let kind=url==='/sounds/finished.wav'?'finished':'attention';
+     if(options?.body){
+       const file=JSON.parse(options.body).path;
+       if(file==='D:/Audio/Pending.wav'){
+         readSignal=options.signal;
+         await new Promise(resolve=>{releaseRead=resolve;});
+         return new Response(Uint8Array.from(atob(clips.finished),c=>c.charCodeAt(0)));
+       }
+       if(options.headers['X-Attachment-Key']!=='test-key'||![custom,long].includes(file))
+         return new Response(null,{status:400});
+       if(file===long){
+         const bytes=new Uint8Array(44+12*48000),data=new DataView(bytes.buffer);
+         bytes.set(Uint8Array.from(atob(clips.finished),c=>c.charCodeAt(0)).subarray(0,44));
+         data.setUint32(4,bytes.length-8,true);data.setUint32(40,bytes.length-44,true);
+         return new Response(bytes);
+       }
+       kind='finished';
+     }
+     return new Response(Uint8Array.from(atob(clips[kind]),c=>c.charCodeAt(0)));
+   };
+   AudioBufferSourceNode.prototype.start=function(time,offset,duration){
+     plays.push(Math.round(duration*100));nodes.push(this);
+     this.stop=()=>this.dispatchEvent(new Event('ended'));
+   };
+   api=async(url,method,body,options)=>{
+     if(url==='/api/settings/sounds/ready'){reports.push(body);return {};}
+     check(url==='/api/settings/sounds'&&method==='PATCH'&&options.headers['X-Attachment-Key']==='test-key','window key on settings');
+     saved.push(body);
+     if(saved.length===3||saved.length===4)
+       throw Object.assign(new Error('unconfirmed'),{code:'storage-unavailable'});
+     const merged={};
+     for (const kind of ['attention','finished'])
+       merged[kind]={enabled:true,path:'',...state.sounds?.[kind],...body[kind]};
+     if(saved.length===2) applySoundSettings({soundRevision:3,sounds:{
+       ...merged,finished:{enabled:true,path:custom}}});
+     return {sounds:merged,soundRevision:saved.length};
+   };
+   const played=async n=>{for(let i=0;i<150&&plays.length<n;i++)await sleep(10);};
+   sounds.listen('initial');
+   sounds.notify({kind:'attention',path:''});
+   await played(1);
+   check(plays[0]===64&&reports.length===1&&reports[0].channel==='initial'&&reports[0].ready,
+     'automatic sound and readiness before any preview');
+   sounds.listen(null);
+   control('Настройки чата').click();
+   const row=kind=>d().querySelector('[data-sound="'+kind+'"]');
+   const enabled=kind=>row(kind).querySelector('input[type=checkbox]');
+   const field=()=>row('attention').querySelector('input[type=text]');
+   check(enabled('finished').checked&&enabled('attention').checked&&!field().value&&
+     field().getAttribute('aria-label').includes('Нужен ответ'),'both sounds default on with distinct accessible paths');
+   click('Послушать');await played(2);
+   check(plays[1]===54&&!saved.length,'second built-in previews before saving');
+   enabled('finished').click();
+   field().value='bad.wav';click('Сохранить');await settle();
+   check(d().open&&!saved.length&&field().getAttribute('aria-invalid')==='true','unreadable sound keeps settings dialog open');
+   const pending=sounds.notify({kind:'finished',path:'D:/Audio/Pending.wav'});
+   field().value=custom;field().dispatchEvent(new Event('input',{bubbles:true}));
+   click('Сохранить');await settle();
+   check(!d().open&&saved.length===1&&!state.sounds.finished.enabled&&state.sounds.attention.path===custom,'save mute and path');
+   check(!('path' in saved[0].finished)&&!('enabled' in saved[0].attention),'send only changed fields within each sound');
+   check(readSignal.aborted&&state.soundRevision===1,'PATCH alone cancels an in-flight read before SSE');
+   releaseRead();await pending;
+   check(plays.length===2,'delayed response cannot play a muted sound');
+   sounds.notify({kind:'finished',path:custom});
+   await played(3);
+   check(plays.join(',')==='64,54,54'&&reads.at(-1)==='/api/settings/sounds/audio','live choice overrides stale local mute and path');
+   sounds.notify({kind:'attention',path:'removed.wav'});
+   await played(4);
+   check(plays[3]===64&&reads.filter(url=>url==='/sounds/attention.wav').length===1,'removed file falls back to cached default');
+   for(const node of nodes) node.stop();
+   await sleep(10);
+   const before=reads.length;
+   const cue={kind:'finished',path:custom};
+   const burst=Array.from({length:30},()=>sounds.notify(cue));
+   burst.push(sounds.notify({kind:'attention',path:custom}));
+   await played(5);
+   burst.push(sounds.notify(cue));
+   await played(6);
+   check(plays.length===6&&reads.length===before+1&&nodes[4] instanceof HTMLAudioElement&&
+     nodes[5] instanceof HTMLAudioElement&&decoded===2&&nodes[5].startedAt-nodes[4].startedAt>=450&&!nodes[4].hasAttribute('src'),
+     'one read for simultaneous cues, same clip sounds in two separate beats without overlap');
+   nodes[4].stop();nodes[5].stop();
+   await Promise.all(burst);
+   const after=sounds.notify(cue);
+   await played(7);
+   check(plays.length===7&&reads.length===before+2,'next request after completion reads the file again');
+   nodes[6].stop();await after;
+   const replaced=sounds.notify(cue);
+   const replacement=sounds.notify({kind:'finished',path:''});
+   await played(8);
+   check(plays.length===8&&nodes[7].buffer===nodes[1].buffer,'new file choice supersedes pending decode');
+   nodes[7].stop();await Promise.all([replaced,replacement]);
+   const canceled=sounds.notify(cue);
+   sounds.reconcile(state.sounds);
+   await canceled;
+   check(plays.length===8,'mute while reading cancels the pending start');
+   const began=performance.now();
+   await sounds.notify({kind:'attention',path:long});
+   const elapsed=performance.now()-began;
+   check(longPlayed&&elapsed>4200&&elapsed<8000&&decoded===2&&plays[8]===1200&&!nodes[8].hasAttribute('src'),
+     '12 second silent clip streams for at most five seconds plus startup and releases the source');
+   control('Настройки чата').click();
+   check(!enabled('finished').checked&&field().value===custom,'reopen saved preferences');
+   row('attention').querySelector('.quiet').click();
+   click('Сохранить');await settle();
+   check(saved.length===2&&!saved[1].finished&&saved[1].attention.path==='','reset updates only changed sound');
+   check(state.soundRevision===3&&state.sounds.finished.enabled&&state.sounds.finished.path===custom,
+     'a late PATCH response cannot overwrite a newer update');
+   control('Настройки чата').click();
+   enabled('finished').click();click('Сохранить');await settle();
+   check(d().open&&saved[2].finished.enabled===false,'an unconfirmed save keeps the form open');
+   click('Сохранить');await settle();
+   check(d().open&&saved[3].finished.enabled===false,'a second failure still requires confirmation');
+   enabled('finished').click();click('Сохранить');await settle();
+   check(!d().open&&JSON.stringify(saved[4])===JSON.stringify({finished:{enabled:true}}),
+     'reverting an unconfirmed field also writes it without replacing other settings');
+   window.fetch=fetchBefore;AudioBufferSourceNode.prototype.start=startBefore;api=apiBefore;
+   HTMLMediaElement.prototype.play=playBefore;AudioContext.prototype.decodeAudioData=decodeBefore;
+   delete state.sounds;delete state.soundRevision;
+ }
  const checkToast=()=>{
    showToast('A long notification '.repeat(40));
    const toast=document.querySelector('#toast'),notice=toast.getBoundingClientRect(),pane=document.querySelector('#main').getBoundingClientRect();
@@ -94,6 +242,126 @@ test('appearance window: actual WebView2 previews, cancels, saves, resets, renam
  check(toggle.getAttribute('aria-expanded')==='true'&&tasks.querySelector('span').offsetWidth>0,'toggle shows tool names');
  checkToast();
  toggle.click();
+ {
+   const filter=actions.querySelector('[data-tool="hideDetails"]');
+   const entry=(type,data)=>({chatId:'c1',agentId:'lead',type,data,seq:events.length+1});
+   const before=requests.length;
+   events.push(entry('input',{text:'owner'}),entry('text',{itemId:'r',channel:'reasoning',delta:'details'}),
+     entry('tool',{itemId:'t',title:'Read file',status:'started'}),entry('text',{itemId:'a',channel:'answer',delta:'answer'}));
+   renderTranscript();
+   const log=document.querySelector('#transcript'), first=log.querySelector('details.tool-event');
+   first.open=true;
+   check(filter.getAttribute('aria-pressed')==='false'&&first.offsetHeight>0,'details are visible by default');
+   const previousChat=selectedChat, previousAction=tasks.onclick;
+   selectedChat='waiting-for-new-chat';
+   filter.focus();filter.click();
+   selectedChat=previousChat;
+   check(tasks.onclick===previousAction,'toggle keeps other tools intact before the new chat snapshot');
+   check(filter.getAttribute('aria-pressed')==='true'&&document.activeElement===filter&&
+     filter.getAttribute('aria-description')===t('ui.rail.showDetails')&&first.isConnected&&first.open&&
+     [...log.querySelectorAll('.tool-event')].every(n=>!n.offsetHeight)&&
+     [...log.querySelectorAll('.message')].filter(n=>n.offsetHeight).length===2,'hide only detail cards without rebuild');
+   events.push(entry('tool',{itemId:'other',title:'Next',status:'started'}));
+   renderMain();
+   const blocks=[...document.querySelectorAll('#transcript .tool-event')];
+   check(blocks.length===3&&blocks.every(n=>!n.offsetHeight)&&filter.getAttribute('aria-pressed')==='true','new tool hidden through refresh');
+   filter.click();
+   check(blocks.every(n=>n.offsetHeight)&&blocks[0].open&&requests.length===before,'restore all details and open state locally');
+   events=[];renderTranscript();
+ }
+ {
+   const previous=window.EventSource, before=requests.length;
+   window.EventSource=class extends EventTarget { constructor(url){super();this.url=url;} close(){} };
+   const sendEvent=(stream,name,data)=>stream.dispatchEvent(new MessageEvent(name,{data:JSON.stringify(data)}));
+   const activity=(active,agentId='lead',chatId='c1')=>sendEvent(source,'thinking',{chatId,agentId,active});
+   const indicator=()=>document.querySelector('#transcript .model-thinking');
+   member.state='busy';
+   connectStream();
+   const oldStream=source;
+   sendEvent(source,'agent',{type:'turn-started',chatId:'c1',agentId:'lead',seq:1,data:{turnId:'old'}});
+   sendEvent(source,'state',{thinking:[]});
+   renderTranscript();
+   activity(true,'worker');activity(true,'lead','c2');
+   check(!indicator(),'busy, old history and other participants do not light up thinking');
+   activity(true);activity(true);
+   check(indicator()?.textContent==='Думаю...'&&indicator().getAttribute('role')==='status'&&
+     document.querySelectorAll('.model-thinking').length===1,'current stream shows one localized status');
+   clearTimeout(refreshTimer);
+   const statusNode=indicator(), mutations=new MutationObserver(()=>{});
+   mutations.observe(statusNode.parentElement,{childList:true});
+   for(const delta of ['a','b','c']){
+     sendEvent(source,'agent',{type:'text',chatId:'c1',agentId:'lead',seq:null,
+       data:{channel:'reasoning',itemId:'r1',delta}});
+     renderTranscript();
+   }
+   const detached=mutations.takeRecords().some(entry=>[...entry.removedNodes].includes(statusNode));
+   mutations.disconnect();
+   check(indicator()===statusNode&&!detached&&document.querySelector('#transcript .tool-event pre')?.textContent==='abc',
+     'reasoning updates keep the same status attached');
+   const dots=indicator().querySelector('span');
+   if(!matchMedia('(prefers-reduced-motion: reduce)').matches){
+     dots.style.animationDelay='0s';
+     const animation=dots.getAnimations()[0];
+     animation.pause();
+     const frames=[0,450,850].map(ms=>{animation.currentTime=ms;return getComputedStyle(dots).clipPath;});
+     check(new Set(frames).size===3,'one, two and three visible dots');
+   }
+   const filter=actions.querySelector('[data-tool="hideDetails"]');
+   filter.click();renderTranscript();
+   check(indicator()?.offsetHeight>0,'activity survives hiding details and a transcript refresh');
+   const team=state.chats[0].agents;
+   team.push({...member,coordinator:false,id:'worker',name:'Worker'});
+   renderMain();
+   document.querySelectorAll('.agent-tab')[1].click();
+   check(selectedAgent==='worker'&&!!indicator(),'switch to another thinking agent');
+   activity(false,'worker');
+   check(!indicator(),'inactive agent has no status');
+   document.querySelector('.agent-tab').click();
+   check(selectedAgent==='lead'&&!!indicator(),'switch back to the active agent');
+   team.pop();
+   turnFocus={chatId:'c1',agentId:'lead',controller:new AbortController(),
+     node:el('div',{class:'turn-focus'},el('div',{class:'turn-reasoning'},'details'),el('details',{class:'turn-tool'},el('summary',{},'tool')))};
+   renderTranscript();
+   check(!indicator()&&[...turnFocus.node.children].every(n=>!n.offsetHeight),'past turn hides details and live status');
+   clearTurnFocus();
+   member.questions=[{id:'pending',fields:[{prompt:'Choice',options:[{label:'Yes'}]}]}];
+   member.approvals=[{id:'request',title:'Permission'}];
+   renderTranscript();
+   check(!indicator()&&document.querySelector('.question-card')?.offsetHeight>0&&
+     document.querySelector('.approval-card')?.offsetHeight>0,'questions and permissions stay visible while activity is suppressed');
+   delete member.questions;delete member.approvals;
+   renderTranscript();
+   filter.click();
+   activity(false);
+   check(!indicator(),'stopped thinking');
+   connectStream();
+   sendEvent(oldStream,'thinking',{chatId:'c1',agentId:'lead',active:true});
+   check(!indicator(),'ignore late messages from replaced stream');
+   const heard=[], notifyBefore=sounds.notify;
+   sounds.notify=cue=>heard.push(cue.kind);
+   sendEvent(oldStream,'sound',{kind:'attention',path:''});
+   sendEvent(source,'sound',{kind:'finished',path:''});
+   check(source.url.includes('sounds=1')&&heard.join(',')==='finished','only the current stream accepts live sounds');
+   const older={...state,soundRevision:3,sounds:{finished:{enabled:true,path:''},attention:{enabled:true,path:''}}};
+   sendEvent(source,'state',{scope:'sounds',soundRevision:4,sounds:{
+     finished:{enabled:false,path:''},attention:{enabled:true,path:'new.wav'}}});
+   check(applyState({id:++issuedStateRead,snapshot:older})&&state.soundRevision===4&&!state.sounds.finished.enabled,
+     'a delayed state read keeps the stream settings');
+   sendEvent(source,'state',{scope:'sounds',soundRevision:2,sounds:{finished:{enabled:true,path:''}}});
+   sendEvent(source,'sound',{kind:'finished',path:''});
+   sendEvent(source,'sound',{kind:'attention',path:'old.wav'});
+   sendEvent(source,'sound',{kind:'attention',path:'new.wav'});
+   check(heard.join(',')==='finished,attention'&&state.soundRevision===4,'drop stale cues and settings');
+   delete state.sounds;delete state.soundRevision;
+   sounds.notify=notifyBefore;
+   sendEvent(source,'state',{thinking:['lead']});
+   check(!!indicator(),'reconnect restores only live activity');
+   source.onerror({currentTarget:source});
+   check(!indicator()&&!thinkingAgents.size&&requests.length===before,'disconnect clears thinking without polling');
+   clearTimeout(renderTimer);clearTimeout(refreshTimer);renderTimer=null;
+   window.EventSource=previous;source=null;streamChat=undefined;historyReady=null;
+   connected=true;events=[];member.state='idle';renderMain();
+ }
  const limitsButton=document.querySelector('.limits-button');
  const limitCalls=[], originalFetch=window.fetch;
  window.fetch=async path=>{
@@ -234,6 +502,10 @@ test('appearance window: actual WebView2 previews, cancels, saves, resets, renam
    pane.style.paddingTop='';renderMain();
    check(!help.hidden&&help.getBoundingClientRect().top>=run.getBoundingClientRect().bottom&&scheduled===pending,
      'losing headroom moves the visible hint without resetting its timer');
+   run.dispatchEvent(new PointerEvent('pointerenter',{pointerType:'mouse'}));
+   check(!help.hidden&&!hints.size,'hover retains automatic start hint until pointer leaves');
+   run.dispatchEvent(new PointerEvent('pointerleave',{pointerType:'mouse'}));
+   check(help.hidden,'leaving the top button dismisses manual help');
    state.chats[1].state='starting';renderMain();
    check(help.hidden&&!hints.size&&run.dataset.tool==='stop'&&!start.isConnected,'external start clears the hint and the middle button');
    state.chats[1].state='stopped';renderMain();
@@ -252,10 +524,14 @@ test('appearance window: actual WebView2 previews, cancels, saves, resets, renam
    center.getBoundingClientRect().top>document.querySelector('.role-preview').getBoundingClientRect().bottom&&
    document.querySelector('#transcript').scrollWidth===document.querySelector('#transcript').clientWidth,'center start follows even a long prompt');
  const explanation=help.textContent;
+ const tasksNow=actions.querySelector('[data-tool="tasks"]');
+ tasksNow.dispatchEvent(new PointerEvent('pointerenter',{pointerType:'mouse'}));
+ await sleep(350);
+ check(!tip.hidden&&help.hidden,'rail dismisses automatic start help');
  const hoverStart=()=>center.dispatchEvent(new PointerEvent('pointerenter',{pointerType:'mouse'}));
  hoverStart();
  const tipRect=help.getBoundingClientRect(),centerRect=center.getBoundingClientRect();
- check(!help.hidden&&help.closest('.session-start')&&help.textContent===explanation&&
+ check(tip.hidden&&!help.hidden&&help.closest('.session-start')&&help.textContent===explanation&&
    document.querySelectorAll('.chat-run-hint').length===1&&tipRect.top>=0&&tipRect.bottom<=centerRect.top&&
    Math.abs(tipRect.left+tipRect.width/2-centerRect.left-centerRect.width/2)<2,'hover transfers the same hint above the center button');
  center.dispatchEvent(new PointerEvent('pointerleave',{pointerType:'mouse'}));
@@ -266,8 +542,10 @@ test('appearance window: actual WebView2 previews, cancels, saves, resets, renam
  delete center.matches;
  renderMain();renderTranscript();
  check(document.activeElement===center,'focus survives full and transcript-only updates');
+ const acceptsKey=(button,key,repeat)=>button.dispatchEvent(new KeyboardEvent('keydown',{key,repeat,cancelable:true,bubbles:true}));
+ check(acceptsKey(center,'Enter',false)&&!acceptsKey(center,'Enter',true),'center allows only a fresh Enter');
  center.click();
- check(help.hidden&&paths.join()==='/api/chats/c2/start','one click starts the whole chat once');
+ check(help.hidden&&paths.join()==='/api/chats/c2/start'&&document.activeElement===run,'one click starts the whole chat and transfers focus');
  hoverStart();
  events=[{chatId:'c2',agentId:'lead',type:'user',text:'Existing message'}];
  renderTranscript();
@@ -277,6 +555,11 @@ test('appearance window: actual WebView2 previews, cancels, saves, resets, renam
  check(help.hidden,'start dismisses the hint without waiting for a reply');
  selectedChat='c1';renderMain();
  check(document.activeElement===run&&run.dataset.tool==='stop','run button keeps focus when it becomes stop');
+ check(!acceptsKey(run,'Enter',true)&&!acceptsKey(run,' ',true)&&acceptsKey(run,'Tab',true),
+    'holding activation does not stop the chat after focus moves, other keys still work');
+ check(acceptsKey(run,'Enter',false),'a fresh Enter can stop');
+ run.dispatchEvent(new MouseEvent('click',{detail:2}));
+ check(paths.at(-1)==='/api/chats/c2/start','second click cannot stop after a change of action');
  run.click();
  member.stopUnconfirmed=true;renderMain();
  check(run.getAttribute('aria-label')==='Повторить остановку'&&run.dataset.tool==='stop','retry stop remains available');
@@ -310,7 +593,7 @@ test('appearance window: actual WebView2 previews, cancels, saves, resets, renam
  const appearanceWrites=requests.filter(r=>r.path==='/api/settings/appearance').length;failRename=false;click('Сохранить');await settle();
  check(!d().open&&requests.filter(r=>r.path==='/api/settings/appearance').length===appearanceWrites,'retry does not repeat successful appearance save');
  selectedProject='pc';selectedChat='cc';selectedAgent='lead';renderMain();control('Настройки чата').click();
- check([...actions.children].map(n=>n.dataset.tool).join()==='tasks,chat,team,gear'&&run.isConnected&&
+ check([...actions.children].map(n=>n.dataset.tool).join()==='tasks,chat,hideDetails,team,gear'&&run.isConnected&&
    !document.querySelector('.agent-tab-add'),'control chat keeps run without add');
  check(!control('Название чата')&&!d().querySelector('.sidebar-delete,.confirm-delete'),'control settings offer no local operations');
  check(d().textContent.includes('Оформление — для всех чатов'),'control can change shared appearance');d().close();
@@ -342,13 +625,13 @@ test('appearance window: actual WebView2 previews, cancels, saves, resets, renam
    await checkTools(['compare','new','project']);
    await checkHint(toggle,toggleKey);
    selectedChat='c2';machines={peers:[{state:'ready'}]};
-   await checkTools(['tasks','compare','history','delivery','team','invite','copy','telegram','link','chat']);
+   await checkTools(['tasks','compare','history','delivery','hideDetails','team','invite','copy','telegram','link','chat']);
    machines.links=[{chatId:'c2',state:'active'}];renderMain();
    await checkHint(actions.querySelector('[data-tool="link"]'),'linkExisting');
    machines=previousMachines;selectedProject='pc';selectedChat=null;
    await checkTools(['telegramSettings']);
    selectedChat='cc';
-   await checkTools(['tasks','delivery','agent','appearance']);
+   await checkTools(['tasks','delivery','hideDetails','agent','appearance']);
    toggle.click();
    await checkHint(toggle,toggleKey==='expandHint'?'collapseHint':'expandHint');
  }

@@ -1,3 +1,4 @@
+import { questionCards } from "./questions.js";
 import { showRetained } from "./retained.js";
 import { taskControl, refreshTaskControl } from "./task-control.js";
 import { showComparison } from "./comparisons.js";
@@ -14,11 +15,14 @@ import { DEFAULT_APPEARANCE, COLOR_PRESETS, FONT_OPTIONS, FONT_MIN, FONT_MAX, no
 import { createSidebar, createSidebarReorder, orderedById, orderedProjectChats } from "./sidebar.js";
 import { createLimits, displayCost } from "./limits.js";
 import { createComposerResize } from "./composer-resize.js";
+import { createHints } from "./hints.js";
 import { createToolRail } from "./tool-rail.js";
+import { createSounds } from "./sounds.js";
 import { t, tNodes, tStored, currentLanguage, setLanguage, loadCatalogs, localizeStatic, formatDateTime, formatCount } from "./i18n.js";
 
 const $ = (selector) => document.querySelector(selector);
 const icons = {
+  hideDetails: '<path d="m3 3 18 18M9.7 5.3Q10.8 5 12 5c6 0 10 7 10 7a21 21 0 0 1-3.2 4M6.1 6.1C3.5 8.1 2 12 2 12s4 7 10 7c1.8 0 3.3-.5 4.7-1.3M9.9 9.9a3 3 0 0 0 4.2 4.2"/>',
   tasks: '<path d="m3 6 2 2 3-4m-5 9 2 2 3-4m3-5h10m-10 7h10M3 20h18"/>',
   compare: '<rect x="3" y="4" width="18" height="16" rx="2"/><path d="M12 4v16M6 9h3m6 0h3M6 13h2m7 0h3"/>',
   history: '<path d="M3 11a9 9 0 1 1 2.3 7M3 5v6h6m3-4v5l3 2"/>',
@@ -95,6 +99,20 @@ function avatar(a, size = "avatar") {
     (agentName(a) || a.id || "?").slice(0, 2).toUpperCase(),
   );
 }
+const questions = questionCards({ el, button, t, act: async (path, body) => {
+  try { return await api(path, 'POST', body); }
+  catch (error) { showToast(error.message, true); }
+  // Merge the HTTP completion and server state event into one refresh.
+  finally { scheduleRefresh(); }
+} });
+function scheduleRefresh() {
+  clearTimeout(refreshTimer);
+  refreshTimer = setTimeout(() => refresh().catch(() => {}), 150);
+}
+function questionBadge() {
+  const title = t("ui.question.waiting");
+  return el("span", { class: "question-badge", title, "aria-label": title }, "?");
+}
 function dot(state) {
   return el("span", {
     class: `status-dot ${state || ""}`,
@@ -128,7 +146,7 @@ let state = { projects: [], chats: [], providers: [] },
   events = [],
   connected = true,
   source = null,
-  streamChat,
+  streamChat, historyReady = null,
   renderTimer,
   toastTimer,
   refreshTimer,
@@ -137,8 +155,13 @@ let state = { projects: [], chats: [], providers: [] },
   tokenRefresh = null,
   modalBusy = false;
 const limits = createLimits({ el, button, api, selected: () => currentAgent()?.provider });
+const hints = createHints();
+// Scoped to the selected chat's live stream. History never supplies this state.
+const thinkingAgents = new Set();
 const chatRun = createChatRun();
-const renderTools = createToolRail({ rail: $("#tool-rail"), el, icon, onShow: chatRun.hide });
+const sounds = createSounds({ el, button, api: (...args) => api(...args),
+  filePaths: files => filePathsInDesktop(files), toast: showToast });
+const { render: renderTools, updateButton: updateToolButton } = createToolRail({ rail: $("#tool-rail"), el, icon, hints });
 const sidebar = createSidebar({
   tools: $("#tool-rail"),
   shell: $("#app"), panel: $("#sidebar"), content: $("#sidebar-content"),
@@ -326,10 +349,10 @@ function openTasks(c, { source, initial } = {}) {
 function tokenHints(dialog) {
   const hint = el("div", { class: "token-hint", hidden: "", "aria-hidden": "true" });
   dialog.append(hint);
-  let target, timer, x;
+  let target, x;
   function hide() {
     if (!target) return;
-    clearTimeout(timer);
+    hints.release(hide);
     target = null;
     hint.hidden = true;
   }
@@ -341,7 +364,7 @@ function tokenHints(dialog) {
     hide();
     if (!node) return;
     target = node;
-    timer = setTimeout(() => {
+    hints.show(node, hide, () => {
       if (!dialog.open || !node.isConnected) return hide();
       const source = node.dataset.costSource;
       const text = node.closest("[aria-description]").getAttribute("aria-description");
@@ -382,7 +405,7 @@ function openTokenUsage(c, agent) {
   const list = el("div", { class: "token-list", hidden: "" }, el("table", {},
     el("thead", {}, el("tr", {}, columns.map(([label, hint]) =>
       el("th", { scope: "col", "aria-description": hint }, label)))), rows));
-  let selected, viewer;
+  let selected, viewer, applied;
   const all = el("input", { type: "checkbox", onchange: () => load() });
   const unassigned = el("input", { type: "checkbox", onchange: () => load() });
   const assign = source => openTasks(c, { source });
@@ -390,20 +413,20 @@ function openTokenUsage(c, agent) {
   open.disabled = true;
   const current = () => d.open && chat()?.id === c.id && currentAgent()?.id === agent.id &&
     currentAgent()?.generation === agent.generation;
-  function select(tr, row) {
+  function select(tr, row, focus = true) {
     if (selected?.tr !== tr) {
       selected?.tr.removeAttribute("aria-current");
       tr.setAttribute("aria-current", "true");
       selected = { tr, row };
       open.disabled = !row.turnRef;
     }
-    tr.focus({ preventScroll: true });
+    if (focus) tr.focus({ preventScroll: true });
   }
   function showSelected(preferTask = false) {
     if (!current() || !selected?.row.turnRef || viewer) return;
     if (preferTask && selected.row.task?.id) return openTasks(c, { initial: selected.row.task.id });
     const top = list.scrollTop, left = list.scrollLeft;
-    viewer = showTurn({ el, button, api, messageText, assign, ref: selected.row.turnRef, all: all.checked,
+    viewer = showTurn({ el, button, api, messageText, assign, ref: selected.row.turnRef, all: applied.all,
       onClose() {
         viewer = null;
         if (!current()) return;
@@ -429,7 +452,7 @@ function openTokenUsage(c, agent) {
       },
     });
   }
-  const selection = turnSelection({ el, button, api, messageText, dialog: d, rows, current, assign,
+  const selection = turnSelection({ el, button, api, messageText, dialog: d, rows, current, assign, reload: () => load(),
     openOne: () => showSelected(true), focus: select, endpoint: url.replace(/token-usage$/, "turn-selections") });
   const more = button(t("ui.tokens.older"), () => load(before), "small");
   more.hidden = true;
@@ -446,24 +469,35 @@ function openTokenUsage(c, agent) {
   };
   const stat = (label, value, hint) => el("div", { "aria-description": hint },
     el("span", {}, label), el("strong", {}, value));
-  let before, loaded = agent.tokenUsage?.turns ?? 0, request, taskRevision;
+  let before, loaded = agent.tokenUsage?.turns ?? 0, request, taskRevision, older = false;
+  let latestRevision, latestTurns = loaded, failedPage;
+  const reading = () => viewer || selected || older || list.scrollTop || list.scrollLeft ||
+    (selection.active() && rows.childElementCount);
+  function refreshPage(reconnected = false) {
+    if (request && reconnected) return load(); // replace a potentially abandoned request
+    const unchangedFailure = failedPage && failedPage.turns === latestTurns && failedPage.revision === latestRevision;
+    if (request || reading() || (!reconnected && unchangedFailure)) return selection.newer();
+    load();
+  }
   watchTasks(d, c.id, revision => {
-    if (revision == null || taskRevision == null || revision > taskRevision) load();
+    if (revision == null || taskRevision == null || revision > taskRevision) {
+      if (revision != null) latestRevision = Math.max(latestRevision ?? 0, revision);
+      refreshPage(revision == null);
+    }
     selection.changed(revision);
   });
   async function load(cursor) {
     hideHint();
     request?.abort();
     const controller = request = new AbortController();
-    if (!cursor) {
-      before = selected = undefined;
-      rows.replaceChildren();
-      open.disabled = true;
-    }
     more.disabled = true;
+    // A pending first page may have different filters from the visible rows.
+    const filters = cursor ? applied : { all: all.checked, unassigned: unassigned.checked };
+    // A change that arrives during this request must still be eligible for a new read.
+    const turns = latestTurns, revision = latestRevision;
     try {
-      const query = new URLSearchParams({ scope: all.checked ? "all" : "measured" });
-      if (unassigned.checked) query.set("unassigned", "1");
+      const query = new URLSearchParams({ scope: filters.all ? "all" : "measured" });
+      if (filters.unassigned) query.set("unassigned", "1");
       if (cursor) {
         query.set("before", cursor);
         if (taskRevision != null) query.set("taskRevision", taskRevision);
@@ -471,12 +505,19 @@ function openTokenUsage(c, agent) {
       const data = await api(url + "?" + query, "GET", undefined, { signal: controller.signal });
       if (controller.signal.aborted || !d.open) return;
       hideHint();
+      const key = selected?.tr.dataset.key;
+      const top = list.scrollTop, left = list.scrollLeft;
+      const focused = selected?.tr.contains(document.activeElement);
+      older = !!cursor;
       if (!cursor) {
+        selected = undefined;
+        open.disabled = true;
+        applied = filters;
+        failedPage = undefined;
         taskRevision = data.taskRevision;
         unassigned.disabled = taskRevision == null;
         loaded = data.turns;
         rows.replaceChildren();
-        list.scrollTop = 0;
       }
       const total = data.input + data.output;
       summary.replaceChildren(...(data.measured ? [
@@ -491,7 +532,7 @@ function openTokenUsage(c, agent) {
         ? t("ui.tokens.coverage", { measured: numeric(data.measured), turns: numeric(data.turns) })
         : t("ui.tokens.empty");
       note.textContent = [coverage, data.problem, taskRevision == null && t('errors.tasks.storage')].filter(Boolean).join(" ");
-      list.hidden = !data.measured && !(all.checked && data.turns);
+      list.hidden = !data.measured && !(filters.all && data.turns);
       for (const row of data.rows) {
         const end = new Date(row.at);
         const total = row.input == null ? null : row.input + row.output;
@@ -506,23 +547,41 @@ function openTokenUsage(c, agent) {
             row.taskUnconfirmed ? t('ui.marker.unconfirmed') : "—"));
         selection.bind(tr, row);
         rows.append(tr);
+        if (!cursor && key && key === tr.dataset.key) select(tr, row, focused);
       }
       selection.loaded(data, !cursor);
+      if (!cursor) {
+        list.scrollTop = top;
+        list.scrollLeft = left;
+        if (latestTurns > loaded || (taskRevision != null && latestRevision > taskRevision)) selection.newer();
+      }
       before = data.before;
       more.textContent = t("ui.tokens.older");
       more.hidden = !before;
     } catch (error) {
       if (controller.signal.aborted || !d.open) return;
-      if (cursor && error.code === 'conflict') return load();
-      if (unassigned.checked) {
+      if (cursor && error.code === 'conflict') {
+        more.hidden = true;
+        return selection.newer();
+      }
+      if (filters.unassigned && error.code === 'conflict') {
         unassigned.checked = false;
         return load();
       }
+      if (!cursor) failedPage = { turns, revision };
+      if (!cursor && applied) {
+        all.checked = applied.all;
+        unassigned.checked = applied.unassigned;
+      }
       note.textContent = error.message;
+      if (rows.childElementCount && !cursor) return selection.newer();
       more.hidden = false;
       more.textContent = t("ui.common.refresh");
     } finally {
-      if (!controller.signal.aborted) more.disabled = false;
+      if (request === controller) {
+        request = null;
+        more.disabled = false;
+      }
     }
   }
   d.append(el("div", { class: "dialog-head" },
@@ -534,15 +593,23 @@ function openTokenUsage(c, agent) {
       t("ui.tokens.explain"), " ", t("ui.limits.estimate")), more, open));
   const hideHint = tokenHints(d);
   document.body.append(d);
-  d.addEventListener("close", () => { tokenRefresh = null; viewer?.close(); request?.abort(); d.remove(); }, { once: true });
+  d.addEventListener("close", () => {
+    if (tokenRefresh === refreshUsage) tokenRefresh = null;
+    viewer?.close();
+    request?.abort();
+    d.remove();
+  }, { once: true });
   d.showModal();
-  tokenRefresh = () => {
+  function refreshUsage() {
     if (!current()) return d.close();
     context.textContent = contextLabel(currentAgent().tokenUsage?.contextWindow).detail;
     const turns = currentAgent().tokenUsage?.turns;
-    if (turns > loaded && selection.active()) selection.newer();
-    else if (turns > loaded && !viewer && !selected && list.scrollTop === 0) { loaded = turns; load(); }
-  };
+    if (turns > loaded) {
+      latestTurns = turns;
+      refreshPage();
+    }
+  }
+  tokenRefresh = refreshUsage;
   load();
 }
 
@@ -654,7 +721,7 @@ async function api(path, method = "GET", body, options = {}) {
   const r = await fetch(path, {
     ...options,
     method,
-    headers: body ? { "Content-Type": "application/json" } : {},
+    headers: { ...(body ? { "Content-Type": "application/json" } : {}), ...options.headers },
     body: body ? JSON.stringify(body) : undefined,
   });
   const data = await r.json().catch(() => ({ error: `HTTP ${r.status}` }));
@@ -801,12 +868,23 @@ async function readState() {
   sidebar.adopt(reading, snapshot);
   return { id, snapshot };
 }
+// PATCH, state reads and the live stream can arrive in any order.
+function applySoundSettings({ sounds: choices, soundRevision = 0 }) {
+  if (!choices || soundRevision <= (state.soundRevision ?? -1)) return;
+  state.sounds = choices;
+  state.soundRevision = soundRevision;
+  sounds.reconcile(choices);
+}
 // Compare against a snapshot actually used by this window. A failed later request
 // must not discard a valid response still in flight.
 function applyState({ id, snapshot }) {
   if (id <= appliedStateRead) return false;
   appliedStateRead = id;
+  applySoundSettings(snapshot);
+  snapshot.sounds = state.sounds;
+  snapshot.soundRevision = state.soundRevision;
   state = snapshot;
+  questions.prune(snapshot.chats ?? []);
   return true;
 }
 async function refresh() {
@@ -828,6 +906,7 @@ async function openProject(id) {
   selectedChat = null;
   selectedAgent = null;
   events = [];
+  historyReady = null;
   remember();
   renderSidebar();
   renderMain();
@@ -838,8 +917,9 @@ async function openChat(id) {
   if (!c) return;
   selectedChat = id;
   selectedProject = c.projectId;
-  selectedAgent = agents(c)[0]?.id;
+  selectedAgent = c.agents.find(a => a.questions?.length)?.id ?? agents(c)[0]?.id;
   events = [];
+  historyReady = null;
   remember();
   renderSidebar();
   renderMain();
@@ -987,7 +1067,7 @@ function renderSidebar() {
             "data-chat-id": isControl || c.control || c.removing || p.removing ? null : c.id,
             onclick: () => openChat(c.id),
           },
-          dot(chatStatus(c)),
+          c.agents.some(a => a.questions?.length) ? questionBadge() : dot(chatStatus(c)),
           el("span", {}, c.name),
         ), isControl || c.control));
     }
@@ -1011,10 +1091,8 @@ function renderSidebar() {
 }
 // Keep the hover target mounted so streamed updates don't restart the delay.
 function taskPicker(marker) {
-  let timer;
   const hide = () => {
-    clearTimeout(timer);
-    timer = undefined;
+    hints.release(hide);
     picker.classList.remove("show-help");
   };
   const picker = el("div", {
@@ -1022,13 +1100,12 @@ function taskPicker(marker) {
     onpointerenter: event => {
       if (event.pointerType === "touch") return;
       hide();
-      timer = setTimeout(() => {
-        if (picker.isConnected && picker.matches(":hover") && !document.querySelector("dialog[open]"))
-          picker.classList.add("show-help");
+      hints.show(picker, hide, () => {
+        if (!picker.matches(":hover") || document.querySelector("dialog[open]")) return hide();
+        picker.classList.add("show-help");
       }, 3000);
     },
     onpointerleave: hide, onpointerdown: hide, onpointercancel: hide, onclick: hide,
-    onkeydown: event => { if (event.key === "Escape") hide(); },
   }, marker && marker.bar);
   return picker;
 }
@@ -1125,7 +1202,9 @@ function renderMain() {
   if (!key || main.dataset.composerKey !== key || !retainComposer(main, next)) main.replaceChildren(...next.childNodes);
   main.dataset.composerKey = key;
   mountAgentTabs(main, tabPosition, focus);
+  hints.prune();
   chatRun.mounted(current, tabPosition?.chat !== selectedChat, focus);
+  questions.restore(focus);
   composerResize.mount();
   for (const node of main.querySelectorAll("details[data-item]"))
     if (expanded.has(node.dataset.item)) node.open = true;
@@ -1300,6 +1379,7 @@ function createChatRun() {
   const box = el("div", { class: "chat-run" }, control, hint);
   let timer, path;
   function hide() {
+    hints.release(hide);
     if (hint.hidden) return;
     clearTimeout(timer);
     timer = undefined;
@@ -1313,13 +1393,11 @@ function createChatRun() {
   }
   function show(target = control) {
     if (document.querySelector("dialog[open]")) return;
-    // Transfer the same explanation, cancelling the automatic hint at the top.
-    if (hint.parentElement !== target.parentElement) {
-      hide();
-      target.parentElement.append(hint);
-    }
-    hint.hidden = false;
-    positionHint();
+    hints.show(target, hide, () => {
+      if (hint.parentElement !== target.parentElement) target.parentElement.append(hint);
+      hint.hidden = false;
+      positionHint();
+    });
   }
   function transcriptMounted(focus) {
     if (!center.parentElement) return;
@@ -1329,20 +1407,28 @@ function createChatRun() {
     } else if (focus === start) start.focus({ preventScroll: true });
   }
   for (const target of [control, start]) {
-    target.onpointerenter = event => { if (event.pointerType !== "touch") show(target); };
+    // Enter can repeat on the same control after Start has become Stop.
+    target.onkeydown = event => {
+      if (event.repeat && (event.key === "Enter" || event.key === " ")) event.preventDefault();
+    };
+    target.onpointerenter = event => {
+      if (event.pointerType === "touch") return;
+      clearTimeout(timer);
+      timer = undefined;
+      show(target);
+    };
     target.onfocus = event => { if (event.relatedTarget && target.matches(":focus-visible")) show(target); };
     target.onpointerleave = target.onblur = () => {
       if (!timer && hint.parentElement === target.parentElement) hide();
     };
-    target.onclick = () => {
-      if (!target.isConnected || (target === start && control.dataset.tool !== "play")) return;
+    target.onclick = event => {
+      if (event.detail > 1 || !target.isConnected || (target === start && control.dataset.tool !== "play")) return;
+      if (target === start) control.focus({ preventScroll: true });
       hide();
       act(path);
     };
   }
-  document.addEventListener("keydown", event => { if (event.key === "Escape") hide(); });
   return {
-    hide,
     transcriptMounted,
     emptyStart() {
       const label = t("ui.chat.startAgents");
@@ -1453,18 +1539,30 @@ function mountAgentTabs(main, previous, focus) {
   tabResize = new ResizeObserver(layout);
   tabResize.observe(strip.parentElement);
 }
-function renderChat(main, c) {
-  const p = project(),
-    a = currentAgent();
-  if (!a) return renderTools([]);
-  selectedAgent = a.id;
-  const unconfirmed = c.agents.filter(x => x.stopUnconfirmed);
+let hideDetails = false;
+try { hideDetails = sessionStorage.getItem("hideDetails") === "true"; } catch { /* Window without storage. */ }
+function detailsTool() {
+  return { id: "hideDetails", label: t("ui.transcript.hideDetails"), pressed: hideDetails,
+    hint: hideDetails ? t("ui.rail.showDetails") : t("ui.rail.hideDetails"), run: toggleDetails };
+}
+function toggleDetails(event) {
+  const log = $("#transcript");
+  if (!log) return;
+  const bottom = log.scrollHeight - log.clientHeight - log.scrollTop < 90;
+  hideDetails = !hideDetails;
+  log.classList.toggle("hide-details", hideDetails);
+  if (bottom) log.scrollTop = log.scrollHeight;
+  try { sessionStorage.setItem("hideDetails", String(hideDetails)); } catch { /* In-memory preference. */ }
+  updateToolButton(event.currentTarget, detailsTool());
+}
+function renderChatTools(c, p) {
   renderTools([
     { id: "tasks", label: t("ui.tasks.title"), hint: t("ui.rail.tasks"), run: () => openTasks(c) },
     !c.control && compareTool(p, c),
     !c.control && { id: "history", label: t("ui.proposals.title"), hint: t("ui.rail.history"),
       run: () => showProposals({ el, button, api, chat: c, watchTasks }) },
     { id: "chat", label: t("ui.chat.delivery"), hint: t("ui.rail.delivery"), run: () => openDelivery(c) },
+    detailsTool(),
     { id: "team", label: c.control ? t("ui.chat.agentSettings") : t("ui.chat.team"),
       hint: c.control ? t("ui.rail.agent") : t("ui.rail.team"), run: () => editChat(c) },
     !c.control && { id: "invite", label: t("ui.chat.inviteExternal"), hint: t("ui.rail.invite"), run: () => openInvitation(c) },
@@ -1475,6 +1573,14 @@ function renderChat(main, c) {
     { id: "gear", label: t("ui.chat.settings"), hint: c.control ? t("ui.rail.appearance") : t("ui.rail.chat"),
       run: () => editChatSettings(c) },
   ]);
+}
+function renderChat(main, c) {
+  const p = project(),
+    a = currentAgent();
+  if (!a) return renderTools([]);
+  selectedAgent = a.id;
+  const unconfirmed = c.agents.filter(x => x.stopUnconfirmed);
+  renderChatTools(c, p);
   if (c.teamUncertain) main.append(el("div", { class: "offline-banner" }, t("ui.retained.uncertain")));
   const tabRow = el("div", { class: "agent-tabs-row" });
   main.append(tabRow);
@@ -1492,7 +1598,7 @@ function renderChat(main, c) {
             type: "button",
             role: "tab",
             "aria-selected": x.id === a.id ? "true" : "false",
-            "aria-label": `${agentName(x)}: ${statusNames()[connected ? agentState(x, c).status : "disconnected"] || t("ui.status.draft")}`,
+            "aria-label": `${agentName(x)}: ${connected && x.questions?.length ? t("ui.question.waiting") : statusNames()[connected ? agentState(x, c).status : "disconnected"] || t("ui.status.draft")}`,
             class: `agent-tab${x.id === a.id ? " active" : ""}`,
             onclick: () => {
               selectedAgent = x.id;
@@ -1519,7 +1625,7 @@ function renderChat(main, c) {
                       : t("ui.chat.testAgent"),
             ),
           ),
-          dot(connected ? agentState(x, c).status : "disconnected"),
+          connected && x.questions?.length ? questionBadge() : dot(connected ? agentState(x, c).status : "disconnected"),
         ),
       ),
     ),
@@ -1587,10 +1693,10 @@ function renderChat(main, c) {
       ),
     );
   const transcript = el("div", {
-    class: "transcript",
+    class: hideDetails ? "transcript hide-details" : "transcript",
     id: "transcript",
     "aria-label": t("ui.session.output", { name: agentName(a) }),
-  });
+  }, el("div", { class: "transcript-events" }));
   fillTranscript(transcript, c, a);
   session.append(transcript);
   const key = draftKey(c.id, a),
@@ -1892,16 +1998,37 @@ function clearTurnFocus() {
   turnFocus?.controller.abort();
   turnFocus = null;
 }
+function updateThinking(log = $("#transcript"), follow = true) {
+  if (!log) return;
+  const row = log.lastElementChild;
+  const visible = row?.classList.contains("model-thinking");
+  const show = connected && !turnFocus && streamChat === selectedChat && log.dataset.chat === selectedChat &&
+    log.dataset.activityAgent === selectedAgent && thinkingAgents.has(selectedAgent);
+  if (!show) {
+    if (visible) row.remove();
+    return;
+  }
+  if (visible) return;
+  const bottom = follow && log.scrollHeight - log.clientHeight - log.scrollTop < 90;
+  const dots = el("span", { "aria-hidden": "true" }, "...");
+  log.append(el("div", { class: "model-thinking", role: "status" }, t("ui.transcript.thinking"), dots));
+  if (bottom) log.scrollTop = log.scrollHeight;
+}
 function fillTranscript(transcript, c, a) {
+  // Replace just the event list. The sibling status and its animation stay mounted.
+  const entries = transcript.firstElementChild;
+  entries.replaceChildren();
   if (turnFocus) {
-    if (turnFocus.chatId === c.id && turnFocus.agentId === a.id && turnFocus.generation === a.generation)
-      return transcript.append(turnFocus.node);
+    if (turnFocus.chatId === c.id && turnFocus.agentId === a.id && turnFocus.generation === a.generation) {
+      updateThinking(transcript, false);
+      return entries.append(turnFocus.node);
+    }
     clearTurnFocus();
   }
   const s = agentState(a, c);
   const log = events.filter((e) => e.agentId === a.id && e.chatId === c.id);
   if (!log.length)
-    transcript.append(
+    entries.append(
       el(
         "div",
         { class: "session-empty" },
@@ -1919,16 +2046,24 @@ function fillTranscript(transcript, c, a) {
             : t("ui.session.emptyText"),
         ),
         a.prompt ? el("div", { class: "role-preview" }, a.prompt) : null,
-        c.state === "stopped" && !c.removing ? chatRun.emptyStart() : null,
+        historyReady === c.id && c.state === "stopped" && !c.removing ? chatRun.emptyStart() : null,
       ),
     );
-  else for (const e of groupEvents(log)) transcript.append(renderEvent(e, a));
+  else for (const e of groupEvents(log)) entries.append(renderEvent(e, a));
   if (s.historyProblem)
-    transcript.append(renderEvent({ type: "error", text: s.historyProblem }, a));
+    entries.append(renderEvent({ type: "error", text: s.historyProblem }, a));
   if (s.error)
-    transcript.append(renderEvent({ type: "error", text: s.error }, a));
+    entries.append(renderEvent({ type: "error", text: s.error }, a));
+  for (const request of s.questions || [])
+    entries.append(questions.render(request, c.id, a.id));
   for (const approval of s.approvals || [])
-    transcript.append(renderApproval(approval, c, a));
+    entries.append(renderApproval(approval, c, a));
+  // A live edge can now target this pane without looking up chats or sorting the team.
+  transcript.dataset.chat = c.id;
+  transcript.dataset.activityAgent = c.state === "running" && !c.storageFault && !a.stopUnconfirmed &&
+    !a.awaitingAnswer && !a.questions?.length && !a.approvals?.length ? a.id : "";
+  // The caller restores scroll once, after all expanded cards have been restored.
+  updateThinking(transcript, false);
 }
 function renderTranscript() {
   const transcript = $("#transcript"),
@@ -1946,9 +2081,9 @@ function renderTranscript() {
     ),
   );
   const focus = document.activeElement;
-  transcript.replaceChildren();
   fillTranscript(transcript, c, a);
   chatRun.transcriptMounted(focus);
+  questions.restore(focus);
   for (const node of transcript.querySelectorAll("details[data-item]"))
     if (expanded.has(node.dataset.item)) node.open = true;
   transcript.scrollTop = bottom ? transcript.scrollHeight : top;
@@ -2024,7 +2159,7 @@ function renderEvent(e, a) {
       "div",
       { class: "message system" },
       dot(e.status),
-      el("span", {}, text),
+      el("span", { class: e.code === 'question-result' ? 'question-result' : '' }, text),
     );
   const isUser = e.type === "user" || e.type === "input";
   const inputAuthor =
@@ -2173,7 +2308,7 @@ function dialog(
           previousDescription = invalidField.getAttribute("aria-describedby");
           invalidField.setAttribute("aria-invalid", "true");
           invalidField.setAttribute("aria-describedby", [previousDescription, error.id].filter(Boolean).join(" "));
-          const group = invalidField.closest(".path-field-row, .field") || invalidField;
+          const group = invalidField.closest(".path-field-row, .field, .sound-controls") || invalidField;
           group.after(error);
           invalidField.focus({ preventScroll: true });
           group.scrollIntoView({ block: "center", behavior: "instant" });
@@ -2579,7 +2714,8 @@ function editChatSettings(c) {
     const remove = button(t('ui.chatSettings.remove'), () => removeEntry('chats', c), 'danger', 'trash');
     body.append(el('section', { class: 'appearance-section' }, el('h3', {}, t('ui.chatSettings.thisChat')), field(t('ui.chatSettings.name'), name), remove));
   }
-  body.append(common);
+  const soundForm = sounds.edit(state.sounds);
+  body.append(common, soundForm.section);
   setDraft(baseline);
   dialog(t('ui.chat.settings'), c.name, body, async () => {
     clampSize();
@@ -2587,6 +2723,8 @@ function editChatSettings(c) {
     let nameSaved = false, appearanceSaved = false, nameError, appearanceError;
     if (!/^#[0-9a-f]{6}$/i.test(draft.backgroundColor)) throw Object.assign(new Error(t('ui.appearance.colorFormat')), { field: hex });
     if (draft.textColor !== 'auto' && !/^#[0-9a-f]{6}$/i.test(draft.textColor)) throw Object.assign(new Error(t('ui.appearance.textColorFormat')), { field: textHex });
+    const updatedSounds = await soundForm.save();
+    if (updatedSounds) applySoundSettings(updatedSounds);
     if (!c.control && name.value.trim() !== savedName) {
       try { await api(`/api/chats/${c.id}`, 'PATCH', { name: name.value.trim() }); savedName = name.value.trim(); nameSaved = true; }
       catch (error) { nameError = error; }
@@ -2604,6 +2742,7 @@ function editChatSettings(c) {
     }
     if (nameError || appearanceError) {
       const messages = [];
+      if (updatedSounds) messages.push(t("ui.sounds.saved"));
       if (nameError) messages.push(t("ui.chatSettings.nameFailed", { error: nameError.message }));
       else if (nameSaved) messages.push(t('ui.chatSettings.nameSaved'));
       if (appearanceError) messages.push(t("ui.appearance.saveFailed", { error: appearanceError.message }));
@@ -3483,13 +3622,16 @@ async function showChatLink(c) {
 
 function connectEvents() {
   source?.close();
+  sounds.listen(null);
+  thinkingAgents.clear();
+  updateThinking();
   const target = selectedChat;
   streamChat = target;
   const cursors = {};
   for (const e of events)
     if (e.chatId === target && Number.isInteger(e.seq))
       cursors[e.agentId] = Math.max(cursors[e.agentId] || 0, e.seq);
-  const query = new URLSearchParams();
+  const query = new URLSearchParams({ sounds: "1" });
   if (target) query.set("chat", target);
   if (Object.keys(cursors).length)
     query.set(
@@ -3499,7 +3641,8 @@ function connectEvents() {
         .join(","),
     );
   source = new EventSource(`/api/events?${query}`);
-  source.onopen = () => {
+  source.onopen = (e) => {
+    if (source !== e.currentTarget || target !== selectedChat) return;
     tasksChanged();
     if (typeof refreshTaskControl === "function") refreshTaskControl();
     limits.read();
@@ -3509,13 +3652,33 @@ function connectEvents() {
       refresh().catch((e) => showToast(e.message, true));
     }
   };
-  source.onerror = () => {
+  source.onerror = (e) => {
+    if (source !== e.currentTarget || target !== selectedChat) return;
+    sounds.listen(null);
+    thinkingAgents.clear();
     if (connected) {
       connected = false;
       renderMain();
     }
   };
+  source.addEventListener("sound", e => {
+    if (source !== e.currentTarget || !connected) return;
+    const cue = JSON.parse(e.data);
+    // Settings precede their cues on this stream. A faster HTTP response
+    // may already have superseded a cue that was in transit.
+    const choice = state.sounds?.[cue.kind];
+    if (!choice || (choice.enabled && choice.path === cue.path)) sounds.notify(cue);
+  });
+  source.addEventListener("thinking", e => {
+    if (source !== e.currentTarget || target !== selectedChat || !connected) return;
+    const { chatId, agentId, active } = JSON.parse(e.data);
+    if (chatId !== target) return;
+    if (active) thinkingAgents.add(agentId);
+    else thinkingAgents.delete(agentId);
+    if (agentId === selectedAgent) updateThinking();
+  });
   source.addEventListener("agent", (e) => {
+    if (source !== e.currentTarget) return;
     try {
       const event = JSON.parse(e.data);
       if (event.type === "turn-completed") window.dispatchEvent(new CustomEvent("comparison-change",{detail:event.chatId}));
@@ -3527,6 +3690,7 @@ function connectEvents() {
           )
         )
           events.push(event);
+        if (event.data?.code === 'question-result') return; // state follows and rebuilds the transcript
         if (!renderTimer)
           renderTimer = setTimeout(() => {
             renderTimer = null;
@@ -3536,20 +3700,31 @@ function connectEvents() {
     } catch {}
   });
   source.addEventListener("state", event => {
-    let scope, chatId;
-    try { ({scope,chatId} = JSON.parse(event.data)); } catch { /* General state update. */ }
+    if (source !== event.currentTarget || target !== selectedChat) return;
+    // The server emits the first state after replaying this chat's history.
+    historyReady = target;
+    let update;
+    try { update = JSON.parse(event.data); } catch { /* General state update. */ }
+    const { scope, chatId, thinking, soundChannel } = update ?? {};
+    if (soundChannel) sounds.listen(soundChannel);
+    if (update?.sounds) applySoundSettings(update);
+    if (scope === 'sounds') return;
+    if (Array.isArray(thinking)) {
+      thinkingAgents.clear();
+      for (const id of thinking) thinkingAgents.add(id);
+      updateThinking();
+    }
     if (scope === 'sidebar') { sidebar.requestRead(); return; }
     if (scope === 'limits') { limits.read(); return; }
     if (scope === 'tasks') {
-      const { chatId, revision } = JSON.parse(event.data);
+      const { revision } = update;
       tasksChanged(chatId, revision);
       window.dispatchEvent(new CustomEvent("comparison-change",{detail:chatId}));
       if (typeof refreshTaskControl === "function") refreshTaskControl(chatId);
       return;
     }
     deliveryRefresh?.(chatId);
-    clearTimeout(refreshTimer);
-    refreshTimer = setTimeout(() => refresh().catch(() => {}), 150);
+    scheduleRefresh();
   });
 }
 $("#collapse-projects").append(icon("collapseAll"));
@@ -3569,17 +3744,40 @@ $("#home-link").onclick = (e) => {
   renderMain();
   connectEvents();
 };
+// A cold launch must wait for the previous Set-Cookie, even in the first two
+// windows of a new profile. Never redeem the one-use key outside that lock.
+async function exchangeWindowKey(key, locks = navigator.locks, timeoutMs = 15000) {
+  if (typeof locks?.request !== "function")
+    throw Object.assign(new Error(t("ui.boot.webLocks")), { code: "web-locks-unavailable" });
+  return locks.request("editor-login", async () => {
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), timeoutMs);
+    try {
+      const auth = await api("/api/auth", "POST", { key }, { signal: controller.signal });
+      if (!auth?.attachmentKey) throw new Error(t("ui.boot.loginIncomplete"));
+      return auth;
+    } catch (error) {
+      if (controller.signal.aborted) throw new Error(t("ui.boot.loginIncomplete"));
+      throw error;
+    } finally {
+      clearTimeout(timer);
+    }
+  });
+}
+
 async function boot() {
   try {
     await loadCatalogs();
     localizeChrome();
     const key = new URLSearchParams(location.hash.slice(1)).get("key");
     if (key) {
-      const auth = await api("/api/auth", "POST", { key });
+      const auth = await exchangeWindowKey(key);
       sessionStorage.setItem('attachment-key', auth.attachmentKey || '');
       history.replaceState(null, "", location.pathname);
     }
-    setAttachmentKey(sessionStorage.getItem('attachment-key'));
+    const windowKey = sessionStorage.getItem('attachment-key');
+    setAttachmentKey(windowKey);
+    sounds.setWindowKey(windowKey);
     try {
       const selection = JSON.parse(sessionStorage.getItem("selection"));
       if (selection) {
@@ -3604,12 +3802,13 @@ async function boot() {
         { class: "error-state" },
         el("h2", {}, t("ui.boot.failed")),
         el("p", {}, e.message),
-        el(
-          "p",
-          {},
-          t("ui.boot.reopen"),
-        ),
-        button(t("ui.boot.retry"), boot, "primary", "refresh"),
+        e.code === "web-locks-unavailable" ? null : el("p", {}, t("ui.boot.reopen")),
+        e.code === "web-locks-unavailable" ? null : button(t("ui.boot.retry"), event => {
+          // A failed attempt renders a fresh button. Never queue a second use of this window's key.
+          if (event.currentTarget.disabled) return;
+          event.currentTarget.disabled = true;
+          boot();
+        }, "primary", "refresh"),
       ),
     );
     composerResize.mount();

@@ -122,7 +122,7 @@ export function opencodeDriver({application, dataDir, startServer=startOpenCodeS
         const endpoint='/api/session/'+id;
         const {data}=await server.api('GET',endpoint);
         if (data?.id!==id||data.metadata?.agentsChatProfile!==profileId) return false;
-        verifyOpenCodeSession(data,location,openCodePermissions(location));
+        verifyOpenCodeSession(data,location,openCodePermissions(location),true);
         const active=await server.api('GET','/api/session/active');
         if (!active?.data||typeof active.data!=='object'||Array.isArray(active.data)||
             Object.hasOwn(active.data,id)||sessions.has(id)) return false;

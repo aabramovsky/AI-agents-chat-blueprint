@@ -109,7 +109,7 @@ export class Outbox {
   }
 
   /** Queue text for a stream. `alone` keeps it a message of its own, `extra` are more sendMessage parameters. */
-  push(target, text, { quiet = false, alone = false, extra = null, category = null, onSent = null } = {}) {
+  push(target, text, { quiet = false, alone = false, extra = null, category = null, onSent = null, onRefused = null, expected = null } = {}) {
     if (this.closed || !String(text ?? '').length) return;
     let stream = this.streams.get(target.key);
     if (!stream) this.streams.set(target.key, stream = { target, items: [], chars: 0, dropped: 0 });
@@ -117,8 +117,8 @@ export class Outbox {
     const pieces = splitText(text, this.maxBlock);
     // All pieces must actually reach Telegram. A dropped or refused part can
     // never produce a voice reply, and retries do not count twice.
-    const receipt = onSent && { remaining: pieces.length, onSent };
-    for (const piece of pieces) { stream.items.push({ text: piece, quiet, alone, extra, category, receipt }); stream.chars += piece.length; }
+    const receipt = (onSent || onRefused) && { remaining: pieces.length, onSent, onRefused };
+    for (const piece of pieces) { stream.items.push({ text: piece, quiet, alone, extra, category, receipt, expected }); stream.chars += piece.length; }
     this.#bound(stream);
     const chat = this.#chat(target.chat);
     if (!chat.keys.includes(target.key)) chat.keys.push(target.key);
@@ -127,8 +127,9 @@ export class Outbox {
 
   // A request already at Telegram cannot be recalled. If it fails, retry
   // only the parts still enabled, even if a block combined several categories.
-  discardCategory(category) {
-    for (const stream of this.streams.values()) {
+  discardCategory(category, key = null) {
+    for (const stream of key === null ? this.streams.values() : [this.streams.get(key)]) {
+      if (!stream) continue;
       stream.items = stream.items.filter(item => {
         if (item.category !== category) return true;
         stream.chars -= item.text.length;
@@ -138,10 +139,22 @@ export class Outbox {
     }
   }
 
+  // A refused delivery can be restored by its owner. Retries keep the same receipt.
+  #refuse(items) {
+    for (const {receipt} of items) {
+      if (!receipt?.onRefused) continue;
+      const notify = receipt.onRefused;
+      receipt.onRefused = null;
+      try { notify(); } catch { /* Never retry a refused message because of its listener. */ }
+    }
+  }
+
   /** Forget what is queued for the streams the predicate names. */
   forget(matches) {
     for (const [key, stream] of this.streams) if (matches(stream.target)) {
       this.streams.delete(key);
+      this.#refuse(stream.items);
+      if (stream.sending) this.#refuse(stream.sending);
       const chat = this.chats.get(stream.target.chat);
       if (chat) chat.keys = chat.keys.filter(item => item !== key);
     }
@@ -225,12 +238,14 @@ export class Outbox {
     stream.chars -= size;
     const interval = stream.target.private ? this.privateIntervalMs : this.groupIntervalMs;
     chat.busy = true;
+    const destination = stream.target;
     stream.sending = taken;
     const block = () => {
       const items = stream.sending;
       if (this.closed || !items?.length || this.streams.get(key) !== stream) return null;
       return {
         text: [mark && !items[0].alone ? mark : null, ...items.map(item => item.text)].filter(Boolean).join('\n'),
+        ...(items[0].expected && {expected:items[0].expected}),
         quiet: items.every(item => item.quiet), extra: items[0].alone ? items[0].extra : null,
       };
     };
@@ -238,13 +253,13 @@ export class Outbox {
       const { text, ...how } = block();
       // Topic creation can take seconds. Let the sender recheck the block
       // just before sendMessage if forwarding changed in the meantime.
-      const result = await this.send(stream.target, text, how, block);
-      if (result === false) return;
+      const result = await this.send(destination, text, how, block);
+      if (result === false) return this.#refuse(stream.sending);
       if (mark && !taken[0].alone) stream.dropped = 0;
       this.sent += 1; chat.wait = this.retryMs; chat.nextAt = Date.now() + interval;
       if (!this.closed && this.streams.get(key) === stream) for (const { receipt } of stream.sending) {
         if (receipt && --receipt.remaining === 0) {
-          try { receipt.onSent(result); } catch { /* A voice failure must never replay sent text. */ }
+          try { receipt.onSent?.(result); } catch { /* A voice failure must never replay sent text. */ }
         }
       }
     } catch (error) {
@@ -258,7 +273,9 @@ export class Outbox {
         chat.nextAt = Date.now() + pause;
       } else {
         this.dropped += size; chat.nextAt = Date.now() + interval;
-        try { this.onProblem(stream.target, error); } catch { /* the listener's trouble is not ours */ }
+        if (this.closed || this.streams.get(key) !== stream) return;
+        this.#refuse(stream.sending);
+        try { this.onProblem(destination, error); } catch { /* the listener's trouble is not ours */ }
       }
     } finally {
       stream.sending = null;
