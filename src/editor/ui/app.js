@@ -109,9 +109,31 @@ const questions = questionCards({ el, button, t, act: async (path, body) => {
   // Merge the HTTP completion and server state event into one refresh.
   finally { scheduleRefresh(); }
 } });
-function scheduleRefresh() {
+// A send and its stream events share a snapshot. If more changes arrive
+// during the read, one trailing read covers all of them.
+let readingChanges = false, pendingRefresh = null;
+function scheduleRefresh({ afterSend = false } = {}) {
   clearTimeout(refreshTimer);
-  refreshTimer = setTimeout(() => refresh().catch(() => {}), 150);
+  pendingRefresh ??= { afterSend: false };
+  pendingRefresh.afterSend ||= afterSend;
+  if (readingChanges) return;
+  if (afterSend) void refreshChanges();
+  else refreshTimer = setTimeout(refreshChanges, 150);
+}
+async function refreshChanges() {
+  readingChanges = true;
+  try {
+    while (pendingRefresh) {
+      const { afterSend } = pendingRefresh;
+      pendingRefresh = null;
+      // A stalled response body must not hold up later stream events.
+      const signal = AbortSignal.timeout(10000);
+      try { await refresh(signal); }
+      catch (error) {
+        if (afterSend && !(signal.aborted && pendingRefresh)) showToast(error.message, true);
+      }
+    }
+  } finally { readingChanges = false; }
 }
 function questionBadge() {
   const title = t("ui.question.waiting");
@@ -866,10 +888,13 @@ function chatStatus(c) {
         : "draft";
 }
 let issuedStateRead = 0, appliedStateRead = 0;
-async function readState() {
+async function readState(signal) {
   const id = ++issuedStateRead;
   const reading = sidebar.beginRead();
-  const snapshot = await api("/api/state");
+  const snapshot = await api("/api/state", "GET", undefined, { signal });
+  // api can return an HTTP fallback if JSON reading failed after headers.
+  // Never adopt it as an empty catalogue when the read timed out.
+  signal?.throwIfAborted();
   sidebar.adopt(reading, snapshot);
   return { id, snapshot };
 }
@@ -910,8 +935,8 @@ function applyState({ id, snapshot }) {
   questions.prune(snapshot.chats ?? []);
   return true;
 }
-async function refresh() {
-  if (!applyState(await readState())) return;
+async function refresh(signal) {
+  if (!applyState(await readState(signal))) return;
   if (setLanguage(state.language ?? currentLanguage())) localizeChrome();
   state.projects ??= [];
   state.chats ??= [];
@@ -1784,13 +1809,14 @@ function renderChat(main, c) {
   const marker = (a.taskGate || a.generation) && typeof taskControl === 'function' && taskControl({ el, button, api, toast: showToast, agent: a, chatId: c.id,
     key, input: () => textarea, enabled: canInput, files, refresh });
   async function send() {
-    if (dictation.active()) return showToast(t('ui.dictation.stopFirst'));
     if (!canInput || sending.has(key) || attachmentDrafts.pending(key)) return;
+    if (dictation.finishing()) return showToast(t('ui.dictation.finishing'));
     const raw = textarea.value, attachments = files();
     if (!raw.trim() && !attachments.length) return;
     sending.add(key);
-    let body;
+    let body, resumeDictation;
     try {
+      resumeDictation = dictation.beginSend(textarea);
       const prepared = marker ? await marker.prepare(raw, attachments) : { text: raw.trim(), attachments };
       if (!prepared) return;
       body = prepared.prior ?? prepared;
@@ -1805,11 +1831,18 @@ function renderChat(main, c) {
         attachmentDrafts.clear(key);
       }
       body = null;
-      await refresh();
+      // The send is settled. A slow state snapshot must not hold the next
+      // spoken draft or keep the recording queue paused after acceptance.
+      if (resumeDictation) scheduleRefresh({ afterSend: true });
+      else await refresh();
     } catch (e) {
       if (marker) marker.failed(body, e);
       showToast(e.message, true);
-    } finally { sending.delete(key); redraw(); }
+    } finally {
+      sending.delete(key);
+      redraw();
+      resumeDictation?.();
+    }
   }
   const fileInput = el("input", { type: "file", multiple: "", hidden: "", onchange: e => addFiles(e.target.files) });
   const attach = button(t("ui.composer.attach"), () => fileInput.click(), "small quiet", "plus");
@@ -1852,6 +1885,7 @@ function renderChat(main, c) {
             "data-available": canInput && !attachmentDrafts.pending(key),
             "aria-label": t("ui.composer.send"),
             title: t("ui.composer.sendTitle"),
+            onmousedown: event => { if (dictation.active()) event.preventDefault(); },
             onclick: send,
             disabled: !canInput || attachmentDrafts.pending(key),
           },
@@ -3173,7 +3207,13 @@ function editChat(c, projectId = selectedProject, copy, addOnly = false) {
 async function showEnvironment() {
   const body = el("div");
   function draw() {
-    body.replaceChildren();
+    body.replaceChildren(button(t('ui.dictation.settings'), () => {
+      const voice = dictation.edit(state.dictationMinutes, true);
+      dialog(t('ui.dictation.settings'), t('ui.dictation.title'), voice.section, async () => {
+        const minutes = await voice.save();
+        if (minutes !== undefined) state.dictationMinutes = minutes;
+      }, t('ui.common.save'), '', { nested: true, refreshAfterSave: false });
+    }, 'quiet', 'microphone'));
     for (const p of state.providers) {
       body.append(
         el(

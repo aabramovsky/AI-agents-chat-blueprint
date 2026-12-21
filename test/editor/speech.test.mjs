@@ -55,6 +55,50 @@ test('local recognizer decodes Opus, uses VAD and bounded glossary, returns text
   clean(f.home);
 });
 
+test('Telegram honors the shared explicit GPU selection even when the CLI silently uses CPU', async t => {
+  let device = 'cpu';
+  const f = fixture(t, { run: async (_file, args) => {
+    if (args.includes('-i')) { writeFileSync(args.at(-1), wav()); return; }
+    writeFileSync(args[args.indexOf('-of') + 1] + '.json', JSON.stringify({ transcription: [{ text: 'words' }] }));
+    return { device };
+  } });
+  f.speech.configureModel({ device: 'gpu' });
+  await assert.rejects(f.speech.transcribe(Buffer.from('ogg')), { i18n: { key: 'errors.speech.gpuUnavailable', params: {} } });
+  clean(f.home);
+  device = 'gpu';
+  assert.equal((await f.speech.transcribe(Buffer.from('ogg'))).device, 'gpu');
+  clean(f.home);
+});
+
+test('strict GPU stops a stalled CPU fallback and frees the Telegram slot for the next recording', async t => {
+  let launches = 0;
+  const f = fixture(t, { limits: { timeoutMs: 3000 }, run: async (_file, args, options) => {
+    if (args.includes('-i')) {
+      assert.equal(options.requireGpu, undefined, 'FFmpeg never needs a GPU');
+      writeFileSync(args.at(-1), wav());
+      return;
+    }
+    if (++launches === 1) return runSpeechProcess(process.execPath, ['-e',
+      'process.stderr.write("whisper_backend_init_gpu: no GPU found\\n"); setInterval(()=>{},1000)'], options);
+    writeFileSync(args[args.indexOf('-of') + 1] + '.json', JSON.stringify({ transcription: [{ text: 'second' }] }));
+    return { device: 'gpu' };
+  } });
+  f.speech.configureModel({ device: 'gpu' });
+  const [first, second] = await Promise.allSettled(['one', 'two'].map(id => f.speech.transcribe(Buffer.from(id))));
+  assert.equal(first.reason?.code, 'speech-unavailable', 'fail at initialization instead of the deadline');
+  assert.equal(first.reason.i18n.key, 'errors.speech.gpuUnavailable');
+  assert.equal(second.value?.text, 'second');
+  assert.equal(launches, 2);
+  assert.equal(f.speech.status().pending, 0);
+  clean(f.home);
+});
+
+test('strict GPU requires positive model diagnostics before VAD, while auto accepts CPU', async () => {
+  const args = ['-e', 'process.stderr.write("whisper_full: VAD is enabled\\nwhisper_backend_init_gpu: using CUDA0 backend\\n")'];
+  await assert.rejects(runSpeechProcess(process.execPath, args, { requireGpu: true }), { code: 'speech-unavailable' });
+  assert.equal((await runSpeechProcess(process.execPath, args)).device, 'cpu');
+});
+
 test('failed GPU can retry on CPU once; abort/timeout do not retry and cleanup still runs', async t => {
   for (const code of ['speech-runtime', 'speech-timeout', 'cancelled']) {
     let attempts = 0;
@@ -141,6 +185,12 @@ test('real subprocess is killed on timeout or abort, and start errors contain no
   assert.ok(!failed.message.includes('missing-voice-executable-test'));
   const gpu = await runSpeechProcess(process.execPath, ['-e', 'process.stderr.write("whisper_backend_init_gpu: using CUDA0 backend\\n" + "x".repeat(8000))']);
   assert.equal(gpu.device, 'gpu', 'large output chunk does not lose the GPU detection line');
+  const unavailable = await runSpeechProcess(process.execPath, ['-e',
+    'process.stderr.write("whisper_backend_init_gpu: using CUDA0 backend\\nwhisper_backend_init_gpu: failed to initialize CUDA0 backend\\n")']);
+  assert.equal(unavailable.device, 'cpu', 'an attempted but failed GPU initialization is not acceleration');
+  const mixed = await runSpeechProcess(process.execPath, ['-e',
+    'process.stderr.write("whisper_backend_init_gpu: using CUDA0 backend\\nwhisper_full: VAD is enabled\\nwhisper_backend_init_gpu: no GPU found\\n")'], { requireGpu: true });
+  assert.equal(mixed.device, 'gpu', 'CPU-only VAD does not change the main model device');
 });
 
 test('filesystem errors do not expose a local path', async t => {

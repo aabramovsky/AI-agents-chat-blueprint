@@ -39,12 +39,12 @@ test('appearance window: actual WebView2 previews, cancels, saves, resets, renam
  check(spinner.borderTopColor!==spinner.borderLeftColor,'loading spinner has a visible rotating segment');
  const member={id:'lead',name:'Координатор',provider:'codex',model:'test-model',effort:'high',permissions:'full',coordinator:true,state:'idle'};
  state={appearance:{...DEFAULT_APPEARANCE},projects:[{id:'p1',name:'Проект',paths:['P:/Work']},{id:'pc',kind:'control',name:'Управление программой',paths:[]}],chats:[{id:'c1',projectId:'p1',name:'Чат один',state:'running',agents:[member]},{id:'c2',projectId:'p1',name:'Чат два',state:'stopped',agents:[{...member,state:'stopped'}]},{id:'cc',projectId:'pc',name:'Telegram Control',state:'stopped',control:{source:'telegram',agentId:'lead'},controlConnected:true,agents:[{...member,state:'stopped'}]}],providers:[{id:'codex',available:true,models:[{id:'test-model',efforts:['high']}]}]};
- const requests=[];let failSettings=false,failRename=false;
+ const requests=[], requestFromFetch=api;let failSettings=false,failRename=false;
  api=async(path,method,body)=>{requests.push({path,method,body});if(path==='/api/settings/appearance'){
  if(failSettings)throw new Error('test disk failure'); return {appearance:normalizeAppearance({...state.appearance,...body}),appearanceRevision:(state.appearanceRevision??0)+1};}
  if(path.startsWith('/api/chats/')&&method==='PATCH'){if(failRename)throw new Error('chat folder unavailable');const c=state.chats.find(c=>path==='/api/chats/'+c.id);Object.assign(c,body);return {chat:c};}
  throw new Error('unexpected '+path);};
- const connectStream=connectEvents;
+ const connectStream=connectEvents, refreshFromState=refresh;
  let fullReads=0;
  refresh=async()=>{fullReads++;renderSidebar();renderMain();}; connectEvents=()=>{
    check(!document.querySelector('.start-agents'),'no center action before replay');
@@ -58,7 +58,7 @@ test('appearance window: actual WebView2 previews, cancels, saves, resets, renam
    const mediaProperty=Object.getOwnPropertyDescriptor(navigator,'mediaDevices');
    const input=document.querySelector('#message-input'), mic=()=>document.querySelector('.dictate-button');
    const send=()=>document.querySelector('.send-button');
-   const pending=[],tracks=[],sent=[];
+   const pending=[],tracks=[],sent=[],modelRequests=[],posts=[],reads=[];
    let node,denied=false,coldStart,startSignal;
    const fakeMedia={async getUserMedia(){
      if(denied)throw Error('no access');
@@ -71,11 +71,21 @@ test('appearance window: actual WebView2 previews, cancels, saves, resets, renam
      async resume(){} async close(){} createMediaStreamSource(){return {connect(){},disconnect(){}};}
    };
    window.AudioWorkletNode=class {
-     constructor(){node=this;this.port={close(){},postMessage(){queueMicrotask(()=>this.onmessage({data:null}));}};}
+     constructor(){node=this;this.port={close(){},postMessage(action){queueMicrotask(()=>this.onmessage({data:action==='cut'?'cut':null}));}};}
      disconnect(){}
    };
    function talk(){for(let i=0;i<20;i++)node.port.onmessage({data:new Int16Array(640).fill(2000)});}
    api=async (path,method,data,opts)=>{
+     if(path==='/api/state')return new Promise(resolve=>{
+       const snapshot={...state,seenPosts:posts.length,providers:state.providers.map(p=>({...p,ok:p.available}))};
+       reads.push(()=>resolve(snapshot));
+     });
+     if(path==='/api/chats/c1/agents/lead/input')
+       return new Promise((resolve,reject)=>posts.push({text:data.text,resolve,reject}));
+     if(path==='/api/settings/speech'){
+       modelRequests.push({method,data,key:opts.headers['X-Attachment-Key']});
+       return {language:'ru',device:'auto',glossary:'Linux',threads:8,languages:['auto','en','ru','de','yue','jw']};
+     }
      if(path==='/api/dictation/pcm')return new Promise(resolve=>pending.push(text=>resolve({text})));
      if(path==='/api/dictation'){
        sent.push(data.action);
@@ -89,8 +99,26 @@ test('appearance window: actual WebView2 previews, cancels, saves, resets, renam
      check(mic().title==='Диктовать'&&mic().parentElement.nextElementSibling===send(),'dictate button by Send');
      const settings=dictation.edit();
      check(settings.section.querySelector('select').value==='120'&&settings.section.querySelectorAll('option').length===4,'dictation two hours by default');
+     check(!modelRequests.length,'collapsed settings do not load the speech configuration');
+     await showEnvironment();
+     const env=document.querySelector('#editor-dialog');
+     [...env.querySelectorAll('button')].find(b=>b.textContent.includes('Распознавание речи')).click();
+     await sleep(60);
+     const speech=document.querySelector('dialog.folders-dialog[open]');
+     check(speech.innerText.includes('На коротких фразах'),'short phrase detection hint');
+     check(speech.querySelector('[name=language]').value==='ru'&&speech.querySelector('[name=device]').value==='auto'&&
+       speech.querySelector('[name=glossary]').value==='Linux','application settings show the local model without Telegram');
+     speech.querySelector('[name=language]').value='auto';
+     speech.querySelector('[name=threads]').value='65';
+     speech.querySelector('.dialog-footer .primary').click();await sleep(20);
+     check(speech.open&&modelRequests.length===1&&speech.querySelector('[name=threads]').getAttribute('aria-invalid')==='true','invalid threads blocked');
+     speech.querySelector('[name=threads]').value='8';
+     speech.querySelector('.dialog-footer .primary').click();await sleep(20);
+     check(!speech.open&&modelRequests.length===2&&modelRequests.every(r=>r.key==='test')&&
+       modelRequests[1].method==='PATCH'&&JSON.stringify(modelRequests[1].data)===JSON.stringify({language:'auto'}),'only changed speech language saved');
+     env.close();
      mic().click();await sleep(20);talk();renderMain();talk();talk();
-     check(pending.length===1&&send().disabled&&mic().getAttribute('aria-pressed')==='true','one active read through redraw');
+     check(pending.length===1&&!send().disabled&&mic().getAttribute('aria-pressed')==='true','one active read through redraw');
      pending.shift()('Тест');await sleep(20);
      check(input.value==='Тест'&&pending.length===1,'coalesced preview');
      input.value='Правка';input.dispatchEvent(new Event('input'));
@@ -98,6 +126,9 @@ test('appearance window: actual WebView2 previews, cancels, saves, resets, renam
      check(input.value==='Правка','late result preserves manual replacement');
      talk();mic().click();await sleep(20);
      check(tracks[0].closed&&send().disabled,'stop releases input before final result');
+     input.dispatchEvent(new KeyboardEvent('keydown',{key:'Enter',ctrlKey:true,bubbles:true}));
+     check(!posts.length&&!document.querySelector('#toast').hidden&&document.querySelector('#toast').textContent==='Завершаю…',
+       'shortcut during finalization gives feedback without sending');
      pending.shift()('продолжение');await sleep(20);
      check(pending.length===1,'stop transcribes the additional samples since last preview');
      pending.shift()('продолжение');await sleep(20);
@@ -176,6 +207,90 @@ test('appearance window: actual WebView2 previews, cancels, saves, resets, renam
        mic().click();await sleep(20);connectStream();snapshot(4);ready();await sleep(20);
        check(!dictation.active()&&tracks.at(-1).closed&&!send().disabled,'expired start response cannot revive capture after replay');
      } finally {window.EventSource=eventsClass;source=null;streamChat=undefined;}
+     const count=tracks.length;
+     coldStart=null;
+     target.value='План';target.dispatchEvent(new Event('input'));
+     mic().click();await sleep(20);talk();pending.shift()('готов');await sleep(10);
+     talk();talk();
+     check(target.value==='План готов'&&pending.length===1&&send().title.includes('видимый'),'send describes visible draft');
+     send().click();talk(); // a block queued before the worklet sees cut
+     await sleep(10);
+     check(posts.length===1&&posts[0].text==='План готов'&&!tracks.at(-1).closed&&target.readOnly,
+       'send takes visible text without waiting for late recognition');
+     pending.shift()('готов невидимый остаток');await sleep(10);
+     check(!pending.length&&target.value==='План готов','discard stale results, jobs and blocks already on the port');
+     talk();renderMain();
+     const normalRefresh=refresh;
+     refresh=refreshFromState;
+     window.EventSource=class extends EventTarget { close(){} };
+     try {connectStream();} finally {window.EventSource=eventsClass;}
+     const pulse=()=>source.dispatchEvent(new MessageEvent('state',{data:'{}'}));
+     pulse();
+     posts[0].resolve({});await sleep(20);
+     check(reads.length===1&&!target.value&&!target.readOnly&&pending.length===1&&!send().disabled,
+       'new draft unlocked on send acknowledgement before state refresh');
+     pending.shift()('Стой');await sleep(10);
+     check(target.value==='Стой'&&!tracks.at(-1).closed,'follow-up recognized before delayed state refresh');
+     target.dispatchEvent(new KeyboardEvent('keydown',{key:'Enter',ctrlKey:true,bubbles:true}));
+     await sleep(10);
+     check(posts.length===2&&posts[1].text==='Стой','Ctrl Enter sends the follow-up while recording');
+     posts[1].resolve({});await sleep(20);
+     check(!target.value&&tracks.length===count+1&&!tracks.at(-1).closed&&dictation.active(),'two messages share the open microphone');
+     send().click();await sleep(10);
+     check(posts.length===2,'empty send ignored');
+     pulse();pulse();talk();pending.shift()('Отмени');await sleep(200);
+     check(reads.length===1&&target.value==='Отмени','two sends and state events share one held GET while dictation continues');
+     reads[0]();await sleep(20);
+     check(reads.length===2&&state.seenPosts===1&&target.value==='Отмени','one trailing GET for the latest changes');
+     send().click();await sleep(10);talk();reads[1]();await sleep(180);
+     check(state.seenPosts===2&&reads.length===2&&target.readOnly&&target.value==='Отмени',
+       'latest snapshot applied once without unlocking a pending send');
+     posts[2].reject(new Error('send failed'));await sleep(20);
+     check(target.value==='Отмени'&&!target.readOnly&&pending.length===1,'failed send keeps original draft');
+     pending.shift()('пожалуйста');await sleep(10);
+     check(target.value==='Отмени пожалуйста','ongoing capture survives failed send');
+     // A live stream can announce a question after the snapshot sent its
+     // headers but before its JSON arrived. Keep the actual api/refresh path.
+     const beforeFetch=window.fetch, beforeApi=api, beforeState=state, timeout=AbortSignal.timeout;
+     let gets=0, expire, body, aborted=false;
+     try {
+       api=(path,...args)=>path==='/api/state'?requestFromFetch(path,...args):beforeApi(path,...args);
+       AbortSignal.timeout=ms=>{
+         const timer=new AbortController();
+         if(ms>0&&ms<=15000)expire=()=>timer.abort();
+         return timer.signal;
+       };
+       window.fetch=async (path,{signal})=>{
+         if(path!=='/api/state')throw Error('unexpected fetch '+path);
+         if(++gets===1){
+           body=new Response(new ReadableStream({start(stream){
+             signal?.addEventListener('abort',()=>{aborted=true;stream.error(signal.reason);},{once:true});
+           }}));
+           return body;
+         }
+         const snapshot=structuredClone(beforeState);
+         snapshot.chats[0].agents[0].questions=[{id:'new',fields:[{prompt:'Continue?',options:[{label:'Yes'}]}]}];
+         return Response.json(snapshot);
+       };
+       pulse();
+       for(let n=0;n<50&&!body?.bodyUsed;n++)await sleep(10);
+       check(body?.bodyUsed&&gets===1,'first snapshot is waiting for the response body');
+       pulse();pulse();
+       check(expire&&gets===1,'background snapshot has a bounded deadline');
+       expire();await sleep(200);
+       check(aborted&&gets===2&&document.querySelector('.question-card')?.innerText.includes('Continue?'),
+         'one trailing GET displays a pending question after body timeout');
+       check(selectedChat==='c1'&&target.isConnected&&target.value==='Отмени пожалуйста'&&
+         dictation.active()&&tracks.length===count+1&&!tracks.at(-1).closed,
+         'an aborted body cannot replace the selected chat, draft or microphone');
+     } finally {
+       window.fetch=beforeFetch;AbortSignal.timeout=timeout;api=beforeApi;state=beforeState;
+       refresh=normalRefresh;source=null;streamChat=undefined;renderMain();
+     }
+     send().click();await sleep(10);
+     check(!mic().disabled,'can stop during a pending send');
+     mic().click();await sleep(10);posts[3].resolve({});await sleep(20);
+     check(!dictation.active()&&tracks.at(-1).closed&&!target.value,'stop during send releases capture');
    } finally {
      dictation.cancel();api=savedApi;window.AudioContext=savedContext;window.AudioWorkletNode=savedWorklet;
      if(mediaProperty)Object.defineProperty(navigator,'mediaDevices',mediaProperty);else delete navigator.mediaDevices;

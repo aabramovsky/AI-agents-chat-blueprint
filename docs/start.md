@@ -79,10 +79,14 @@ Telegram stores bot messages on its servers without end-to-end encryption.
 ## Dictate a task and hear the result
 
 Ask for local recognition, Russian spoken replies or both during setup.
-Enable **Recognize voice messages on this computer** in Telegram settings.
-Recognition defaults to Russian. For English, open `Editor/config/speech.json`
-under the installation folder, change the existing `language` value from `"ru"`
-to `"en"` and save. Use `"auto"` for automatic language detection.
+In **Environment and models → Speech recognition**, choose English or automatic
+detection. The default is Russian. For short messages, select a specific language.
+These settings apply to both Editor dictation and Telegram voice messages.
+
+In Windows Editor, click the microphone next to Send. You can send several drafts
+in a row while the microphone stays on. Telegram is optional.
+
+For voice notes, enable **Recognize voice messages on this computer** in Telegram settings.
 Send “Summarize the last review” as a voice note to the bot or an agent topic.
 
 Recognition uses local whisper.cpp, FFmpeg and downloaded models. It runs

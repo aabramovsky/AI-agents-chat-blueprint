@@ -1,6 +1,7 @@
 import { RetainedHistory } from './retained-history.mjs';
 import { readRegularFile, readSound } from './sounds.mjs';
 import { createDictation, MAX_PCM } from './speech/dictation.mjs';
+import { createSpeechRecognizer } from './speech/recognizer.mjs';
 import { Comparisons } from './comparisons.mjs';
 import { Tasks } from './tasks.mjs';
 import { TurnViews } from './turn-view.mjs';
@@ -232,6 +233,7 @@ export async function startServer({
   }),
 }) {
   home = resolve(home);
+  const speech = createSpeechRecognizer({ home });
   const language = () => normalizeLanguage(manager.language ?? manager.snapshot?.().language ?? readLanguage(home));
   const windowTheme = () => themeById(manager.appearance?.theme) ?? DEFAULT_THEME;
   const controlKey = secret(),
@@ -472,6 +474,24 @@ export async function startServer({
         return json(res, 200, { sidebar: manager.configureSidebar(await body(req)) });
       if (url.pathname === '/api/settings/appearance' && req.method === 'PATCH')
         return json(res, 200, { appearance: manager.configureAppearance(await body(req)), appearanceRevision: manager.appearanceRevision });
+      if (url.pathname === '/api/settings/speech' && ['GET', 'PATCH'].includes(req.method)) {
+        requireWindowKey(req, signingKey);
+        try {
+          if (req.method === 'GET') return json(res, 200, speech.modelSettings());
+          const changed = speech.configureModel(await body(req));
+          if (changed) {
+            // Native options are fixed when the worker starts. Retire it once
+            // and let the next explicit start pick up the saved configuration.
+            const stopped = dictation.unload();
+            manager.events.emit('state', { scope: 'dictation', dictationGeneration: dictation.generation });
+            await stopped;
+          }
+          return json(res, 200, { changed });
+        } catch (error) {
+          if (error.code === 'speech-unavailable' || error.code === 'speech-config') error.code = 'invalid';
+          throw error;
+        }
+      }
       if (url.pathname === '/api/settings/dictation' && req.method === 'PATCH') {
         requireWindowKey(req, signingKey);
         const { minutes } = await body(req);

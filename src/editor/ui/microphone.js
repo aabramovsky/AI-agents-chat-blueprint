@@ -5,7 +5,12 @@ class Microphone extends AudioWorkletProcessor {
     super();
     this.buffer = new Int16Array(640);
     this.length = 0;
-    this.port.onmessage = () => {
+    this.port.onmessage = ({ data }) => {
+      if (data === 'cut') {
+        this.length = 0;
+        this.port.postMessage('cut');
+        return;
+      }
       if (this.length) this.port.postMessage(this.buffer.slice(0, this.length));
       this.port.postMessage(null);
     };

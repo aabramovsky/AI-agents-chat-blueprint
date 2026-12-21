@@ -1,7 +1,8 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import { runInNewContext } from 'node:vm';
 import { join } from 'node:path';
-import { readFileSync } from 'node:fs';
+import { readFileSync, writeFileSync } from 'node:fs';
 import { openManager } from '../../src/editor/manager.mjs';
 import { startServer } from '../../src/editor/server.mjs';
 import { createDictation, MAX_PCM } from '../../src/editor/speech/dictation.mjs';
@@ -97,6 +98,33 @@ test('dictation buffers silence locally, bounds continuous speech and resumes af
   assert.ok(events.every(e => e.size * 2 <= MAX_PCM));
 });
 
+test('Send drops the worklet partial block and provisional phrase without flushing either', () => {
+  let processor;
+  const blocks = [];
+  const worklet = readFileSync(new URL('../../src/editor/ui/microphone.js', import.meta.url), 'utf8');
+  runInNewContext(worklet, {
+    AudioWorkletProcessor: class { port = { postMessage: block => blocks.push(block) }; },
+    registerProcessor(name, Mic) { processor = new Mic(); },
+  });
+  const feed = (size, value) => processor.process([[new Float32Array(size).fill(value)]]);
+  feed(128, 0.5);
+  processor.port.onmessage({ data: 'cut' });
+  feed(640, -0.5);
+  feed(128, -0.5);
+  processor.port.onmessage({ data: 'flush' });
+  assert.equal(blocks.shift(), 'cut');
+  assert.equal(blocks.pop(), null);
+  assert.deepEqual(blocks.map(b => b.length), [640, 128]);
+  assert.ok(blocks.every(b => b.every(x => x < 0)));
+  const events = [];
+  const audio = phraseAudio((id, samples, final) => events.push({ id, samples, final }));
+  for (let i = 0; i < 24; i++) audio.add(new Int16Array(640).fill(9000));
+  audio.discard();
+  for (let i = 0; i < 20; i++) audio.add(blocks[0]);
+  assert.deepEqual(events.map(e => [e.id, e.final]), [[1, false], [2, false]]);
+  assert.ok(events[1].samples.every(x => x < 0));
+});
+
 function setupWorker(start) {
   const timers = new Map(), trace = [], expired = [];
   let elapsed = 0, delay = 120;
@@ -112,6 +140,27 @@ function setupWorker(start) {
   });
   return { voice, timers, trace, expired, advance(ms) { elapsed += ms; }, change(mins) { delay = mins; voice.arm(); } };
 }
+
+test('dictation requires confirmed acceleration only for an explicit GPU selection', async () => {
+  let device = 'gpu', gpu = false, releases = 0;
+  const voice = createDictation('test', () => 0, {
+    load: () => ({ device }),
+    start: async () => ({ gpu, recognize: async () => 'words', close() { releases++; } }),
+  });
+  try {
+    await assert.rejects(voice.warm(), { i18n: { key: 'errors.speech.gpuUnavailable', params: {} } });
+    assert.equal(releases, 1);
+    device = 'auto';
+    const cpu = await voice.warm();
+    assert.equal((await voice.recognize(cpu.id, Buffer.alloc(32))).text, 'words');
+    await voice.unload();
+    device = 'gpu';
+    gpu = true;
+    const accelerated = await voice.warm();
+    assert.notEqual(accelerated.id, cpu.id);
+  } finally { await voice.close(); }
+  assert.equal(releases, 3);
+});
 
 test('dictation shares one idle model, counts from last use, never reloads stale work and releases on shutdown', async () => {
   const { voice, trace, timers, expired, advance, change } = setupWorker();
@@ -233,7 +282,7 @@ test('cancelling a queued window releases its slot without interrupting another 
   await voice.close();
 });
 
-test('dictation HTTP authenticates the window, limits raw audio and stores only the timeout', async () => {
+test('dictation HTTP authenticates the window, limits raw audio and stores separate model and timeout settings', async () => {
   const home = scratch('achat-dictation');
   const manager = await openManager({ home, drivers: {} });
   const { voice, trace } = setupWorker();
@@ -286,6 +335,33 @@ test('dictation HTTP authenticates the window, limits raw audio and stores only 
     assert.equal((await post('unload')).status, 200);
     assert.deepEqual(trace, ['start', 32000, 'close']);
     assert.equal((await request(pcm, Buffer.alloc(32), id)).status, 400);
+    const path = '/api/settings/speech', speechFile = join(home, 'config/speech.json');
+    const get = (key = attachmentKey) => fetch(app.origin + path, { headers: { cookie, 'x-attachment-key': key } });
+    assert.equal((await get('wrong')).status, 403);
+    assert.equal((await get()).status, 400, 'a missing component never starts a model');
+    const files = { executable: 'engine', ffmpeg: 'codec', model: 'model', vadModel: 'vad' };
+    for (const file of Object.values(files)) writeFileSync(join(home, file), '');
+    writeFileSync(speechFile, JSON.stringify({ ...files, enabled: false, language: 'ru' }));
+    const initial = await (await get()).json();
+    assert.deepEqual(Object.keys(initial).sort(), ['device', 'glossary', 'language', 'languages', 'threads']);
+    assert.equal(initial.language, 'ru');
+    assert.ok(['auto', 'ru', 'de', 'en', 'yue'].every(code => initial.languages.includes(code)));
+    assert.equal(new Set(initial.languages).size, 101);
+    const warm = await (await post('start')).json();
+    assert.equal((await request(path, { language: 'auto' }, null, 'wrong')).status, 403);
+    for (const patch of [{ language: 'zz' }, { device: 'x' }, { threads: 0 }, { threads: 3.5 },
+      { glossary: 'x'.repeat(2001) }, { enabled: true }, { executable: 'other' }])
+      assert.equal((await request(path, patch)).status, 400);
+    assert.deepEqual(await (await request(path, { language: 'ru' })).json(), { changed: false });
+    assert.equal(voice.generation, warm.generation);
+    const changes = { language: 'auto', device: 'cpu', threads: 4, glossary: 'Черновик, Slack' };
+    assert.deepEqual(await (await request(path, changes)).json(), { changed: true });
+    assert.equal(voice.generation, warm.generation + 1);
+    assert.equal((await request(pcm, Buffer.alloc(32), warm.id)).status, 400);
+    assert.equal((await request(path, { language: 'en' })).status, 200);
+    const updated = await (await get()).json();
+    assert.deepEqual(updated, { ...changes, language: 'en', languages: initial.languages });
+    assert.equal(JSON.parse(readFileSync(speechFile)).enabled, false, 'Telegram switch retained');
   } finally {
     await app.close();
     cleanup(home);

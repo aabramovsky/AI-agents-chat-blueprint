@@ -1,5 +1,18 @@
 # Validation and supported environments
 
+## 0.17.1
+
+[ZIP checksum](releases/0.17.1/artifact.json) · [Upgrade notes](releases/0.17.1/README.md)
+
+An isolated Windows x64 installation upgraded from 0.17.0 to 0.17.1 with
+the same Editor data root ID. All 261 installed files matched the manifest.
+Firefox preparation preserved the signed 0.5.0 add-on.
+
+WebView2 tests used a simulated microphone to send two messages in a row,
+discard a late recognition result and keep the draft after a failed send.
+An interrupted state update left the draft and recording intact. Local tests
+with synthetic audio covered CPU, GPU and automatic device selection.
+
 ## 0.17.0
 
 [ZIP checksum](releases/0.17.0/artifact.json) · [Upgrade notes](releases/0.17.0/README.md)

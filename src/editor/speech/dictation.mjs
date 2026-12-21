@@ -56,10 +56,12 @@ export async function startWorker(home, config, signal) {
     } finally { clearTimeout(timer); waiting = null; }
   }
   const { executable, model, vadModel, device, language, threads, glossary } = config;
-  try { await request(Buffer.from(JSON.stringify({ executable, model, vadModel, device, language, threads, glossary }))); }
+  let ready;
+  try { ready = await request(Buffer.from(JSON.stringify({ executable, model, vadModel, device, language, threads, glossary }))); }
   catch (error) { await close(); throw error; }
   return {
     close,
+    gpu: ready?.gpu === true,
     get closed() { return closed; },
     async recognize(bytes) {
       const { text } = await request(bytes);
@@ -160,6 +162,10 @@ export function createDictation(home, minutes, {
           try { worker = await start(home, config, signal); }
           catch { throw failure('ui.dictation.failed'); }
           if (signal.aborted) { await unload(); throw failure('ui.dictation.unloaded'); }
+          if (config.device === 'gpu' && !worker.gpu) {
+            await unload();
+            throw failure('errors.speech.gpuUnavailable');
+          }
           id = randomUUID();
         }
         return { id, generation };

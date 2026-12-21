@@ -65,6 +65,21 @@ internal static class Dictation
     [DllImport(Library)] static extern int whisper_full_n_segments(IntPtr ctx);
     [DllImport(Library)] static extern IntPtr whisper_full_get_segment_text(IntPtr ctx, int segment);
 
+    // In 1.9.1 the "using" line precedes backend initialization. A failure
+    // can still leave a usable CPU context. Observe initialization only, and
+    // keep no log contents or paths in the worker's reply.
+    [UnmanagedFunctionPointer(CallingConvention.Cdecl)]
+    delegate void LogCallback(int level, IntPtr message, IntPtr data);
+    [DllImport(Library)] static extern void whisper_log_set(LogCallback callback, IntPtr data);
+    static bool gpuSelected, gpuFailed;
+    static readonly LogCallback ProbeGpu = (level, message, data) => {
+        string line = Marshal.PtrToStringAnsi(message);
+        if (line == null) return;
+        if (line.StartsWith("whisper_backend_init_gpu: using ", StringComparison.Ordinal)) gpuSelected = true;
+        if (line.StartsWith("whisper_backend_init_gpu: failed to initialize ", StringComparison.Ordinal) ||
+            line.StartsWith("whisper_backend_init_gpu: no GPU found", StringComparison.Ordinal)) gpuFailed = true;
+    };
+
     private static IntPtr Utf8(string text) {
         var bytes = Encoding.UTF8.GetBytes(text + "\0");
         var result = Marshal.AllocHGlobal(bytes.Length);
@@ -114,7 +129,11 @@ internal static class Dictation
             context.gpu = (string)config["device"] == "cpu" ? (byte)0 : (byte)1;
             string model = (string)config["model"];
             Directory.SetCurrentDirectory(Path.GetDirectoryName(model));
-            var ctx = whisper_init_from_file_with_params(Path.GetFileName(model), context);
+            bool requireGpu = (string)config["device"] == "gpu";
+            if (requireGpu) whisper_log_set(ProbeGpu, IntPtr.Zero);
+            IntPtr ctx;
+            try { ctx = whisper_init_from_file_with_params(Path.GetFileName(model), context); }
+            finally { if (requireGpu) whisper_log_set(null, IntPtr.Zero); }
             if (ctx == IntPtr.Zero) return 3;
             var options = whisper_full_default_params(1);
             options.threads = (int)config["threads"];
@@ -126,7 +145,7 @@ internal static class Dictation
             Directory.SetCurrentDirectory(Path.GetDirectoryName(vad));
             options.vadFile = Utf8(Path.GetFileName(vad));
             try {
-                output.WriteLine("{}");
+                output.WriteLine(requireGpu ? json.Serialize(new { gpu = gpuSelected && !gpuFailed }) : "{}");
                 while (true) {
                     string text = Recognize(ctx, options, Read(input, 32000 * 15));
                     output.WriteLine(json.Serialize(new { text }));

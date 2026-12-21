@@ -1,4 +1,4 @@
-import { t } from "./i18n.js";
+import { currentLanguage, t } from "./i18n.js";
 
 // Only the current phrase is provisional. Keep an exact range through unrelated
 // edits. If the user edits that range, they own it, even if inference is late.
@@ -69,7 +69,7 @@ export function voiceDraft(input, edited = () => {}) {
     }
     if (final) range = null;
   }
-  return { beforeInput, changed, apply };
+  return { beforeInput, changed, apply, reset() { range = selection = null; } };
 }
 
 // Quiet periods do not run Whisper. A rolling lead-in preserves soft initial
@@ -77,10 +77,13 @@ export function voiceDraft(input, edited = () => {}) {
 export function phraseAudio(offer) {
   const buffer = new Int16Array(15 * 16000);
   let length = 0, voice = false, loud = 0, silence = 0, last = 0, phrase = 1;
-  function finish() {
-    if (voice) offer(phrase++, buffer.slice(0, length), true);
+  function reset() {
     length = loud = silence = last = 0;
     voice = false;
+  }
+  function finish() {
+    if (voice) offer(phrase++, buffer.slice(0, length), true);
+    reset();
   }
   function add(samples) {
     let energy = 0;
@@ -118,7 +121,12 @@ export function phraseAudio(offer) {
     if (!length) loud = 0;
     last = silence = 0;
   }
-  return { add, finish, edited };
+  function discard() {
+    // Even a quiet lead-in belongs to the previous draft.
+    reset();
+    phrase++;
+  }
+  return { add, finish, edited, discard };
 }
 
 export function createDictation({ el, icon, button, field, api, toast }) {
@@ -133,7 +141,7 @@ export function createDictation({ el, icon, button, field, api, toast }) {
     control.title = label;
     control.setAttribute('aria-label', label);
     control.setAttribute('aria-pressed', String(!!mic && !stopping));
-    control.disabled = !!stopping || control.dataset.available !== 'true';
+    control.disabled = !!stopping || (!mic && control.dataset.available !== 'true');
     const box = control.parentElement;
     const meter = box.querySelector('meter');
     meter.hidden = !mic?.capture || !!stopping;
@@ -141,8 +149,8 @@ export function createDictation({ el, icon, button, field, api, toast }) {
     box.querySelector('[role=status]').textContent = !mic ? '' : stopping ? label :
       !mic.capture ? t('ui.dictation.opening') : !mic.id ? t('ui.dictation.loading') : t('ui.dictation.listening');
     const send = box.parentElement.querySelector('.send-button');
-    send.disabled = !!mic || send.dataset.available !== 'true';
-    send.title = t(mic ? 'ui.dictation.stopFirst' : 'ui.composer.sendTitle');
+    send.disabled = !!stopping || send.dataset.available !== 'true';
+    send.title = t(stopping ? 'ui.dictation.finishing' : mic ? 'ui.dictation.sendVisible' : 'ui.composer.sendTitle');
   }
   function release(mic) {
     clearTimeout(mic.flush);
@@ -166,27 +174,59 @@ export function createDictation({ el, icon, button, field, api, toast }) {
     if (message) toast(message, true);
   }
   async function drain(mic) {
-    if (current !== mic || mic.busy || !mic.id) return;
+    if (current !== mic || mic.busy || !mic.id || mic.sending) return;
     mic.busy = true;
     try {
-      while (mic.jobs.length && current === mic) {
+      while (mic.jobs.length && current === mic && !mic.sending) {
         const { phrase, data, final } = mic.jobs.shift();
         // A phrase only grows. Stop may finalize exactly the preview we
         // just recognized, including when Stop arrived during its request.
         if (mic.last?.phrase !== phrase || mic.last.samples !== data.length) {
-          const reply = await api('/api/dictation/pcm', 'POST', data, {
-            signal: mic.abort.signal,
-            headers: { ...headers(), 'X-Dictation-Id': mic.id, 'Content-Type': 'application/octet-stream' },
-          });
+          const { signal } = mic.abort;
+          let reply;
+          try {
+            reply = await api('/api/dictation/pcm', 'POST', data, {
+              signal,
+              headers: { ...headers(), 'X-Dictation-Id': mic.id, 'Content-Type': 'application/octet-stream' },
+            });
+          } catch (error) {
+            if (signal.aborted) continue;
+            throw error;
+          }
+          if (signal.aborted) continue;
           mic.last = { phrase, samples: data.length, text: reply.text.trim() };
         }
         if (current !== mic) return;
         if (!mic.input.isConnected || mic.input.readOnly || mic.input.disabled) return leave(mic);
         mic.draft.apply(phrase, mic.last.text, final, data.length);
       }
-      if (mic.done) leave(mic);
+      if (mic.done && !mic.sending) leave(mic);
     } catch (error) { leave(mic, error.message); }
     finally { mic.busy = false; }
+  }
+  // Sending takes exactly the text on screen. Keep capturing the next phrase
+  // while the normal send path decides whether to clear or retain the draft.
+  function beginSend(input) {
+    const mic = current;
+    if (!mic || mic.input !== input) return;
+    mic.sending = true;
+    mic.draft.reset();
+    mic.audio.discard();
+    mic.jobs.length = 0;
+    mic.last = null;
+    if (mic.id) {
+      mic.abort.abort();
+      mic.abort = new AbortController();
+    }
+    if (mic.capture && mic.node) {
+      // Discard blocks already in transit and the worklet's partial block.
+      mic.cuts++;
+      mic.node.port.postMessage('cut');
+    }
+    return () => {
+      mic.sending = false;
+      void drain(mic);
+    };
   }
   function flush(mic) {
     if (current !== mic || mic.done) return;
@@ -210,7 +250,7 @@ export function createDictation({ el, icon, button, field, api, toast }) {
     if (current) return stop();
     if (!windowKey || !navigator.mediaDevices?.getUserMedia || !window.AudioWorkletNode)
       return toast(t('ui.dictation.unavailable'), true);
-    const mic = current = { key, input, jobs: [], abort: new AbortController() };
+    const mic = current = { key, input, jobs: [], cuts: 0, abort: new AbortController() };
     mic.audio = phraseAudio((phrase, data, final) => {
       // Keep complete phrases in order, but never queue obsolete previews.
       if (mic.jobs.at(-1)?.phrase === phrase) mic.jobs.pop();
@@ -250,7 +290,9 @@ export function createDictation({ el, icon, button, field, api, toast }) {
       mic.node.onprocessorerror = () => leave(mic, t('ui.dictation.disconnected'));
       mic.node.port.onmessage = ({ data }) => {
         if (current !== mic || mic.done) return;
+        if (data === 'cut') { mic.cuts--; return; }
         if (!data) return flush(mic);
+        if (mic.cuts) return;
         mic.meter.value = Math.min(1, Math.sqrt(mic.audio.add(data) * 4));
       };
       mic.source.connect(mic.node);
@@ -273,12 +315,13 @@ export function createDictation({ el, icon, button, field, api, toast }) {
         onmousedown: event => event.preventDefault(), onclick: () => start(key, input()) }, icon('microphone')));
   }
   function mounted(key) {
-    if (current && (key !== current.key || !current.input.isConnected || current.input.disabled || current.input.readOnly)) {
+    if (current && (key !== current.key || !current.input.isConnected || current.input.disabled ||
+        (current.input.readOnly && !current.sending))) {
       leave(current);
     }
     paint();
   }
-  function edit(minutes = 120) {
+  function edit(minutes = 120, expanded = false) {
     const choices = [[15, 'ui.dictation.quarter'], [60, 'ui.dictation.hour'],
       [120, 'ui.dictation.twoHours'], [0, 'ui.dictation.never']];
     const select = el('select', {},
@@ -292,9 +335,63 @@ export function createDictation({ el, icon, button, field, api, toast }) {
       } catch (error) { toast(error.message, true); }
       finally { unload.disabled = false; }
     }, 'small quiet');
-    const section = el('section', { class: 'appearance-section' }, el('h3', {}, t('ui.dictation.title')),
-      field(t('ui.dictation.retention'), select), unload, el('p', { class: 'help' }, t('ui.dictation.help')));
+    const options = el('div', { class: 'speech-options' });
+    const details = el('details', { class: 'speech-model' },
+      el('summary', {}, t('ui.dictation.model')), options);
+    let loading = false, initial, controls;
+    details.ontoggle = async () => {
+      if (!details.open || loading || controls) return;
+      loading = true;
+      options.replaceChildren(el('span', { role: 'status' }, t('ui.dictation.reading')));
+      try {
+        initial = await api('/api/settings/speech', 'GET', undefined, { headers: headers() });
+        const locale = currentLanguage();
+        const names = new Intl.DisplayNames(locale, { type: 'language' });
+        const label = code => {
+          const name = names.of(code) || code;
+          return name[0].toLocaleUpperCase(locale) + name.slice(1) + ' (' + code + ')';
+        };
+        const pinned = ['auto', 'ru', 'en'];
+        const rest = initial.languages.filter(code => !pinned.includes(code)).map(code => [code, label(code)]);
+        rest.sort((a, b) => a[1].localeCompare(b[1], locale));
+        if (!initial.languages.includes(initial.language)) rest.unshift([initial.language, initial.language]);
+        const choose = (key, items) => el('select', { name: key }, items.map(([code, name]) =>
+          el('option', { value: code, selected: code === initial[key] }, name)));
+        const language = choose('language', [['auto', t('ui.dictation.autoLanguage')],
+          ['ru', label('ru')], ['en', label('en')], ...rest]);
+        const device = choose('device', [['auto', t('ui.dictation.autoDevice')], ['gpu', t('ui.dictation.gpu')],
+          ['cpu', t('ui.dictation.cpu')]]);
+        const threads = el('input', { name: 'threads', type: 'number', min: 1, max: 64, value: initial.threads });
+        const glossary = el('textarea', { name: 'glossary', rows: 3, maxlength: 2000, value: initial.glossary });
+        controls = { language, device, threads, glossary };
+        options.replaceChildren(field(t('ui.dictation.language'), language, t('ui.dictation.languageHint')),
+          field(t('ui.dictation.device'), device),
+          el('details', {}, el('summary', {}, t('ui.dictation.advanced')),
+            field(t('ui.dictation.threads'), threads), field(t('ui.dictation.glossary'), glossary)),
+          el('p', { class: 'help' }, t('ui.dictation.scope')));
+      } catch (error) {
+        options.replaceChildren(el('p', { class: 'help', role: 'alert' }, error.message));
+      } finally { loading = false; }
+    };
+    details.open = expanded;
+    const section = el('section', { class: 'appearance-section' }, !expanded && el('h3', {}, t('ui.dictation.title')),
+      details, field(t('ui.dictation.retention'), select), unload, el('p', { class: 'help' }, t('ui.dictation.help')));
     return { section, async save() {
+      if (controls) {
+        const patch = {};
+        for (const [key, input] of Object.entries(controls)) {
+          const value = key === 'threads' ? input.valueAsNumber : input.value;
+          if (key === 'threads' && (!Number.isInteger(value) || !input.validity.valid)) {
+            input.closest('details').open = details.open = true;
+            throw Object.assign(new Error(t('ui.dictation.badThreads')), { field: input });
+          }
+          if (initial[key] !== value) patch[key] = value;
+        }
+        if (Object.keys(patch).length) {
+          await api('/api/settings/speech', 'PATCH', patch, { headers: headers() });
+          Object.assign(initial, patch);
+        }
+      }
       const value = Number(select.value);
       if (value === minutes) return;
       await api('/api/settings/dictation', 'PATCH', { minutes: value }, { headers: headers() });
@@ -318,5 +415,5 @@ export function createDictation({ el, icon, button, field, api, toast }) {
   window.addEventListener('pagehide', cancel);
   document.addEventListener('visibilitychange', () => { if (document.hidden) stop(); });
   return { control, mounted, cancel, unloaded, observeGeneration, edit, setWindowKey(value) { windowKey = value; },
-    active: () => !!current };
+    active: () => !!current, finishing: () => !!current?.stopping, beginSend };
 }

@@ -14,31 +14,54 @@ const error = (code, key, params) => Object.assign(programError(key, params), { 
 const cancelled = () => error('cancelled', 'errors.speech.cancelled');
 const checkAbort = signal => { if (signal?.aborted) throw cancelled(); };
 
+// Language codes from whisper_lang_str in the bundled whisper.cpp runtime.
+const languages = ('auto en zh de es ru ko fr ja pt tr pl ca nl ar sv it id hi fi vi he uk el ms cs ro da hu ta no th ur ' +
+  'hr bg lt la mi ml cy sk te fa lv bn sr az sl kn et mk br eu is hy ne mn bs kk sq sw gl mr pa si km sn yo so af oc ' +
+  'ka be tg sd gu am yi lo uz fo ht ps tk nn mt sa lb my bo tl mg as tt haw ln ha ba jw su yue').split(' ');
+const modelFields = {
+  language: value => languages.includes(value),
+  device: value => ['auto', 'cpu', 'gpu'].includes(value),
+  threads: value => Number.isInteger(value) && value >= 1 && value <= 64,
+  glossary: value => typeof value === 'string' && value.length <= 2000,
+};
+
 /** Start an executable directly. Raw output is never exposed as an error (it may include local data). */
-export function runSpeechProcess(file, args, { signal, timeoutMs = VOICE_LIMITS.timeoutMs, cwd, env, input } = {}) {
+export function runSpeechProcess(file, args, { signal, timeoutMs = VOICE_LIMITS.timeoutMs, cwd, env, input, requireGpu = false } = {}) {
   return new Promise((resolve, reject) => {
     if (signal?.aborted) return reject(cancelled());
-    let child, timer, failure = null, outputBytes = 0, tail = '', gpu = false;
-    const abort = () => { failure = cancelled(); child?.kill(); };
+    let child, timer, failure = null, outputBytes = 0, tail = '', gpu = false, gpuFailed = false;
+    const stop = cause => { failure ??= cause; child.kill(); };
+    const abort = () => stop(cancelled());
     const cleanup = () => { clearTimeout(timer); signal?.removeEventListener('abort', abort); };
     try { child = spawn(file, args, { cwd, env, windowsHide: true, shell: false, stdio: [input == null ? 'ignore' : 'pipe', 'pipe', 'pipe'] }); }
     catch { return reject(error('speech-runtime', 'errors.speech.startFailed')); }
-    const drain = chunk => {
+    const drain = (chunk, diagnostics = false) => {
       outputBytes += chunk.length;
-      tail += chunk.toString('utf8');
-      if (/whisper_backend_init_gpu: using (?:CUDA|Vulkan|Metal|SYCL)/.test(tail)) gpu = true;
-      tail = tail.slice(-4096);
-      if (outputBytes > 1024 * 1024) { failure = error('speech-output', 'errors.speech.tooMuchOutput'); child.kill(); }
+      if (outputBytes > 1024 * 1024) return stop(error('speech-output', 'errors.speech.tooMuchOutput'));
+      if (!failure && diagnostics && tail !== null) {
+        // The CLI initializes VAD separately. Its CPU backend says "no GPU
+        // found" even when the main Whisper model is already using CUDA.
+        tail += chunk.toString('utf8');
+        const vad = tail.search(/whisper_(?:full: VAD|vad_init_from_file_with_params:)/);
+        const init = vad < 0 ? tail : tail.slice(0, vad);
+        if (/whisper_backend_init_gpu: using (?:CUDA|Vulkan|Metal|SYCL)/.test(init)) gpu = true;
+        if (/whisper_backend_init_gpu: (?:failed to initialize |no GPU found)/.test(init)) gpuFailed = true;
+        // An explicit GPU request cannot use the CPU transcript. Stop now,
+        // but wait for close before removing files and releasing the slot.
+        if (requireGpu && (gpuFailed || (vad >= 0 && !gpu)))
+          return stop(error('speech-unavailable', 'errors.speech.gpuUnavailable'));
+        tail = vad < 0 ? tail.slice(-256) : null;
+      }
     };
-    child.stdout.on('data', drain); child.stderr.on('data', drain);
+    child.stdout.on('data', drain); child.stderr.on('data', chunk => drain(chunk, true));
     if (child.stdin) {
       child.stdin.on('error', () => { failure ??= error('speech-runtime', 'errors.speech.failed'); });
       child.stdin.end(input, 'utf8');
     }
-    child.once('error', () => { cleanup(); reject(error('speech-runtime', 'errors.speech.startFailed')); });
-    child.once('close', code => { cleanup(); failure ? reject(failure) : code === 0 ? resolve({ device: gpu ? 'gpu' : 'cpu' }) : reject(error('speech-runtime', 'errors.speech.failed')); });
+    child.once('error', () => { failure ??= error('speech-runtime', 'errors.speech.startFailed'); });
+    child.once('close', code => { cleanup(); failure ? reject(failure) : code === 0 ? resolve({ device: gpu && !gpuFailed ? 'gpu' : 'cpu' }) : reject(error('speech-runtime', 'errors.speech.failed')); });
     signal?.addEventListener('abort', abort, { once: true });
-    timer = setTimeout(() => { failure = error('speech-timeout', 'errors.speech.timeout'); child.kill(); }, timeoutMs);
+    timer = setTimeout(() => stop(error('speech-timeout', 'errors.speech.timeout')), timeoutMs);
     if (signal?.aborted) abort();
   });
 }
@@ -46,10 +69,13 @@ export function runSpeechProcess(file, args, { signal, timeoutMs = VOICE_LIMITS.
 export function createSpeechRecognizer({ home, run = runSpeechProcess, limits = VOICE_LIMITS } = {}) {
   const file = path.join(home, 'config', 'speech.json'), cache = path.join(home, 'cache', 'speech');
   let queue = Promise.resolve(), pending = 0, last = null;
-  function config() {
+  function readSettings() {
     let saved = {};
     if (existsSync(file)) { try { saved = JSON.parse(readFileSync(file, 'utf8')); } catch { throw error('speech-config', 'errors.speech.configUnreadable'); } }
     if (!saved || typeof saved !== 'object' || Array.isArray(saved)) throw error('speech-config', 'errors.speech.badConfig');
+    return saved;
+  }
+  function config(saved = readSettings()) {
     const value = { ...DEFAULTS, ...saved };
     if (value.engine !== 'whisper.cpp' || !['auto', 'cpu', 'gpu'].includes(value.device) ||
         !/^(auto|[a-z]{2,3})$/.test(value.language) || !Number.isInteger(value.threads) || value.threads < 1 || value.threads > 64 ||
@@ -65,6 +91,20 @@ export function createSpeechRecognizer({ home, run = runSpeechProcess, limits = 
   function status() {
     try { const value = config(); return { ready: true, enabled: value.enabled, engine: value.engine, model: 'large-v3-turbo', language: value.language, device: value.device, pending, last }; }
     catch (cause) { return { ready: false, enabled: false, ...errorField('detail', cause), pending }; }
+  }
+  function modelSettings() {
+    const { language, device, threads, glossary } = config();
+    return { language, device, threads, glossary, languages };
+  }
+  function configureModel(patch) {
+    if (!patch || typeof patch !== 'object' || Array.isArray(patch) ||
+        Object.entries(patch).some(([key, value]) => !Object.hasOwn(modelFields, key) || !modelFields[key](value)))
+      throw error('invalid', 'errors.speech.badConfig');
+    // Merge only touched fields with the latest file, including Telegram's switch.
+    const saved = readSettings(), current = config(saved);
+    if (Object.keys(patch).every(key => patch[key] === current[key])) return false;
+    writeJsonFile(file, { ...saved, ...patch });
+    return true;
   }
   function configure(patch) {
     const current = config();
@@ -131,7 +171,7 @@ export function createSpeechRecognizer({ home, run = runSpeechProcess, limits = 
         if (argv.some(arg => /[\r\n\0]/.test(arg))) throw error('speech-config', 'errors.speech.badModelPath');
         writeFileSync(path.join(dir, 'arguments.txt'), argv.join('\n') + '\n', 'utf8');
         return run(value.executable, ['@arguments.txt'], { signal, timeoutMs: remaining(), cwd: dir,
-          env });
+          env, requireGpu: value.device === 'gpu' });
       };
       let execution, fallback = false;
       try { execution = await invoke(args); }
@@ -142,6 +182,8 @@ export function createSpeechRecognizer({ home, run = runSpeechProcess, limits = 
         execution = await invoke([...args, '-ng']);
       }
       checkAbort(signal);
+      if (value.device === 'gpu' && execution?.device !== 'gpu')
+        throw error('speech-unavailable', 'errors.speech.gpuUnavailable');
       let result;
       try { result = JSON.parse(readFileSync(`${out}.json`, 'utf8')); } catch { throw error('speech-result', 'errors.speech.noText'); }
       const text = (result.transcription ?? []).map(segment => typeof segment.text === 'string' ? segment.text : '').join(' ').replace(/\s+/g, ' ').trim();
@@ -152,7 +194,7 @@ export function createSpeechRecognizer({ home, run = runSpeechProcess, limits = 
       return { text, seconds, engine: value.engine, language: result.result?.language || value.language, ...last };
     } finally { rmSync(dir, { recursive: true, force: true }); }
   }
-  return { status, configure, runtimeConfig: config,
+  return { status, configure, modelSettings, configureModel, runtimeConfig: config,
     transcribe(bytes, options = {}) {
       if (pending >= limits.pending) return Promise.reject(error('speech-busy', 'errors.speech.busy'));
       pending += 1;

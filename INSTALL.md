@@ -220,7 +220,7 @@ arrange the restart time; never stop an unrelated process.
 Pause guest listeners and finish any CLI commands that use this installation.
 If the installer reports an active process, let it finish before retrying.
 After updating, verify the same history, settings and session bindings, then
-resume the guest listeners. After an explicit disconnect, run `adapter connect` from the same guest session. See the [guest guide](docs/user-guide.md#внешний-участник-чата-редактора), [upgrade procedure](docs/user-guide.md#обновление-и-откат) and the [0.17.0 upgrade notes](docs/releases/0.17.0/README.md).
+resume the guest listeners. After an explicit disconnect, run `adapter connect` from the same guest session. See the [guest guide](docs/user-guide.md#внешний-участник-чата-редактора), [upgrade procedure](docs/user-guide.md#обновление-и-откат) and the [0.17.1 upgrade notes](docs/releases/0.17.1/README.md).
 
 Back up Editor after stopping the writers. Once a journal is split, the entire
 Editor root requires a compatible release. The installer blocks rollback.
@@ -236,19 +236,19 @@ With separately chosen application/data paths, explicitly save the connector's
 absolute root as `personalConnectorRoot` in `Editor/config/telegram-control.json`
 while Manager is stopped; the standard wrapper writes it automatically.
 
-### B. Get and verify 0.17.0
+### B. Get and verify 0.17.1
 
 Start in the repository root, the trusted extracted package, or an empty
 working folder if you only have the GitHub link. This uses the local ZIP
 when available. Otherwise it fetches the ZIP and its receipt from GitHub
 into a fresh staging directory. Check an externally obtained ZIP against
-the [published checksum](docs/releases/0.17.0/artifact.json) before extraction.
-The final line must print `0.17.0`. Stop on a mismatch.
+the [published checksum](docs/releases/0.17.1/artifact.json) before extraction.
+The final line must print `0.17.1`. Stop on a mismatch.
 
 ```powershell
 $Blueprint = (Get-Location).Path
-$Release = 'docs/releases/0.17.0'
-$Zip = 'agents-chat-0.17.0.zip'
+$Release = 'docs/releases/0.17.1'
+$Zip = 'agents-chat-0.17.1.zip'
 if (Test-Path -LiteralPath "$Blueprint/release.json") {
     $Package = $Blueprint
 } else {
@@ -264,7 +264,7 @@ if (Test-Path -LiteralPath "$Blueprint/release.json") {
     }
     $Receipt = Get-Content -LiteralPath "$Source/artifact.json" -Raw -Encoding UTF8 | ConvertFrom-Json
     $Archive = Join-Path $Source $Zip
-    if ($Receipt.version -ne '0.17.0' -or $Receipt.archive -ne "$Release/$Zip" -or
+    if ($Receipt.version -ne '0.17.1' -or $Receipt.archive -ne "$Release/$Zip" -or
         (Get-FileHash -LiteralPath $Archive -Algorithm SHA256).Hash -ne $Receipt.sha256) {
         throw 'Unexpected package or SHA-256 mismatch'
     }
@@ -272,7 +272,7 @@ if (Test-Path -LiteralPath "$Blueprint/release.json") {
     Expand-Archive -LiteralPath $Archive -DestinationPath $Package
 }
 $Manifest = Get-Content -LiteralPath "$Package/release.json" -Raw -Encoding UTF8 | ConvertFrom-Json
-if ($Manifest.version -ne '0.17.0' -or $Manifest.files.Count -ne 261) { throw 'Unexpected release' }
+if ($Manifest.version -ne '0.17.1' -or $Manifest.files.Count -ne 261) { throw 'Unexpected release' }
 foreach ($File in $Manifest.files) {
     if ((Get-FileHash -LiteralPath (Join-Path $Package $File.path) -Algorithm SHA256).Hash -ne $File.sha256) {
         throw "Invalid package file: $($File.path)"
@@ -469,7 +469,7 @@ $Project = '<target project root>'
 $Target = '<exact CLI chat destination supplied by the owner>'
 $PackageDir = Join-Path $Blueprint 'package'
 
-$Receipt = Get-Content (Join-Path $Blueprint 'docs\releases\0.17.0\artifact.json') -Raw | ConvertFrom-Json
+$Receipt = Get-Content (Join-Path $Blueprint 'docs\releases\0.17.1\artifact.json') -Raw | ConvertFrom-Json
 $Archive = Join-Path $Blueprint $Receipt.archive
 if ((Get-FileHash $Archive -Algorithm SHA256).Hash.ToLowerInvariant() -ne $Receipt.sha256) {
     throw 'Package checksum mismatch'
@@ -487,8 +487,8 @@ Choose another extraction folder if `package` already contains work. For offline
 Linux/macOS, from the repository folder (compare the printed SHA-256 with `artifact.json` before extracting):
 
 ```sh
-sha256sum docs/releases/0.17.0/agents-chat-0.17.0.zip  # macOS: shasum -a 256 <archive>
-unzip docs/releases/0.17.0/agents-chat-0.17.0.zip -d package
+sha256sum docs/releases/0.17.1/agents-chat-0.17.1.zip  # macOS: shasum -a 256 <archive>
+unzip docs/releases/0.17.1/agents-chat-0.17.1.zip -d package
 sh package/install.sh --target '<owner-supplied-CLI-chat-path>'
 '<owner-supplied-CLI-chat-path>/chat.sh' init
 ```
