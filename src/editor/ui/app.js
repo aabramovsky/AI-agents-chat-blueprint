@@ -11,7 +11,8 @@ import { renderMarkdown } from "./markdown.js";
 import { revealInDesktop, readClipboardInDesktop, filePathsInDesktop, pickFolderInDesktop } from "./desktop.js";
 import { AttachmentDrafts, attachmentCaption, previewUrl, setAttachmentKey } from "./attachments.js";
 import { canonicalPermission, permissionOptions } from "./permission-modes.js";
-import { DEFAULT_APPEARANCE, COLOR_PRESETS, FONT_OPTIONS, FONT_MIN, FONT_MAX, normalizeAppearance, appearanceColors, contrast, applyAppearance } from "./appearance.js";
+import { applyTheme, themeById } from "./themes.js";
+import { DEFAULT_APPEARANCE, COLOR_PRESETS, FONT_OPTIONS, FONT_MIN, FONT_MAX, normalizeAppearance, contrast, applyAppearance } from "./appearance.js";
 import { createSidebar, createSidebarReorder, orderedById, orderedProjectChats } from "./sidebar.js";
 import { createLimits, displayCost } from "./limits.js";
 import { createComposerResize } from "./composer-resize.js";
@@ -20,6 +21,7 @@ import { createToolRail } from "./tool-rail.js";
 import { createSounds } from "./sounds.js";
 import { t, tNodes, tStored, currentLanguage, setLanguage, loadCatalogs, localizeStatic, formatDateTime, formatCount } from "./i18n.js";
 
+applyTheme(document.documentElement, document.documentElement.dataset.theme);
 const $ = (selector) => document.querySelector(selector);
 const icons = {
   hideDetails: '<path d="m3 3 18 18M9.7 5.3Q10.8 5 12 5c6 0 10 7 10 7a21 21 0 0 1-3.2 4M6.1 6.1C3.5 8.1 2 12 2 12s4 7 10 7c1.8 0 3.3-.5 4.7-1.3M9.9 9.9a3 3 0 0 0 4.2 4.2"/>',
@@ -869,6 +871,20 @@ async function readState() {
   return { id, snapshot };
 }
 // PATCH, state reads and the live stream can arrive in any order.
+function applyAppearanceSettings({ appearance, appearanceRevision = 0 }) {
+  if (!appearance || appearanceRevision <= (state.appearanceRevision ?? -1)) return;
+  const fontChanged = state.appearance?.fontSize !== appearance.fontSize ||
+    state.appearance?.fontFamily !== appearance.fontFamily;
+  const log = fontChanged && $('#transcript');
+  const atBottom = log && log.scrollHeight - log.clientHeight - log.scrollTop < 90;
+  state.appearance = appearance;
+  state.appearanceRevision = appearanceRevision;
+  applyTheme(document.documentElement, appearance.theme);
+  const session = $('#main .session');
+  if (session) applyAppearance(session, appearance);
+  if (fontChanged && session) composerResize.mount();
+  if (atBottom) log.scrollTop = log.scrollHeight;
+}
 function applySoundSettings({ sounds: choices, soundRevision = 0 }) {
   if (!choices || soundRevision <= (state.soundRevision ?? -1)) return;
   state.sounds = choices;
@@ -880,6 +896,10 @@ function applySoundSettings({ sounds: choices, soundRevision = 0 }) {
 function applyState({ id, snapshot }) {
   if (id <= appliedStateRead) return false;
   appliedStateRead = id;
+  if ((snapshot.appearanceRevision ?? 0) < (state.appearanceRevision ?? 0)) {
+    snapshot.appearance = state.appearance;
+    snapshot.appearanceRevision = state.appearanceRevision;
+  }
   applySoundSettings(snapshot);
   snapshot.sounds = state.sounds;
   snapshot.soundRevision = state.soundRevision;
@@ -1160,6 +1180,7 @@ function copyAttribute(from, to, name) {
   else to.setAttribute(name, value);
 }
 function renderMain() {
+  applyTheme(document.documentElement, state.appearance?.theme);
   const main = $("#main");
   const tabs = main.querySelector(".agent-tabs");
   const tabPosition = tabs && { ...tabs.dataset, left: tabs.scrollTarget ?? tabs.scrollLeft };
@@ -2267,6 +2288,7 @@ function dialog(
     document.body.append(d);
     d.addEventListener("close", () => d.remove(), { once: true });
   }
+  delete d.dataset.theme; // The shared dialog may have previewed a different palette.
   d.replaceChildren();
   const error = el("div", { id: `${dialogId}-form-error`, class: "form-error", role: "alert", hidden: "" });
   let invalidField;
@@ -2640,6 +2662,7 @@ async function openInvitation(c) {
 }
 function editChatSettings(c) {
   let baseline = normalizeAppearance(state.appearance), savedName = c.name, resetRequested = false;
+  let theme = baseline.theme, paletteChosen = false;
   const name = el('input', { value: c.name, maxlength: 120, 'aria-label': t('ui.chatSettings.name'), 'data-required-message': t('ui.chatSettings.nameRequired') });
   const family = el('select', { 'aria-label': t('ui.appearance.fontFamily') },
     [...new Set([...FONT_OPTIONS, baseline.fontFamily])].map(font => el('option', { value: font }, font === 'default' ? t('ui.appearance.defaultFont') : font)));
@@ -2652,7 +2675,7 @@ function editChatSettings(c) {
   const textAuto = el('input', { type: 'checkbox', 'aria-label': t('ui.appearance.textAuto') });
   const contrastHint = el('p', { class: 'appearance-contrast', hidden: true, 'aria-live': 'polite' },
     t('ui.appearance.lowContrast'));
-  const presets = el('div', { class: 'appearance-presets', role: 'group', 'aria-label': t('ui.appearance.presets') });
+  const presets = el('div', { class: 'appearance-presets', role: 'radiogroup', 'aria-label': t('ui.appearance.presets') });
   const preview = el('div', { class: 'appearance-preview', 'aria-label': t('ui.appearance.preview') },
     el('div', { class: 'message' }, avatar({ name: t('ui.appearance.sampleAgent') }), el('div', { class: 'message-body' },
       el('div', { class: 'message-meta' }, el('strong', {}, t('ui.appearance.sampleAgent')), el('time', {}, '12:30')),
@@ -2660,20 +2683,30 @@ function editChatSettings(c) {
     el('div', { class: 'message user' }, el('div', { class: 'message-body' }, el('div', { class: 'message-text' }, t('ui.appearance.sampleUser')))),
     el('details', { class: 'tool-event' }, el('summary', {}, t('ui.appearance.sampleTool')), el('pre', {}, 'README.md  —  OK')),
     el('div', { class: 'composer' }, el('textarea', { readOnly: true, rows: 1, 'aria-label': t('ui.appearance.sampleComposer'), placeholder: t('ui.appearance.samplePlaceholder') })));
-  const readDraft = () => ({ fontFamily: family.value, fontSize: Number(size.value), backgroundColor: hex.value.toLowerCase(), textColor: textAuto.checked ? 'auto' : textHex.value.toLowerCase() });
+  const readDraft = () => ({ theme, fontFamily: family.value, fontSize: Number(size.value), backgroundColor: hex.value.toLowerCase(), textColor: textAuto.checked ? 'auto' : textHex.value.toLowerCase() });
   const draw = () => {
-    const draft = readDraft(), normalized = normalizeAppearance(draft);
-    const colors = appearanceColors(normalized.backgroundColor, normalized.textColor);
-    if (textAuto.checked) textColor.value = textHex.value = colors.ink;
-    contrastHint.hidden = Math.min(contrast(colors.ink, colors.background), contrast(colors.ink, colors.surface)) >= 4.5;
-    for (const b of presets.children) b.setAttribute('aria-pressed', String(b.dataset.background === draft.backgroundColor && b.dataset.text === draft.textColor));
-    applyAppearance(preview, draft);
+    const draft = normalizeAppearance(readDraft());
+    for (const b of presets.children) {
+      const selected = b.dataset.themeId === theme;
+      b.setAttribute('aria-checked', String(selected));
+      b.tabIndex = selected ? 0 : -1;
+    }
+    const settings = preview.closest('dialog');
+    if (settings) applyTheme(settings, theme);
+    applyTheme(preview, theme);
+    const custom = applyAppearance(preview, draft);
+    const palette = themeById(theme).colors;
+    const ink = custom?.ink ?? (textAuto.checked ? palette.ink : draft.textColor);
+    if (textAuto.checked) textColor.value = textHex.value = ink;
+    const surfaces = custom ? [custom.background, custom.surface] : [palette.bg, palette.field, palette.bubble];
+    contrastHint.hidden = surfaces.every(surface => contrast(ink, surface) >= 4.5);
   };
   function setDraft(value) {
+    theme = value.theme;
     family.value = value.fontFamily; size.value = slider.value = value.fontSize;
     color.value = hex.value = value.backgroundColor;
     textAuto.checked = value.textColor === 'auto';
-    textColor.value = textHex.value = textAuto.checked ? appearanceColors(value.backgroundColor).ink : value.textColor;
+    if (!textAuto.checked) textColor.value = textHex.value = value.textColor;
     draw();
   }
   const clampSize = () => {
@@ -2691,20 +2724,37 @@ function editChatSettings(c) {
   textHex.oninput = () => { textAuto.checked = false; if (/^#[0-9a-f]{6}$/i.test(textHex.value)) { textColor.value = textHex.value; draw(); } };
   textAuto.onchange = draw;
   for (const preset of COLOR_PRESETS) {
-    const b = button(preset.name, () => setDraft({ ...readDraft(), backgroundColor: preset.backgroundColor, textColor: preset.textColor }), '');
-    b.setAttribute('aria-label', t('ui.appearance.presetLabel', { name: t(preset.nameKey) }));
-    b.dataset.background = b.style.backgroundColor = preset.backgroundColor;
-    b.dataset.text = b.style.color = preset.textColor;
+    const label = t(preset.nameKey);
+    const miniature = el('span', { class: 'theme-mini', 'aria-hidden': 'true' },
+      el('span', { class: 'mini-nav' }), el('span', { class: 'mini-chat' }), el('span', { class: 'mini-rail' }));
+    applyTheme(miniature, preset.id);
+    const b = button([miniature, el('span', {}, label)], () => {
+      paletteChosen = true;
+      setDraft({ ...readDraft(), theme: preset.id, backgroundColor: preset.backgroundColor, textColor: preset.textColor });
+    }, 'theme-option');
+    b.dataset.themeId = preset.id;
+    b.setAttribute('role', 'radio');
+    b.setAttribute('aria-label', t('ui.appearance.presetLabel', { name: label }));
     presets.append(b);
   }
-  const reset = button('Default', () => { resetRequested = true; setDraft(DEFAULT_APPEARANCE); }, 'quiet', 'refresh');
-  reset.title = t('ui.appearance.resetTitle');
+  presets.onkeydown = event => {
+    const step = { ArrowLeft: -1, ArrowRight: 1, ArrowUp: -1, ArrowDown: 1 }[event.key];
+    if (!step || event.altKey || event.ctrlKey || event.metaKey) return;
+    const options = [...presets.children], index = options.indexOf(event.target);
+    if (index < 0) return;
+    event.preventDefault();
+    const next = options[(index + step + options.length) % options.length];
+    next.click();
+    next.focus();
+  };
+  const reset = button(t('ui.appearance.reset'), () => { resetRequested = true; setDraft(DEFAULT_APPEARANCE); }, 'quiet', 'refresh');
+  reset.title = t('ui.appearance.resetTitle', { name: t(themeById(DEFAULT_APPEARANCE.theme).nameKey) });
   const common = el('section', { class: 'appearance-section' },
     el('div', { class: 'appearance-heading' }, el('h3', {}, t('ui.appearance.heading')), reset),
     el('p', { class: 'help' }, t('ui.appearance.scope')),
+    el('div', { class: 'section-label' }, t('ui.appearance.presets')), presets,
     field(t('ui.appearance.font'), family),
     field(t('ui.appearance.fontSize'), el('div', { class: 'appearance-size-row' }, size, el('span', {}, 'px'), slider)),
-    el('div', { class: 'section-label' }, t('ui.appearance.presets')), presets,
     field(t('ui.appearance.backgroundField'), el('div', { class: 'appearance-color-row' }, color, hex)),
     field(t('ui.appearance.textField'), el('div', {}, el('div', { class: 'appearance-color-row' }, textColor, textHex),
       el('label', { class: 'appearance-auto' }, textAuto, t('ui.appearance.auto')))),
@@ -2716,7 +2766,6 @@ function editChatSettings(c) {
   }
   const soundForm = sounds.edit(state.sounds);
   body.append(common, soundForm.section);
-  setDraft(baseline);
   dialog(t('ui.chat.settings'), c.name, body, async () => {
     clampSize();
     const draft = readDraft();
@@ -2726,19 +2775,37 @@ function editChatSettings(c) {
     const updatedSounds = await soundForm.save();
     if (updatedSounds) applySoundSettings(updatedSounds);
     if (!c.control && name.value.trim() !== savedName) {
-      try { await api(`/api/chats/${c.id}`, 'PATCH', { name: name.value.trim() }); savedName = name.value.trim(); nameSaved = true; }
-      catch (error) { nameError = error; }
+      try {
+        await api(`/api/chats/${c.id}`, 'PATCH', { name: name.value.trim() });
+        savedName = name.value.trim(); nameSaved = true;
+        scheduleRefresh();
+      } catch (error) { nameError = error; }
     }
-    const changes = Object.fromEntries(Object.entries(draft).filter(([key, value]) => resetRequested || value !== baseline[key]));
+    // Explicitly reselecting a palette restores its colors even after a change
+    // in another window. Untouched fields still belong to the original draft.
+    const latest = normalizeAppearance(state.appearance);
+    const fontBase = resetRequested ? latest : baseline;
+    const colorBase = resetRequested || paletteChosen ? latest : baseline;
+    const changes = {};
+    for (const key of ['fontFamily', 'fontSize'])
+      if (draft[key] !== fontBase[key]) changes[key] = draft[key];
+    const colors = { theme: draft.theme, backgroundColor: draft.backgroundColor, textColor: draft.textColor };
+    if (Object.keys(colors).some(key => colors[key] !== colorBase[key])) Object.assign(changes, colors);
     if (Object.keys(changes).length) {
       try {
         const result = await api('/api/settings/appearance', 'PATCH', changes);
-        state.appearance = baseline = result.appearance; resetRequested = false; appearanceSaved = true;
-        const currentSession = $('#main .session');
-        if (currentSession) applyAppearance(currentSession, state.appearance);
+        applyAppearanceSettings(result);
+        appearanceSaved = true;
       } catch (error) {
         appearanceError = error;
       }
+    }
+    // A matching palette is settled too. Retrying a rename must not replay
+    // a previous selection over colors that another window saved meanwhile.
+    if (!appearanceError) {
+      baseline = draft;
+      resetRequested = false;
+      paletteChosen = false;
     }
     if (nameError || appearanceError) {
       const messages = [];
@@ -2746,11 +2813,13 @@ function editChatSettings(c) {
       if (nameError) messages.push(t("ui.chatSettings.nameFailed", { error: nameError.message }));
       else if (nameSaved) messages.push(t('ui.chatSettings.nameSaved'));
       if (appearanceError) messages.push(t("ui.appearance.saveFailed", { error: appearanceError.message }));
-      else messages.push(appearanceSaved ? t('ui.appearance.saved') : t('ui.appearance.unchanged'));
+      else if (appearanceSaved) messages.push(t('ui.appearance.saved'));
       const field = nameError ? name : { fontFamily: family, fontSize: size, backgroundColor: hex, textColor: textHex }[appearanceError.details?.field] || family;
-      throw Object.assign(new Error(messages.join(' ')), { field });
+      throw Object.assign(new Error(messages.join('\n')), { field });
     }
-  }, t('ui.common.save'), t('ui.chatSettings.note'));
+  }, t('ui.common.save'), t('ui.chatSettings.note'), { refreshAfterSave: false });
+  // Attach the preview before drawing, so the dialog gets the draft's theme immediately.
+  setDraft(baseline);
 }
 
 function editChat(c, projectId = selectedProject, copy, addOnly = false) {
@@ -3707,6 +3776,8 @@ function connectEvents() {
     try { update = JSON.parse(event.data); } catch { /* General state update. */ }
     const { scope, chatId, thinking, soundChannel } = update ?? {};
     if (soundChannel) sounds.listen(soundChannel);
+    if (update?.appearance) applyAppearanceSettings(update);
+    if (scope === 'appearance') return;
     if (update?.sounds) applySoundSettings(update);
     if (scope === 'sounds') return;
     if (Array.isArray(thinking)) {

@@ -1,5 +1,5 @@
 <!doctype html>
-<html lang="ru">
+<html lang="ru" data-theme="">
   <head>
     <meta charset="utf-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1" />
@@ -14,7 +14,17 @@
       <aside class="sidebar" id="sidebar" aria-label="Проекты и чаты" data-i18n-aria-label="ui.sidebar.label">
         <div class="sidebar-header">
           <a class="brand" href="#" id="home-link">
-            <img class="brand-mark" src="/icon.svg" alt="" aria-hidden="true" />
+            <svg class="brand-mark" viewBox="0 0 256 256" aria-hidden="true">
+              <rect width="256" height="256" rx="58" fill="var(--brand, #4965da)" />
+              <symbol id="brand-robot" viewBox="0 0 24 24" fill="none" stroke="white" stroke-width="2.2" stroke-linecap="round">
+                <path d="M12 8V4H8 M2 14h2 M20 14h2 M15 13v2 M9 13v2" />
+                <rect width="16" height="12" x="4" y="8" rx="2" />
+              </symbol>
+              <path d="M109 106L87 143M147 106L169 143M105 184H151" stroke="white" stroke-width="8" stroke-linecap="round" />
+              <use href="#brand-robot" x="86" y="25" width="84" height="84" />
+              <use href="#brand-robot" x="26" y="140" width="76" height="76" />
+              <use href="#brand-robot" x="154" y="140" width="76" height="76" />
+            </svg>
             <span>Agents Chat<small data-i18n="ui.sidebar.workspace">Рабочее пространство</small></span>
           </a>
           <button type="button" class="icon-button sidebar-toggle" id="sidebar-toggle" aria-controls="sidebar-content"

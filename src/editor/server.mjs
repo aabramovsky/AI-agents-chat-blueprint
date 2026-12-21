@@ -25,7 +25,9 @@ import { homePaths, editorError } from "./layout.mjs";
 import { createCommands } from "./commands.mjs";
 import { readLanguage, normalizeLanguage, renderMessage, renderFields } from '../i18n/node.mjs';
 import { localizeHtml } from '../i18n/html.mjs';
+import { DEFAULT_THEME, themeById, themeStyles } from './ui/themes.js';
 
+const paletteCss = '\n' + themeStyles();
 const HERE = dirname(fileURLToPath(import.meta.url));
 const MAX_BODY = 1024 * 1024;
 const assets = new Map([
@@ -43,6 +45,7 @@ const assets = new Map([
   ["/permission-modes.js", ["../permissions.mjs", "text/javascript; charset=utf-8"]],
   ["/attachments.js", ["attachments.js", "text/javascript; charset=utf-8"]],
   ["/appearance.js", ["appearance.js", "text/javascript; charset=utf-8"]],
+  ["/themes.js", ["themes.js", "text/javascript; charset=utf-8"]],
   ["/sounds.js", ["sounds.js", "text/javascript; charset=utf-8"]],
   ["/sounds/finished.wav", ["sounds/finished.wav", "audio/wav"]],
   ["/sounds/attention.wav", ["sounds/attention.wav", "audio/wav"]],
@@ -211,6 +214,7 @@ export async function startServer({
 }) {
   home = resolve(home);
   const language = () => normalizeLanguage(manager.language ?? manager.snapshot?.().language ?? readLanguage(home));
+  const windowTheme = () => themeById(manager.appearance?.theme) ?? DEFAULT_THEME;
   const controlKey = secret(),
     instanceId = secret(),
     windows = new Map(),
@@ -315,6 +319,7 @@ export async function startServer({
           throw fail("Not authorized", "unauthorized");
         return json(res, 200, {
           url: windowUrl(),
+          theme: windowTheme().id,
           port: server.address().port,
           pid: process.pid,
         });
@@ -354,7 +359,12 @@ export async function startServer({
           "Cache-Control": "no-store",
         });
         const contents = readFileSync(join(ui, name));
-        res.end(name === 'index.html' ? localizeHtml(contents.toString('utf8'), language()) : contents);
+        if (name === 'index.html') {
+          const page = localizeHtml(contents.toString('utf8'), language());
+          res.end(page.replace('data-theme=""', `data-theme="${windowTheme().id}"`));
+        } else if (name === 'style.css') {
+          res.end(contents.toString('utf8') + paletteCss);
+        } else res.end(contents);
         return;
       }
       if (!signingKey)
@@ -428,6 +438,7 @@ export async function startServer({
       if (url.pathname === "/api/state" && req.method === "GET")
         return json(res, 200, {
           ...manager.snapshot({withQuestions:true}),
+          appearanceRevision: manager.appearanceRevision,
           ...soundSnapshot(),
           dataDir: home,
           providers: providersView(catalogue),
@@ -440,7 +451,7 @@ export async function startServer({
       if (url.pathname === '/api/settings/sidebar' && req.method === 'PATCH')
         return json(res, 200, { sidebar: manager.configureSidebar(await body(req)) });
       if (url.pathname === '/api/settings/appearance' && req.method === 'PATCH')
-        return json(res, 200, { appearance: manager.configureAppearance(await body(req)) });
+        return json(res, 200, { appearance: manager.configureAppearance(await body(req)), appearanceRevision: manager.appearanceRevision });
       if (url.pathname === '/api/settings/sounds' && req.method === 'PATCH') {
         requireWindowKey(req, signingKey);
         return json(res, 200, soundSnapshot(manager.configureSounds(await body(req))));
@@ -680,7 +691,8 @@ export async function startServer({
           buffer.forEach(emit);
           buffer.length = 0;
           // Only current activity survives replay or reconnect, regardless of the history cursor.
-          const initial = chatId ? { thinking: manager.thinkingAgents(chatId) } : {};
+          const initial = { appearance: manager.appearance, appearanceRevision: manager.appearanceRevision };
+          if (chatId) initial.thinking = manager.thinkingAgents(chatId);
           if (url.searchParams.get("sounds") === "1") {
             initial.soundChannel = soundChannel = secret();
             Object.assign(initial, soundSnapshot());

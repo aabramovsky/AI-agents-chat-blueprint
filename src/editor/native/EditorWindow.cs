@@ -32,7 +32,7 @@ internal sealed class EditorWindow : Form
         ClientSize = new Size(1280, 820);
         MinimumSize = new Size(760, 560);
         StartPosition = FormStartPosition.CenterScreen;
-        BackColor = Color.White;
+        SetWindowBackground(this, view);
         using (var stream = typeof(EditorWindow).Assembly.GetManifestResourceStream("AgentsChat.Icon"))
             Icon = new Icon(stream);
         trayMenu.Items.Add(UiTexts.Get("native.tray.show"), null, (sender, args) => RestoreWindow());
@@ -53,6 +53,19 @@ internal sealed class EditorWindow : Form
             view.Dispose();
             Icon.Dispose();
         };
+    }
+
+    private static void SetWindowBackground(Form window, WebView2 browser)
+    {
+        string hex = Environment.GetEnvironmentVariable("WEBVIEW2_DEFAULT_BACKGROUND_COLOR");
+        int argb;
+        if (hex == null || hex.Length != 8 || !hex.StartsWith("FF", StringComparison.Ordinal) ||
+            !Int32.TryParse(hex, System.Globalization.NumberStyles.HexNumber,
+                System.Globalization.CultureInfo.InvariantCulture, out argb)) return;
+        Color color = Color.FromArgb(argb);
+        window.BackColor = color;
+        browser.BackColor = color;
+        browser.DefaultBackgroundColor = color;
     }
 
     private void RestoreWindow()

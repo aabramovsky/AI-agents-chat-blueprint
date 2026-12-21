@@ -6,7 +6,7 @@ import { fileURLToPath } from 'node:url';
 import { join } from 'node:path';
 import { scratch, cleanup } from '../core/helpers.mjs';
 import { prepareDesktop } from '../../src/editor/native/desktop.mjs';
-import { i18nSupport } from './fixtures/ui-i18n.mjs';
+import { i18nSupport, editorStyles } from './fixtures/ui-i18n.mjs';
 
 test('language switch: English window without Russian labels; draft, attachments, selection, scroll and open forms survive', {
   skip: process.platform !== 'win32' || process.arch !== 'x64', timeout: 90000,
@@ -600,7 +600,7 @@ test('language switch: English window without Russian labels; draft, attachments
  window.__result=JSON.stringify(out);document.title='done';
 })();`;
   const html = read('src/editor/ui/index.html').replace('<script type="module" src="/app.js"></script>', '')
-    .replace('<link rel="stylesheet" href="/style.css" />', '<style>' + read('src/editor/ui/style.css') + '</style>')
+    .replace('<link rel="stylesheet" href="/style.css" />', '<style>' + editorStyles() + '</style>')
     .replace('</body>', '<script>' + support + app + checks + '</script></body>');
   writeFileSync(join(temp, 'page.html'), html);
   // Reuse the native test host's off-screen, non-activating WebView setup.

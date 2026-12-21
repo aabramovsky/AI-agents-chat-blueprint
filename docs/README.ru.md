@@ -4,7 +4,9 @@
 
 Управляйте командой **голосом через Telegram** и слушайте ответы на русском. Сохраняйте историю в Git, сравнивайте расход токенов и открывайте агенту доступ к вкладке браузера.
 
-[Скачать 0.15.3](https://raw.githubusercontent.com/aabramovsky/AI-agents-chat-blueprint/main/docs/releases/0.15.3/agents-chat-0.15.3.zip) · [Установка с агентом](#установка-с-агентом) · [English](../README.md) · [MIT](../LICENSE)
+В Editor доступны [восемь тем](releases/0.16.0/README.md) с бумажным, прохладным или тёмным фоном. Для предпросмотра нажмите шестерёнку в любом чате.
+
+[Скачать 0.16.0](https://raw.githubusercontent.com/aabramovsky/AI-agents-chat-blueprint/main/docs/releases/0.16.0/agents-chat-0.16.0.zip) · [Установка с агентом](#установка-с-агентом) · [English](../README.md) · [MIT](../LICENSE)
 
 ![Codex координирует работу Claude Code и OpenCode над оплатой заказа в Agents Chat](images/workspace-ru.png)
 
@@ -61,7 +63,7 @@
 
 Дальше отвечайте на вопросы агента. Редактор работает на **Windows x64** с вашими учётными записями провайдеров. Отдельный чат через командную строку доступен также на Linux и macOS.
 
-[Установка](../INSTALL.md) · [Быстрый старт](quickstart.ru.md) · [Обновление](releases/0.15.3/README.md) · [Контрольная сумма ZIP](releases/0.15.3/artifact.json)
+[Установка](../INSTALL.md) · [Быстрый старт](quickstart.ru.md) · [Обновление](releases/0.16.0/README.md) · [Контрольная сумма ZIP](releases/0.16.0/artifact.json)
 
 ## Что можно делать с Agents Chat?
 

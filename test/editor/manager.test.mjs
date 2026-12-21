@@ -448,7 +448,7 @@ test('validation: ids, coordinator, provider, folders, and what a running chat r
   s.manager.deleteProject(project.id);
   assert.deepEqual(s.manager.snapshot(), {
     schema: 1, language: 'ru',
-    appearance: { fontFamily: 'default', fontSize: 13, backgroundColor: '#ffffff', textColor: 'auto' },
+    appearance: { theme: 'sage', fontFamily: 'default', fontSize: 13, backgroundColor: '#f4eedf', textColor: '#33382c' },
     sidebar: { width: null, collapsed: false },
     projects: [], chats: [], problems: [],
   });

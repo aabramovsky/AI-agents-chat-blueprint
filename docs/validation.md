@@ -1,5 +1,19 @@
 # Validation and supported environments
 
+## 0.16.0
+
+[ZIP checksum](releases/0.16.0/artifact.json) · [Upgrade notes](releases/0.16.0/README.md)
+
+An isolated Windows x64 installation upgraded from 0.15.3 to 0.16.0.
+The Editor kept the same data root ID. All 257 installed files matched
+the manifest. Firefox preparation preserved the signed 0.5.0 add-on.
+
+In WebView2, the theme checks used sample chats to exercise the eight
+palettes, keyboard selection, preview, cancellation and saving.
+A two-client test verified that both windows receive the same settings
+revision. A separate UI test simulated a change from a second window
+while the settings dialog was open.
+
 ## 0.15.3
 
 [ZIP checksum](releases/0.15.3/artifact.json) · [Upgrade notes](releases/0.15.3/README.md)

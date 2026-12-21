@@ -1,15 +1,15 @@
+import { THEMES, DEFAULT_THEME, themeById } from './themes.js';
+
 // Shared by the window and Manager. Preferences belong to an Editor installation.
-export const DEFAULT_APPEARANCE = Object.freeze({ fontFamily: 'default', fontSize: 13, backgroundColor: '#ffffff', textColor: 'auto' });
-export const COLOR_PRESETS = Object.freeze([
-  { nameKey: 'ui.appearance.preset.light', backgroundColor: '#f8fafc', textColor: '#283442' },
-  { nameKey: 'ui.appearance.preset.paper', backgroundColor: '#f4eedf', textColor: '#4a4034' },
-  { nameKey: 'ui.appearance.preset.sage', backgroundColor: '#e8efe6', textColor: '#304638' },
-  { nameKey: 'ui.appearance.preset.dusk', backgroundColor: '#242b38', textColor: '#e0e6ef' },
-  { nameKey: 'ui.appearance.preset.graphite', backgroundColor: '#202326', textColor: '#e3e5e7' },
-]);
+export const COLOR_PRESETS = THEMES;
+export const DEFAULT_APPEARANCE = Object.freeze({
+  theme: DEFAULT_THEME.id, fontFamily: 'default', fontSize: 13,
+  backgroundColor: DEFAULT_THEME.backgroundColor, textColor: DEFAULT_THEME.textColor,
+});
 export const FONT_OPTIONS = ['default', 'Arial', 'Verdana', 'Tahoma', 'Georgia', 'Consolas', 'Courier New'];
 export const FONT_MIN = 11, FONT_MAX = 24;
 const valid = {
+  theme: v => !!themeById(v),
   fontFamily: v => typeof v === 'string' && /^[\p{L}\p{N} ._-]{1,80}$/u.test(v),
   fontSize: v => Number.isInteger(v) && v >= FONT_MIN && v <= FONT_MAX,
   backgroundColor: v => typeof v === 'string' && /^#[0-9a-f]{6}$/i.test(v),
@@ -19,7 +19,10 @@ export function appearanceProblem(value) {
   if (!value || typeof value !== 'object' || Array.isArray(value)) return { message: 'Ожидаются настройки оформления.', i18n: { key: 'errors.appearance.expected', params: {} } };
   for (const [field, item] of Object.entries(value)) {
     if (!Object.hasOwn(valid, field)) return { field, message: 'Неизвестная настройка оформления.', i18n: { key: 'errors.appearance.unknown', params: {} } };
-    if (!valid[field](item)) return field === 'fontSize'
+    if (valid[field](item)) continue;
+    if (field === 'theme')
+      return { field, message: 'Неизвестная тема оформления.', i18n: { key: 'errors.appearance.theme', params: {} } };
+    return field === 'fontSize'
       ? { field, message: `Размер шрифта должен быть целым числом от ${FONT_MIN} до ${FONT_MAX}.`, i18n: { key: 'errors.appearance.fontSize', params: { min: FONT_MIN, max: FONT_MAX } } }
       : field === 'backgroundColor' || field === 'textColor'
         ? { field, message: 'Укажите цвет в формате #rrggbb.', i18n: { key: 'errors.appearance.color', params: {} } }
@@ -28,12 +31,30 @@ export function appearanceProblem(value) {
   return null;
 }
 export function normalizeAppearance(value) {
-  const result = { ...DEFAULT_APPEARANCE };
-  if (value && typeof value === 'object' && !Array.isArray(value))
-    for (const key of Object.keys(result)) if (valid[key](value[key])) result[key] = value[key];
-  result.backgroundColor = result.backgroundColor.toLowerCase();
-  result.textColor = result.textColor.toLowerCase();
-  return result;
+  const theme = themeById(value?.theme);
+  // A pre-theme installation starts on the paper palette. Preserve typography.
+  const fontFamily = valid.fontFamily(value?.fontFamily) ? value.fontFamily : DEFAULT_APPEARANCE.fontFamily;
+  const fontSize = valid.fontSize(value?.fontSize) ? value.fontSize : DEFAULT_APPEARANCE.fontSize;
+  if (!theme) return { ...DEFAULT_APPEARANCE, fontFamily, fontSize };
+  return {
+    theme: theme.id, fontFamily, fontSize,
+    backgroundColor: valid.backgroundColor(value.backgroundColor) ? value.backgroundColor.toLowerCase() : theme.backgroundColor,
+    textColor: valid.textColor(value.textColor) ? value.textColor.toLowerCase() : theme.textColor,
+  };
+}
+
+// On disk only overrides accompany the ID. New palette revisions then apply automatically.
+export function patchAppearance(previous, changes) {
+  const base = normalizeAppearance(previous);
+  if (changes.theme && changes.theme !== base.theme) {
+    delete base.backgroundColor;
+    delete base.textColor;
+  }
+  const next = normalizeAppearance({ ...base, ...changes });
+  const palette = themeById(next.theme);
+  if (next.backgroundColor === palette.backgroundColor) delete next.backgroundColor;
+  if (next.textColor === palette.textColor) delete next.textColor;
+  return next;
 }
 const rgb = hex => [1, 3, 5].map(i => parseInt(hex.slice(i, i + 2), 16));
 const mix = (a, b, amount) => '#' + rgb(a).map((v, i) => Math.round(v * (1 - amount) + rgb(b)[i] * amount).toString(16).padStart(2, '0')).join('');
@@ -71,12 +92,22 @@ export function appearanceColors(background, textColor = 'auto') {
   };
 }
 export function applyAppearance(element, value) {
-  const appearance = normalizeAppearance(value), colors = appearanceColors(appearance.backgroundColor, appearance.textColor);
+  const appearance = normalizeAppearance(value);
+  const palette = themeById(appearance.theme);
+  const customPaper = appearance.backgroundColor !== palette.backgroundColor;
+  const customInk = appearance.textColor !== 'auto' && appearance.textColor !== palette.textColor;
+  const colors = customPaper ? appearanceColors(appearance.backgroundColor, appearance.textColor) : null;
+  element.classList.toggle('custom-colors', customPaper);
   const fallback = '"Segoe UI", system-ui, -apple-system, BlinkMacSystemFont, sans-serif';
   element.classList.add('chat-appearance');
   element.style.setProperty('--chat-font', appearance.fontFamily === 'default' ? fallback : `"${appearance.fontFamily}", ${fallback}`);
   element.style.setProperty('--chat-size', `${appearance.fontSize}px`);
-  for (const key of ['background', 'ink', 'input', 'control', 'muted', 'web', 'file', 'surface', 'line'])
-    element.style.setProperty(`--chat-${key}`, colors[key]);
-  element.style.setProperty('color-scheme', colors.dark ? 'dark' : 'light');
+  for (const key of ['background', 'ink', 'input', 'control', 'muted', 'web', 'file', 'surface', 'line']) {
+    if (colors) element.style.setProperty('--chat-' + key, colors[key]);
+    else if (customInk && (key === 'ink' || key === 'input')) element.style.setProperty('--chat-' + key, appearance.textColor);
+    else element.style.removeProperty('--chat-' + key);
+  }
+  if (colors) element.style.colorScheme = colors.dark ? 'dark' : 'light';
+  else element.style.removeProperty('color-scheme');
+  return colors;
 }

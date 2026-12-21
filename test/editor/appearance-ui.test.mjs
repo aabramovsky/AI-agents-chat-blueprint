@@ -6,7 +6,7 @@ import { fileURLToPath } from 'node:url';
 import { join } from 'node:path';
 import { scratch, cleanup } from '../core/helpers.mjs';
 import { prepareDesktop } from '../../src/editor/native/desktop.mjs';
-import { i18nSupport } from './fixtures/ui-i18n.mjs';
+import { i18nSupport, editorStyles } from './fixtures/ui-i18n.mjs';
 
 test('appearance window: actual WebView2 previews, cancels, saves, resets, renames and keeps team/control boundaries', {
   skip: process.platform !== 'win32' || process.arch !== 'x64', timeout: 90000,
@@ -33,15 +33,20 @@ test('appearance window: actual WebView2 previews, cancels, saves, resets, renam
  const d=()=>document.querySelector('#editor-dialog');
  const settle=async()=>{for(let n=0;n<50&&modalBusy;n++)await sleep(10);};
  try{
+ check(document.documentElement.dataset.theme==='graphite'&&getComputedStyle(document.body).backgroundColor==='rgb(28, 31, 37)',
+   'dark theme selected before the first state read');
+ const spinner=getComputedStyle(document.querySelector('.spinner'));
+ check(spinner.borderTopColor!==spinner.borderLeftColor,'loading spinner has a visible rotating segment');
  const member={id:'lead',name:'Координатор',provider:'codex',model:'test-model',effort:'high',permissions:'full',coordinator:true,state:'idle'};
  state={appearance:{...DEFAULT_APPEARANCE},projects:[{id:'p1',name:'Проект',paths:['P:/Work']},{id:'pc',kind:'control',name:'Управление программой',paths:[]}],chats:[{id:'c1',projectId:'p1',name:'Чат один',state:'running',agents:[member]},{id:'c2',projectId:'p1',name:'Чат два',state:'stopped',agents:[{...member,state:'stopped'}]},{id:'cc',projectId:'pc',name:'Telegram Control',state:'stopped',control:{source:'telegram',agentId:'lead'},controlConnected:true,agents:[{...member,state:'stopped'}]}],providers:[{id:'codex',available:true,models:[{id:'test-model',efforts:['high']}]}]};
  const requests=[];let failSettings=false,failRename=false;
  api=async(path,method,body)=>{requests.push({path,method,body});if(path==='/api/settings/appearance'){
- if(failSettings)throw new Error('test disk failure'); state.appearance=normalizeAppearance({...state.appearance,...body});return {appearance:state.appearance};}
+ if(failSettings)throw new Error('test disk failure'); return {appearance:normalizeAppearance({...state.appearance,...body}),appearanceRevision:(state.appearanceRevision??0)+1};}
  if(path.startsWith('/api/chats/')&&method==='PATCH'){if(failRename)throw new Error('chat folder unavailable');const c=state.chats.find(c=>path==='/api/chats/'+c.id);Object.assign(c,body);return {chat:c};}
  throw new Error('unexpected '+path);};
  const connectStream=connectEvents;
- refresh=async()=>{renderSidebar();renderMain();}; connectEvents=()=>{
+ let fullReads=0;
+ refresh=async()=>{fullReads++;renderSidebar();renderMain();}; connectEvents=()=>{
    check(!document.querySelector('.start-agents'),'no center action before replay');
    historyReady=selectedChat;renderTranscript();
  };
@@ -337,6 +342,97 @@ test('appearance window: actual WebView2 previews, cancels, saves, resets, renam
    connectStream();
    sendEvent(oldStream,'thinking',{chatId:'c1',agentId:'lead',active:true});
    check(!indicator(),'ignore late messages from replaced stream');
+   {
+     clearTimeout(refreshTimer);clearTimeout(renderTimer);renderTimer=null;
+     const beforeDelivery=deliveryRefresh, beforeRefresh=fullReads;
+     let deliveryReads=0;
+     deliveryRefresh=()=>deliveryReads++;
+     const transcript=document.querySelector('#transcript'), input=document.querySelector('#message-input');
+     const lines=Array.from({length:200},(_,i)=>renderEvent({type:'assistant',text:'Message '+i},member));
+     transcript.append(...lines);
+     transcript.scrollTop=transcript.scrollHeight;
+     const prior={...state,appearanceRevision:0};
+     const other={scope:'appearance',appearanceRevision:2,appearance:normalizeAppearance({theme:'graphite',fontSize:20})};
+     sendEvent(source,'state',other);
+     sendEvent(source,'state',{...other,appearanceRevision:1,appearance:DEFAULT_APPEARANCE});
+     applyState({id:++issuedStateRead,snapshot:prior});
+     await sleep(200);
+     check(state.appearance.theme==='graphite'&&document.documentElement.dataset.theme==='graphite'&&
+       getComputedStyle(input).fontSize==='20px','a newer remote theme survives stale events and reads');
+     check(!deliveryReads&&fullReads===beforeRefresh&&input.isConnected&&lines.every(line=>line.isConnected),
+       'a remote theme does not refresh delivery, reload state or rebuild history');
+     check(transcript.scrollHeight-transcript.clientHeight-transcript.scrollTop<2,'changing the font keeps the bottom in view');
+     const liveAppearance=appearance=>sendEvent(source,'state',{
+       scope:'appearance',appearanceRevision:state.appearanceRevision+1,appearance:normalizeAppearance(appearance)});
+     const beforeApi=api, colorWrites=[];
+     api=async(path,method,body)=>{
+       if(path!=='/api/settings/appearance'||method!=='PATCH')throw new Error('unexpected '+path);
+       colorWrites.push(body);
+       return {appearance:normalizeAppearance({...state.appearance,...body}),appearanceRevision:state.appearanceRevision+1};
+     };
+     control('Настройки чата').click();
+     liveAppearance({theme:'graphite',backgroundColor:'#050607',fontSize:19});
+     d().querySelector('[data-theme-id=graphite]').click();
+     click('Сохранить');await settle();
+     check(!d().open&&colorWrites.length===1&&Object.keys(colorWrites[0]).sort().join()==='backgroundColor,textColor,theme'&&
+       state.appearance.backgroundColor===themeById('graphite').backgroundColor&&state.appearance.fontSize===19,
+       'reselecting the open palette restores its colors and preserves the other window font');
+     control('Настройки чата').click();
+     liveAppearance({theme:'pine',fontSize:18});
+     check(d().dataset.theme==='graphite'&&d().querySelector('.appearance-preview').dataset.theme==='graphite'&&
+       document.documentElement.dataset.theme==='pine','initial dialog palette is independent of other windows');
+     click('Сохранить');await settle();
+     check(!d().open&&colorWrites.length===1&&state.appearance.theme==='pine','untouched stale dialog keeps the remote change');
+     control('Настройки чата').click();
+     d().querySelector('[data-theme-id=pine]').click();
+     click('Сохранить');await settle();
+     check(!d().open&&colorWrites.length===1,'reselecting an unchanged palette skips the request');
+     await sleep(200);
+     check(!deliveryReads&&fullReads===beforeRefresh,'reselecting colors does not reload state or delivery');
+     // A rename may fail while the selected colors already match the latest settings.
+     const saveAppearance=api;
+     for(const action of ['reselect','reset','match-remote']){
+       let names=0;
+       api=async(path,method,body)=>{
+         if(path!=='/api/chats/c1'||method!=='PATCH')return saveAppearance(path,method,body);
+         if(++names===1)throw new Error('rename unavailable');
+         return {};
+       };
+       const initial=action==='reselect'?'graphite':'sage';
+       liveAppearance({theme:initial});
+       control('Настройки чата').click();
+       control('Название чата').value='Retry';
+       if(action==='reset')click('Сбросить');
+       else d().querySelector('[data-theme-id=graphite]').click();
+       if(action==='match-remote')liveAppearance({theme:'graphite'});
+       const priorWrites=colorWrites.length;
+       click('Сохранить');await settle();
+       check(d().open&&names===1&&colorWrites.length===priorWrites,'only rename failed: '+action);
+       liveAppearance({theme:'pine',backgroundColor:'#070809',fontSize:17});
+       click('Сохранить');await settle();
+       check(!d().open&&names===2&&colorWrites.length===priorWrites&&state.appearance.backgroundColor==='#070809'&&
+         state.appearance.fontSize===17,'retrying the name alone keeps newer colors and font: '+action);
+     }
+     // A failed appearance request must leave the explicit selection pending.
+     liveAppearance({theme:'graphite'});
+     control('Настройки чата').click();
+     liveAppearance({theme:'graphite',backgroundColor:'#050607'});
+     d().querySelector('[data-theme-id=graphite]').click();
+     let attempts=0;
+     api=async(...args)=>{
+       if(++attempts===1)throw new Error('appearance unavailable');
+       return saveAppearance(...args);
+     };
+     click('Сохранить');await settle();
+     check(d().open&&attempts===1,'failed appearance save keeps the dialog');
+     click('Сохранить');await settle();
+     check(!d().open&&attempts===2&&state.appearance.backgroundColor===themeById('graphite').backgroundColor,
+       'retry a failed explicit palette request even if the draft matches the opening colors');
+     api=beforeApi;
+     liveAppearance(DEFAULT_APPEARANCE);
+     lines.forEach(line=>line.remove());
+     deliveryRefresh=beforeDelivery;
+   }
    const heard=[], notifyBefore=sounds.notify;
    sounds.notify=cue=>heard.push(cue.kind);
    sendEvent(oldStream,'sound',{kind:'attention',path:''});
@@ -416,16 +512,28 @@ test('appearance window: actual WebView2 previews, cancels, saves, resets, renam
  control('Настройки чата').click();
  check(d().textContent.includes('Этот чат')&&d().textContent.includes('Оформление — для всех чатов'),'scope sections visible');
  check(control('Название чата').value==='Чат один','name moved to settings');
- check(control('Автоматический цвет текста').checked,'old preferences default to automatic text');
+ check(!control('Автоматический цвет текста').checked&&control('Код цвета текста').value===DEFAULT_APPEARANCE.textColor,'paper palette supplies initial ink');
  input('Размер шрифта — ползунок','17');control('Шрифт сообщений').value='Georgia';
  for(const preset of COLOR_PRESETS){
- control('Цветовая схема: '+t(preset.nameKey)).click();
- check(control('Код цвета фона').value===preset.backgroundColor&&control('Код цвета текста').value===preset.textColor&&control('Размер шрифта').value==='17'&&control('Шрифт сообщений').value==='Georgia','preset changes only colors: '+preset.name);
- check(control('Цветовая схема: '+t(preset.nameKey)).getAttribute('aria-pressed')==='true'&&!control('Автоматический цвет текста').checked&&d().querySelector('.appearance-contrast').hidden,'preset selection and contrast: '+preset.name);
+ control(t('ui.appearance.presetLabel',{name:t(preset.nameKey)})).click();
+ check(control('Код цвета фона').value===preset.backgroundColor&&control('Код цвета текста').value===preset.textColor&&control('Размер шрифта').value==='17'&&control('Шрифт сообщений').value==='Georgia','preset changes only colors: '+preset.id);
+ check(d().dataset.theme===preset.id&&d().querySelector('.appearance-preview').dataset.theme===preset.id&&document.documentElement.dataset.theme===DEFAULT_APPEARANCE.theme,'isolated palette preview: '+preset.id);
+ check(control(t('ui.appearance.presetLabel',{name:t(preset.nameKey)})).getAttribute('aria-checked')==='true'&&!control('Автоматический цвет текста').checked&&d().querySelector('.appearance-contrast').hidden,'preset selection and contrast: '+preset.id);
  }
+ const picked=()=>d().querySelector('[role=radiogroup] [role=radio][aria-checked=true]');
+ for(const key of ['ArrowRight','ArrowLeft']){
+   const origin=picked();origin.focus();
+   origin.dispatchEvent(new KeyboardEvent('keydown',{bubbles:true,key}));
+   check(origin!==picked()&&document.activeElement===picked()&&origin.tabIndex===-1,'keyboard palette selection: '+key);
+ }
+ const surfaces=()=>['.composer','.message.user .message-text','.tool-event'].map(q=>
+   getComputedStyle(d().querySelector('.appearance-preview '+q)).backgroundColor).join();
+ const graphiteSurfaces=surfaces();
  input('Код цвета текста',control('Код цвета фона').value);
+ check(surfaces()===graphiteSurfaces,'ink alone preserves field, bubble and tool colors');
  check(!d().querySelector('.appearance-contrast').hidden,'low-contrast manual choice shows warning');
  control('Автоматический цвет текста').click();check(d().querySelector('.appearance-contrast').hidden,'automatic color restores readability');
+ check(surfaces()===graphiteSurfaces,'auto ink keeps the theme surfaces');
  check(!d().querySelector('.sidebar-delete,.confirm-delete'),'appearance does not remove chats');
  input('Размер шрифта — ползунок','22');
  check(control('Размер шрифта').value==='22','slider updates number');
@@ -434,11 +542,49 @@ test('appearance window: actual WebView2 previews, cancels, saves, resets, renam
  input('Код цвета фона','#181c28');check(control('Цвет фона').value==='#181c28','hex updates picker');
  check(getComputedStyle(d().querySelector('.composer')).backgroundColor==='rgb(24, 28, 40)','preview input shares selected background');
  click('Отмена'); check(requests.length===0&&state.appearance.fontSize===13,'cancel does not save');
+ control('Настройки чата').click();
+ check(d().dataset.theme===DEFAULT_APPEARANCE.theme&&document.documentElement.dataset.theme===DEFAULT_APPEARANCE.theme,'cancel discards the dialog palette');
+ click('Отмена');
+ const beforeThemeReads=fullReads, keptMessage=log.querySelector('.message');
+ for(const preset of COLOR_PRESETS){
+   control('Настройки чата').click();
+   control(t('ui.appearance.presetLabel',{name:t(preset.nameKey)})).click();
+   click('Сохранить');await settle();
+   const root=document.documentElement;
+   const bg=q=>getComputedStyle(document.querySelector(q)).backgroundColor;
+   const hex=value=>'#'+value.match(/[0-9]+/g).slice(0,3).map(v=>Number(v).toString(16).padStart(2,'0')).join('');
+   check(!d().open&&root.dataset.theme===preset.id&&state.appearance.theme===preset.id,'saved theme: '+preset.id);
+   for(const [q,role] of [['.sidebar','sidebar'],['.agent-tabs-row','bar'],['.session','bg'],['.composer','field'],['.tool-rail','rail']])
+     check(hex(bg(q))===preset.colors[role],'painted '+role+': '+preset.id);
+   for(const selector of ['.token-control strong','.context-control strong'])
+     check(hex(getComputedStyle(document.querySelector(selector)).color)===preset.colors.accent,'counter accent: '+preset.id);
+   const tab=document.querySelector('.agent-tab'), dots=['busy','idle','waiting'].map(dot);
+   tab.append(...dots);
+   const [busy,idle,waiting]=dots.map(node=>getComputedStyle(node));
+   check(busy.outlineStyle==='solid'&&idle.outlineStyle==='none'&&idle.borderRadius!==waiting.borderRadius,'status shapes: '+preset.id);
+   dots.forEach(node=>node.remove());
+   const remove=document.querySelector('.chat-row.active + .sidebar-delete');
+   check(contrast(hex(getComputedStyle(remove).color),hex(bg('.chat-row.active')))>=3,'selected chat delete icon: '+preset.id);
+   check(document.querySelector('#message-input')===oldInput&&oldInput.value==='draft stays','theme keeps draft: '+preset.id);
+ }
+ check(keptMessage.isConnected&&fullReads===beforeThemeReads,'local saves preserve the transcript and skip state reads');
+ const composerColors=()=>['.composer','.composer-area'].map(selector=>
+   getComputedStyle(document.querySelector(selector)).backgroundColor).join();
+ const originalColors=composerColors();
+ for(const ink of ['#ddffdd','auto']){
+   control('Настройки чата').click();
+   if(ink==='auto')control('Автоматический цвет текста').click();
+   else input('Код цвета текста',ink);
+   click('Сохранить');await settle();
+   check(state.appearance.textColor===ink&&composerColors()===originalColors,'editor keeps theme paper: '+ink);
+ }
  control('Настройки чата').click();input('Размер шрифта','20');control('Размер шрифта').dispatchEvent(new FocusEvent('blur'));
  check(control('Размер шрифта — ползунок').value==='20','number updates slider');
  input('Название чата','Переименован');input('Код цвета фона','#121722');input('Код цвета текста','#e3d3bd');control('Шрифт сообщений').value='Georgia';control('Шрифт сообщений').dispatchEvent(new Event('change'));
  click('Сохранить');await settle();
  check(!d().open&&state.chats[0].name==='Переименован','name and appearance save');
+ await sleep(200);
+ check(fullReads===beforeThemeReads+1,'rename still refreshes the catalogue once');
  check(document.querySelector('#message-input')===oldInput&&oldInput.value==='draft stays','save retains input node and draft');
  check(getComputedStyle(oldInput).fontSize==='20px'&&getComputedStyle(oldInput).fontFamily.includes('Georgia'),'retained composer receives new style');
  check(state.appearance.textColor==='#e3d3bd'&&getComputedStyle(oldInput).color==='rgb(227, 211, 189)','custom color reaches retained composer');
@@ -576,10 +722,13 @@ test('appearance window: actual WebView2 previews, cancels, saves, resets, renam
  check(getComputedStyle(document.querySelector('#message-input')).fontSize==='20px','second chat shares preferences');
  editChat(state.chats[1]);check(!d().textContent.includes('Название чата')&&!d().querySelector('.sidebar-delete,.confirm-delete'),'existing team form is only team');d().close();
  editChat(null,'p1');check(d().textContent.includes('Название чата'),'new team form still asks for name');d().close();
- control('Настройки чата').click();click('Default');
- check(control('Размер шрифта').value==='13'&&control('Код цвета фона').value==='#ffffff'&&control('Шрифт сообщений').value==='default','Default restores all draft fields');
+ control('Настройки чата').click();click('Сбросить');
+ check(control('Размер шрифта').value==='13'&&control('Код цвета фона').value===DEFAULT_APPEARANCE.backgroundColor&&control('Шрифт сообщений').value==='default','Default restores all draft fields');
  check(state.appearance.fontSize===20,'Default waits for save');click('Сохранить');await settle();
  check(JSON.stringify(state.appearance)===JSON.stringify(DEFAULT_APPEARANCE),'Default saves full defaults');
+ const afterReset=requests.length;
+ control('Настройки чата').click();click('Сбросить');click('Сохранить');await settle();
+ check(!d().open&&requests.length===afterReset,'reset to the current defaults skips the PATCH');
  control('Настройки чата').click();input('Код цвета текста','#bad');click('Сохранить');await settle();
  check(d().open&&control('Код цвета текста').getAttribute('aria-invalid')==='true','invalid manual text color cannot be saved');click('Отмена');
  control('Настройки чата').click();input('Название чата','Частичный успех');input('Размер шрифта — ползунок','18');failSettings=true;click('Сохранить');await settle();
@@ -587,11 +736,26 @@ test('appearance window: actual WebView2 previews, cancels, saves, resets, renam
  check(state.chats[1].name==='Частичный успех'&&state.appearance.fontSize===13,'partial failure does not pretend appearance saved');
  failSettings=false;click('Сохранить');await settle();check(!d().open&&state.appearance.fontSize===18,'retry saves remaining change');
  const renames=requests.filter(r=>r.path==='/api/chats/c2');check(renames.length===1,'retry does not repeat successful rename');
- control('Настройки чата').click();input('Название чата','Новая попытка');input('Размер шрифта — ползунок','21');failRename=true;click('Сохранить');await settle();
- check(d().open&&control('Название чата').getAttribute('aria-invalid')==='true'&&d().textContent.includes('Оформление сохранено для всех чатов.'),'failed rename reports successful global save');
- check(state.appearance.fontSize===21&&getComputedStyle(document.querySelector('#message-input')).fontSize==='21px','failed local operation does not block shared style');
- const appearanceWrites=requests.filter(r=>r.path==='/api/settings/appearance').length;failRename=false;click('Сохранить');await settle();
- check(!d().open&&requests.filter(r=>r.path==='/api/settings/appearance').length===appearanceWrites,'retry does not repeat successful appearance save');
+ for(const [language,fontSize,newName] of [['en',20,'Try again'],['ru',21,'Новая попытка']]){
+   setLanguage(language);renderMain();control(t('ui.chat.settings')).click();
+   const nameField=input(t('ui.chatSettings.name'),newName);
+   input(t('ui.appearance.fontSizeSlider'),String(fontSize));
+   const save=async()=>{click(t('ui.common.save'));await settle();};
+   failRename=true;await save();
+   const notice=document.querySelector('#dialog-form-error');
+   const failure=t('ui.chatSettings.nameFailed',{error:'chat folder unavailable'});
+   check(d().open&&nameField.getAttribute('aria-invalid')==='true'&&
+     notice.innerText===failure+'\\n'+t('ui.appearance.saved'),
+     'separate the rename error and appearance confirmation on screen in '+language);
+   check(state.appearance.fontSize===fontSize&&getComputedStyle(document.querySelector('#message-input')).fontSize===fontSize+'px',
+     'failed local operation does not block shared style');
+   const appearanceWrites=requests.filter(r=>r.path==='/api/settings/appearance').length;
+   await save();
+   check(d().open&&!notice.hidden&&notice.textContent===failure,
+     'second rename failure reports only the retried name, without contradicting the saved appearance');
+   failRename=false;await save();
+   check(!d().open&&requests.filter(r=>r.path==='/api/settings/appearance').length===appearanceWrites,'retry does not repeat successful appearance save');
+ }
  selectedProject='pc';selectedChat='cc';selectedAgent='lead';renderMain();control('Настройки чата').click();
  check([...actions.children].map(n=>n.dataset.tool).join()==='tasks,chat,hideDetails,team,gear'&&run.isConnected&&
    !document.querySelector('.agent-tab-add'),'control chat keeps run without add');
@@ -646,7 +810,8 @@ test('appearance window: actual WebView2 previews, cancels, saves, resets, renam
  window.__result=JSON.stringify(out);document.title='done';
 })();`;
   let html = read('src/editor/ui/index.html').replace('<script type="module" src="/app.js"></script>', '')
-    .replace('<link rel="stylesheet" href="/style.css" />', '<style>' + read('src/editor/ui/style.css') + '</style>')
+    .replace('data-theme=""','data-theme="graphite"')
+    .replace('<link rel="stylesheet" href="/style.css" />', '<style>' + editorStyles() + '</style>')
     .replace('</body>', '<script>' + support + app + checks + '</script></body>');
   writeFileSync(join(temp, 'page.html'), html);
   // Reuse the native test host's off-screen, non-activating WebView setup.

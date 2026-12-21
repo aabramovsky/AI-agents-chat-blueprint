@@ -39,7 +39,7 @@ import { StorageHealth } from './storage-health.mjs';
 import { usagePage } from './turn-view.mjs';
 import { inputTrace, sessionFingerprint, rememberOpenCodeInputs } from './input-trace.mjs';
 import { agentFolders, folderListProblem } from './agent-folders.mjs';
-import { normalizeAppearance, appearanceProblem } from './ui/appearance.js';
+import { normalizeAppearance, appearanceProblem, patchAppearance } from './ui/appearance.js';
 import { soundSettings, validSoundChanges } from './sounds.mjs';
 import { normalizeSidebar, orderedById, orderedProjectChats, sidebarProblem } from './ui/sidebar.js';
 import { editorInstallation } from './installation-context.mjs';
@@ -401,7 +401,7 @@ class Manager {
     if (this.storage.sidebarUnknown) {
       try { this.storage.reconcileSidebar(); } catch { /* The snapshot can still show the last known value. */ }
     }
-    return { schema: SCHEMA, language: this.language, appearance: normalizeAppearance(this.catalog.settings.appearance),
+    return { schema: SCHEMA, language: this.language, appearance: this.appearance,
       ...(this.removalJobs.size ? { removals: [...this.removalJobs.values()].map(job => clone(job.result)) } : {}),
       sidebar: normalizeSidebar(this.catalog.settings.sidebar), ...(this.storage.sidebarUnknown ? { sidebarStatus: 'unknown' } : {}),
       projects: clone(orderedById(this.catalog.projects, this.catalog.settings.projectOrder)),
@@ -450,11 +450,16 @@ class Manager {
     return { language };
   }
 
+  get appearance() { return normalizeAppearance(this.catalog.settings.appearance); }
+  appearanceRevision = 0;
   configureAppearance(changes) {
     const problem = appearanceProblem(changes);
     if (problem) throw new EditorError('invalid', problem.message, { field: problem.field }, problem.i18n);
     const previous = this.catalog.settings.appearance;
-    const next = normalizeAppearance({ ...normalizeAppearance(previous), ...changes });
+    const current = normalizeAppearance(previous);
+    const next = patchAppearance(previous, changes);
+    const appearance = normalizeAppearance(next);
+    if (Object.keys(current).every(key => current[key] === appearance[key])) return current;
     this.catalog.settings.appearance = next;
     try { this.storage.saveSettings(); }
     catch (error) {
@@ -462,8 +467,9 @@ class Manager {
       else this.catalog.settings.appearance = previous;
       throw error;
     }
-    this.changed();
-    return { ...next };
+    this.appearanceRevision++;
+    this.events.emit('state', { chatId: null, scope: 'appearance', appearance, appearanceRevision: this.appearanceRevision });
+    return appearance;
   }
 
   get sounds() { return soundSettings(this.catalog.settings.sounds); }

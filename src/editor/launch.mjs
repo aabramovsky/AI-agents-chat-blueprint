@@ -103,8 +103,9 @@ export async function launchEditor({
         `Редактор не запустился. Подробности: ${paths.hostLog}`,
       );
   }
-  const window = noOpen ? null : await openDesktop(host.url, home);
-  return { ...host, home, ...(window ? { windowPid: window.pid } : {}) };
+  const { theme, ...connection } = host;
+  const window = noOpen ? null : await openDesktop(connection.url, home, theme);
+  return { ...connection, home, ...(window ? { windowPid: window.pid } : {}) };
 }
 export async function main(args) {
   const options = parseLaunchArgs(args);

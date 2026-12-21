@@ -13,7 +13,7 @@ import { fileURLToPath } from 'node:url';
 import { join } from 'node:path';
 import { scratch, cleanup } from '../core/helpers.mjs';
 import { prepareDesktop } from '../../src/editor/native/desktop.mjs';
-import { i18nSupport } from './fixtures/ui-i18n.mjs';
+import { i18nSupport, editorStyles } from './fixtures/ui-i18n.mjs';
 
 const BACKGROUNDS = ['#ffffff', '#121722', '#000000', '#808080', '#0b3d91', '#ffe08a'];
 
@@ -69,8 +69,20 @@ test('appearance probe: controls inside the chat area stay readable on user back
   }
  };
  state.appearance={...DEFAULT_APPEARANCE};measure('stock',true);
- for(const background of ${JSON.stringify(BACKGROUNDS)}){state.appearance={...DEFAULT_APPEARANCE,backgroundColor:background};measure(background,false);}
- for(const preset of COLOR_PRESETS){state.appearance={...DEFAULT_APPEARANCE,...preset};measure(preset.nameKey,false);}
+ for(const background of ${JSON.stringify(BACKGROUNDS)}){state.appearance={...DEFAULT_APPEARANCE,backgroundColor:background,textColor:'auto'};measure(background,false);}
+ for(const preset of COLOR_PRESETS){state.appearance={...DEFAULT_APPEARANCE,...preset,theme:preset.id};measure(preset.nameKey,false);}
+ // Error cards use their own background even when the chat paper is inverted.
+ for(const [theme,backgroundColor] of [['graphite','#ffffff'],['sage','#000000']]){
+   state.appearance={theme,backgroundColor,textColor:'auto'};selectedAgent='lead';renderMain();
+   const card=renderEvent({type:'error',text:'https://example.org/help P:/Work/README.md'},busy);
+   document.querySelector('.transcript').append(card);
+   for(const selector of ['.web-link','.file-link','.copy-link','.message-meta strong']){
+     const node=card.querySelector(selector);
+     if(!node || ratio(parse(getComputedStyle(node).color),behind(node))<4.5)
+       throw new Error('error card contrast: '+theme+' '+selector);
+   }
+   card.remove();
+ }
  state.appearance={...DEFAULT_APPEARANCE,fontFamily:'Georgia',fontSize:20};selectedAgent='lead';renderMain();
  const trigger=document.querySelector('.model-name').closest('button');
  const effort=trigger.querySelector('.model-effort'),arrow=trigger.querySelector('svg');
@@ -281,7 +293,7 @@ test('appearance probe: controls inside the chat area stay readable on user back
  window.__result=JSON.stringify(out);document.title='done';
 })();`;
   const html = read('src/editor/ui/index.html').replace('<script type="module" src="/app.js"></script>', '')
-    .replace('<link rel="stylesheet" href="/style.css" />', '<style>' + read('src/editor/ui/style.css') + '</style>')
+    .replace('<link rel="stylesheet" href="/style.css" />', '<style>' + editorStyles() + '</style>')
     .replace('</body>', '<script>' + support + app + checks + '</script></body>');
   writeFileSync(join(temp, 'page.html'), html);
   let ps = read('test/editor/fixtures/composer.ps1');

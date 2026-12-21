@@ -3,7 +3,7 @@ import assert from "node:assert/strict";
 import { existsSync, readFileSync, writeFileSync, renameSync } from "node:fs";
 import { spawnSync } from "node:child_process";
 import { join } from "node:path";
-import { prepareDesktop, nativeTexts, NATIVE_KEYS, windowsSoundReader } from "../../src/editor/native/desktop.mjs";
+import { prepareDesktop, nativeTexts, NATIVE_KEYS, windowsSoundReader, windowEnvironment } from "../../src/editor/native/desktop.mjs";
 import { scratch, cleanup } from "../core/helpers.mjs";
 
 test("desktop: read a local sound through the verified handle and recover a missing cached EXE", {
@@ -44,8 +44,29 @@ test(
     const executable = await prepareDesktop(home);
     assert.ok(existsSync(executable));
     assert.equal(await prepareDesktop(home), executable);
-    // Exercise the actual C# clipboard selection without modifying the user's clipboard.
     const quotedExe = executable.replaceAll("'", "''");
+    // Use the shipping shell helper on unshown controls before a handle or a browser core exists.
+    const env = windowEnvironment('graphite');
+    assert.equal(env.WEBVIEW2_DEFAULT_BACKGROUND_COLOR, 'FF1C1F25');
+    assert.equal(windowEnvironment('unknown').WEBVIEW2_DEFAULT_BACKGROUND_COLOR, 'FFF4EEDF');
+    const startup = spawnSync('powershell.exe', ['-NoProfile', '-STA', '-Command', `
+      $ErrorActionPreference = 'Stop'
+      Add-Type -AssemblyName System.Windows.Forms
+      $assembly = [Reflection.Assembly]::LoadFrom('${quotedExe}')
+      $method = $assembly.GetType('EditorWindow').GetMethod('SetWindowBackground', [Reflection.BindingFlags]'Static,NonPublic')
+      [void][Reflection.Assembly]::LoadFrom((Join-Path (Split-Path $assembly.Location) 'Microsoft.Web.WebView2.WinForms.dll'))
+      $form = New-Object System.Windows.Forms.Form
+      $view = New-Object Microsoft.Web.WebView2.WinForms.WebView2
+      try {
+        $method.Invoke($null, @($form.PSObject.BaseObject, $view.PSObject.BaseObject))
+        @($form.BackColor.ToArgb().ToString('X8'), $view.BackColor.ToArgb().ToString('X8'),
+          $view.DefaultBackgroundColor.ToArgb().ToString('X8'), $form.IsHandleCreated,
+          ($null -eq $view.CoreWebView2)) | ConvertTo-Json -Compress
+      } finally { $view.Dispose(); $form.Dispose() }
+    `], { windowsHide: true, encoding: 'utf8', timeout: 15000, env: { ...env, TEMP: home, TMP: home } });
+    assert.equal(startup.status, 0, startup.stderr);
+    assert.deepEqual(JSON.parse(startup.stdout), ['FF1C1F25','FF1C1F25','FF1C1F25',false,true]);
+    // Exercise the actual C# clipboard selection without modifying the user's clipboard.
     const clipboardPolicy = spawnSync('powershell.exe', ['-NoProfile', '-Command',
       `[void][Reflection.Assembly]::LoadFrom('${quotedExe}'); $m = [Reflection.Assembly]::LoadFrom('${quotedExe}').GetType('EditorWindow').GetMethod('ClipboardKind'); @($m.Invoke($null,@($false,$true,$true)); $m.Invoke($null,@($true,$true,$true)); $m.Invoke($null,@($false,$false,$true))) | ConvertTo-Json -Compress`],
       { windowsHide: true, encoding: 'utf8', timeout: 15000, env: { ...process.env, TEMP: home, TMP: home } });

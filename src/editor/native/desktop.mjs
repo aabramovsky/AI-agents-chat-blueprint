@@ -12,6 +12,7 @@ import {
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { homePaths } from "../layout.mjs";
+import { DEFAULT_THEME, themeById } from "../ui/themes.js";
 import { readLanguage, t } from "../../i18n/node.mjs";
 
 const HERE = dirname(fileURLToPath(import.meta.url));
@@ -145,7 +146,17 @@ export async function prepareDesktop(home) {
   return executable;
 }
 
-export async function openDesktop(url, home) {
+export function windowEnvironment(theme) {
+  const env = { ...process.env };
+  for (const key of Object.keys(env))
+    if (key.toUpperCase().startsWith("WEBVIEW2_")) delete env[key];
+  // Supply only the bundled, opaque ARGB color for the first native frame.
+  const palette = themeById(theme) ?? DEFAULT_THEME;
+  env.WEBVIEW2_DEFAULT_BACKGROUND_COLOR = 'FF' + palette.backgroundColor.slice(1).toUpperCase();
+  return env;
+}
+
+export async function openDesktop(url, home, theme) {
   const paths = homePaths(home);
   const executable = await prepareDesktop(home);
   const ready = join(
@@ -159,9 +170,7 @@ export async function openDesktop(url, home) {
   writeFileSync(texts, JSON.stringify(nativeTexts(readLanguage(home))), "utf8");
   let failed = null,
     exited = false;
-  const env = { ...process.env };
-  for (const key of Object.keys(env))
-    if (key.toUpperCase().startsWith("WEBVIEW2_")) delete env[key];
+  const env = windowEnvironment(theme);
   const child = spawn(executable, [url, profile, ready, paths.clipboardDir, "--ui-texts", texts], {
     cwd: dirname(executable),
     env,

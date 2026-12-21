@@ -4,6 +4,7 @@ Selected by the owner on 2026-11-30: three agents connected as a triangle,
 with a simpler three-node network at small sizes.
 
 - `icon.svg`: original composition and blue tile, using Lucide's `bot` paths.
+- `index.html` embeds the same three robot shapes for the themed sidebar. Keep the shapes in sync with `icon.svg`.
 - `icon-small.svg`: three connected nodes, drawn for small sizes.
 - `icon.ico`: 16, 20, 24, 32, 40, 48 px use the small design;
   64, 96, 128, 256 px use the three robots. Frames are PNG-compressed RGBA.
