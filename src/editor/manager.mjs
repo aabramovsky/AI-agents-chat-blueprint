@@ -472,6 +472,26 @@ class Manager {
     return appearance;
   }
 
+  get dictationMinutes() {
+    const value = this.catalog.settings.dictationMinutes;
+    return [15, 60, 120, 0].includes(value) ? value : 120;
+  }
+
+  configureDictation(minutes) {
+    if (![15, 60, 120, 0].includes(minutes)) failKey('invalid', 'ui.dictation.badTimeout');
+    if (minutes === this.dictationMinutes) return;
+    const settings = this.catalog.settings, previous = settings.dictationMinutes;
+    settings.dictationMinutes = minutes;
+    try { this.storage.saveSettings(); }
+    catch (error) {
+      if (!error.atomicPublished) {
+        if (previous === undefined) delete settings.dictationMinutes;
+        else settings.dictationMinutes = previous;
+      }
+      throw error;
+    }
+  }
+
   get sounds() { return soundSettings(this.catalog.settings.sounds); }
 
   // One sequence for the lifetime of this Manager and its authenticated windows.

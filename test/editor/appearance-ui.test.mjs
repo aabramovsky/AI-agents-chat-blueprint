@@ -52,6 +52,136 @@ test('appearance window: actual WebView2 previews, cancels, saves, resets, renam
  };
  remember=()=>{}; // The off-screen about:blank page has no sessionStorage.
  selectedProject='p1';selectedChat='c1';selectedAgent='lead';connected=true;renderSidebar();renderMain();
+ {
+   // Use only a synthetic track in this off-screen WebView. Never request a device.
+   const savedApi=api, savedContext=window.AudioContext, savedWorklet=window.AudioWorkletNode;
+   const mediaProperty=Object.getOwnPropertyDescriptor(navigator,'mediaDevices');
+   const input=document.querySelector('#message-input'), mic=()=>document.querySelector('.dictate-button');
+   const send=()=>document.querySelector('.send-button');
+   const pending=[],tracks=[],sent=[];
+   let node,denied=false,coldStart,startSignal;
+   const fakeMedia={async getUserMedia(){
+     if(denied)throw Error('no access');
+     const track={stop(){this.closed=true;}};tracks.push(track);
+     return {getTracks:()=>[track],getAudioTracks:()=>[track]};
+   }};
+   Object.defineProperty(navigator,'mediaDevices',{configurable:true,value:fakeMedia});
+   window.AudioContext=class {
+     constructor(){this.audioWorklet={addModule:async()=>{}};}
+     async resume(){} async close(){} createMediaStreamSource(){return {connect(){},disconnect(){}};}
+   };
+   window.AudioWorkletNode=class {
+     constructor(){node=this;this.port={close(){},postMessage(){queueMicrotask(()=>this.onmessage({data:null}));}};}
+     disconnect(){}
+   };
+   function talk(){for(let i=0;i<20;i++)node.port.onmessage({data:new Int16Array(640).fill(2000)});}
+   api=async (path,method,data,opts)=>{
+     if(path==='/api/dictation/pcm')return new Promise(resolve=>pending.push(text=>resolve({text})));
+     if(path==='/api/dictation'){
+       sent.push(data.action);
+       if(data.action==='start'){startSignal=opts.signal;if(coldStart)await coldStart;}
+       return {id:'ready',generation:3};
+     }
+     return savedApi(path,method,data,opts);
+   };
+   dictation.setWindowKey('test');
+   try {
+     check(mic().title==='Диктовать'&&mic().parentElement.nextElementSibling===send(),'dictate button by Send');
+     const settings=dictation.edit();
+     check(settings.section.querySelector('select').value==='120'&&settings.section.querySelectorAll('option').length===4,'dictation two hours by default');
+     mic().click();await sleep(20);talk();renderMain();talk();talk();
+     check(pending.length===1&&send().disabled&&mic().getAttribute('aria-pressed')==='true','one active read through redraw');
+     pending.shift()('Тест');await sleep(20);
+     check(input.value==='Тест'&&pending.length===1,'coalesced preview');
+     input.value='Правка';input.dispatchEvent(new Event('input'));
+     pending.shift()('Старый текст');await sleep(20);
+     check(input.value==='Правка','late result preserves manual replacement');
+     talk();mic().click();await sleep(20);
+     check(tracks[0].closed&&send().disabled,'stop releases input before final result');
+     pending.shift()('продолжение');await sleep(20);
+     check(pending.length===1,'stop transcribes the additional samples since last preview');
+     pending.shift()('продолжение');await sleep(20);
+     check(input.value==='Правка продолжение'&&!send().disabled&&sent.join(',')==='start,finish','final dictation is an editable draft');
+     mic().click();await sleep(20);talk();
+     selectedChat='c2';renderMain();pending.shift()('Поздно');await sleep(20);
+     check(tracks[1].closed&&!dictation.active()&&!document.querySelector('#message-input').value,'switch stops capture and discards late reply');
+     selectedChat='c1';renderMain();
+     check(document.querySelector('#message-input').value==='Правка продолжение','draft remains with original agent');
+     denied=true;mic().click();await sleep(20);
+     check(!dictation.active()&&sent.join(',')==='start,finish,start,finish','denied microphone never starts recognition');
+     denied=false;
+     let ready;
+     coldStart=new Promise(resolve=>ready=resolve);
+     const target=document.querySelector('#message-input');
+     target.value='Начало';target.dispatchEvent(new Event('input'));
+     mic().click();await sleep(20);
+     for(let i=1;i<=8;i++){
+       talk();
+       for(let j=0;j<15;j++)node.port.onmessage({data:new Int16Array(640)});
+     }
+     check(tracks[2].closed&&send().disabled&&dictation.active()&&!pending.length,'cold backlog stops capture but retains speech');
+     ready();await sleep(20);
+     for(let i=1;i<=8;i++){
+       check(pending.length===1&&send().disabled,'finish queued phrase '+i);
+       pending.shift()(String(i));await sleep(10);
+     }
+     check(target.value==='Начало 1 2 3 4 5 6 7 8'&&!dictation.active()&&!send().disabled,'cold backlog drained in order');
+     mic().click();await sleep(20);talk();mic().click();await sleep(20);
+     pending.shift()('конец');await sleep(20);
+     check(!pending.length&&!dictation.active()&&target.value.endsWith('8 конец'),'stop reuses exact in-flight preview');
+     mic().click();await sleep(20);
+     dictation.unloaded('previous');
+     check(dictation.active()&&!tracks[4].closed,'old expiry leaves new microphone open');
+     dictation.unloaded('ready');
+     check(!dictation.active()&&tracks[4].closed&&!send().disabled&&target.value.endsWith('8 конец'),'idle expiry releases a quiet microphone');
+     target.value='План готов';target.dispatchEvent(new Event('input'));
+     mic().click();await sleep(20);talk();pending.shift()('готов');await sleep(20);
+     check(target.value==='План готов готов','preview repeats typed word');
+     talk();mic().click();await sleep(20);
+     target.setSelectionRange(10,16);
+     target.dispatchEvent(new InputEvent('beforeinput',{inputType:'deleteContentBackward'}));
+     target.setRangeText('');
+     target.dispatchEvent(new InputEvent('input',{inputType:'deleteContentBackward'}));
+     pending.shift()('изменён');await sleep(20);
+     check(!dictation.active()&&target.value==='План готов','manual deletion wins while finishing a repeated word');
+     coldStart=new Promise(resolve=>ready=resolve);
+     target.value='Стоп';target.dispatchEvent(new Event('input'));
+     mic().click();await sleep(20);
+     for(let i=1;i<=9;i++){
+       if(i===8)mic().click(); // two phrases already posted before the flush response
+       talk();
+       for(let j=0;j<15;j++)node.port.onmessage({data:new Int16Array(640)});
+     }
+     ready();await sleep(20);
+     for(let i=1;i<=8;i++){pending.shift()(String(i));await sleep(10);}
+     check(!pending.length&&!dictation.active()&&target.value==='Стоп 1 2 3 4 5 6 7 8','stop respects the eight phrase bound while awaiting flush');
+     coldStart=new Promise(resolve=>ready=resolve);
+     mic().click();await sleep(20);talk();
+     check(!startSignal.aborted,'cold start is waiting');
+     dictation.cancel();ready();await sleep(20);
+     check(startSignal.aborted&&tracks.at(-1).closed&&!pending.length&&!dictation.active(),'cancel aborts pending start and releases microphone');
+     const eventsClass=window.EventSource;
+     window.EventSource=class extends EventTarget { close(){} };
+     try {
+       const snapshot=version=>source.dispatchEvent(new MessageEvent('state',{
+         data:JSON.stringify({dictationGeneration:version,scope:'dictation'})}));
+       coldStart=null;mic().click();await sleep(20);
+       connectStream();snapshot(2);
+       check(dictation.active()&&!tracks.at(-1).closed,'older snapshot preserves newer recording');
+       connectStream();snapshot(3);
+       check(dictation.active()&&!tracks.at(-1).closed,'same chat replay preserves current recording');
+       connectStream();snapshot(4);
+       check(!dictation.active()&&tracks.at(-1).closed&&!send().disabled,'expiry during replay releases microphone without another sample');
+       coldStart=new Promise(resolve=>ready=resolve);
+       mic().click();await sleep(20);connectStream();snapshot(4);ready();await sleep(20);
+       check(!dictation.active()&&tracks.at(-1).closed&&!send().disabled,'expired start response cannot revive capture after replay');
+     } finally {window.EventSource=eventsClass;source=null;streamChat=undefined;}
+   } finally {
+     dictation.cancel();api=savedApi;window.AudioContext=savedContext;window.AudioWorkletNode=savedWorklet;
+     if(mediaProperty)Object.defineProperty(navigator,'mediaDevices',mediaProperty);else delete navigator.mediaDevices;
+     drafts.clear();selectedChat='c1';renderMain();
+   }
+ }
  check(document.querySelector('.rail-actions').lastElementChild.getAttribute('aria-label')==='Настройки чата','chat gear is last action');
  const rail=document.querySelector('#tool-rail'), actions=rail.querySelector('.rail-actions');
  const tasks=actions.querySelector('[data-tool="tasks"]'),tip=rail.querySelector('.rail-hint'),toggle=rail.querySelector('[aria-expanded]');

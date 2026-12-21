@@ -1,5 +1,6 @@
 import { RetainedHistory } from './retained-history.mjs';
 import { readRegularFile, readSound } from './sounds.mjs';
+import { createDictation, MAX_PCM } from './speech/dictation.mjs';
 import { Comparisons } from './comparisons.mjs';
 import { Tasks } from './tasks.mjs';
 import { TurnViews } from './turn-view.mjs';
@@ -47,6 +48,8 @@ const assets = new Map([
   ["/appearance.js", ["appearance.js", "text/javascript; charset=utf-8"]],
   ["/themes.js", ["themes.js", "text/javascript; charset=utf-8"]],
   ["/sounds.js", ["sounds.js", "text/javascript; charset=utf-8"]],
+  ["/dictation.js", ["dictation.js", "text/javascript; charset=utf-8"]],
+  ["/microphone.js", ["microphone.js", "text/javascript; charset=utf-8"]],
   ["/sounds/finished.wav", ["sounds/finished.wav", "audio/wav"]],
   ["/sounds/attention.wav", ["sounds/attention.wav", "audio/wav"]],
   ["/task-control.js", ["task-control.js", "text/javascript; charset=utf-8"]],
@@ -85,6 +88,19 @@ function fail(message, code = "invalid", i18n = undefined) {
 }
 /** A failure of the program for a person: canonical Russian message and its catalog descriptor. */
 const failKey = (key, code = "invalid", params = {}) => editorError(code, key, params);
+async function dictationResponse(res, run) {
+  if (res.destroyed) return;
+  const controller = new AbortController();
+  const cancel = () => controller.abort();
+  res.once('close', cancel);
+  try {
+    const result = await run(controller.signal);
+    if (!res.destroyed) json(res, 200, result);
+  } catch (error) {
+    if (!controller.signal.aborted) throw error;
+  } finally { res.off('close', cancel); }
+}
+
 function json(res, status, value, headers = {}) {
   res.writeHead(status, {
     "Content-Type": "application/json; charset=utf-8",
@@ -211,6 +227,9 @@ export async function startServer({
   linkOpener = (link) => openSystemLink(home, link),
   publish = true,
   telegramService = null,
+  dictation = createDictation(home, () => manager.dictationMinutes, {
+    onIdle: id => manager.events.emit('state', { scope: 'dictation', unloaded: true, id }),
+  }),
 }) {
   home = resolve(home);
   const language = () => normalizeLanguage(manager.language ?? manager.snapshot?.().language ?? readLanguage(home));
@@ -440,6 +459,7 @@ export async function startServer({
           ...manager.snapshot({withQuestions:true}),
           appearanceRevision: manager.appearanceRevision,
           ...soundSnapshot(),
+          dictationMinutes: manager.dictationMinutes,
           dataDir: home,
           providers: providersView(catalogue),
           machines: machinesSummary(),
@@ -452,6 +472,37 @@ export async function startServer({
         return json(res, 200, { sidebar: manager.configureSidebar(await body(req)) });
       if (url.pathname === '/api/settings/appearance' && req.method === 'PATCH')
         return json(res, 200, { appearance: manager.configureAppearance(await body(req)), appearanceRevision: manager.appearanceRevision });
+      if (url.pathname === '/api/settings/dictation' && req.method === 'PATCH') {
+        requireWindowKey(req, signingKey);
+        const { minutes } = await body(req);
+        try { manager.configureDictation(minutes); }
+        finally { dictation.arm(); }
+        manager.events.emit('state', { scope: 'dictation', minutes: manager.dictationMinutes });
+        return json(res, 200, { minutes: manager.dictationMinutes });
+      }
+      if (url.pathname === '/api/dictation' && req.method === 'POST') {
+        requireWindowKey(req, signingKey);
+        const { action, id } = await body(req);
+        if (action === 'start') return await dictationResponse(res, signal => dictation.warm(signal));
+        if (action === 'finish') dictation.finish(id);
+        else if (action === 'unload') {
+          await dictation.unload();
+          manager.events.emit('state', { scope: 'dictation', unloaded: true });
+        } else throw failKey('ui.dictation.failed');
+        return json(res, 200, { ok: true });
+      }
+      if (url.pathname === '/api/dictation/pcm' && req.method === 'POST') {
+        requireWindowKey(req, signingKey);
+        if (req.headers['content-type'] !== 'application/octet-stream')
+          throw failKey('errors.speech.audioUnreadable', 'unsupported-media');
+        const length = Number(req.headers['content-length']);
+        if (!Number.isSafeInteger(length) || length <= 0 || length % 2 || length > MAX_PCM)
+          throw failKey('errors.speech.audioUnreadable', 'too-large');
+        const chunks = [];
+        for await (const chunk of req) chunks.push(chunk);
+        return await dictationResponse(res, signal =>
+          dictation.recognize(req.headers['x-dictation-id'], Buffer.concat(chunks), signal));
+      }
       if (url.pathname === '/api/settings/sounds' && req.method === 'PATCH') {
         requireWindowKey(req, signingKey);
         return json(res, 200, soundSnapshot(manager.configureSounds(await body(req))));
@@ -692,7 +743,10 @@ export async function startServer({
           buffer.length = 0;
           // Only current activity survives replay or reconnect, regardless of the history cursor.
           const initial = { appearance: manager.appearance, appearanceRevision: manager.appearanceRevision };
-          if (chatId) initial.thinking = manager.thinkingAgents(chatId);
+          if (chatId) {
+            initial.thinking = manager.thinkingAgents(chatId);
+            initial.dictationGeneration = dictation.generation;
+          }
           if (url.searchParams.get("sounds") === "1") {
             initial.soundChannel = soundChannel = secret();
             Object.assign(initial, soundSnapshot());
@@ -949,6 +1003,7 @@ export async function startServer({
       await selections.pause();
       await telegramService?.close();
       if (closeManager) await manager.close({ stopAgents });
+      await dictation.close();
       retained.close();
       comparisons.close();
       proposals.close();

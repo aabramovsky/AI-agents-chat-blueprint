@@ -152,7 +152,7 @@ export function createSpeechRecognizer({ home, run = runSpeechProcess, limits = 
       return { text, seconds, engine: value.engine, language: result.result?.language || value.language, ...last };
     } finally { rmSync(dir, { recursive: true, force: true }); }
   }
-  return { status, configure,
+  return { status, configure, runtimeConfig: config,
     transcribe(bytes, options = {}) {
       if (pending >= limits.pending) return Promise.reject(error('speech-busy', 'errors.speech.busy'));
       pending += 1;

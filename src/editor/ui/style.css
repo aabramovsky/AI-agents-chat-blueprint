@@ -1564,13 +1564,34 @@ chat-image .file-link:hover img { outline: 2px solid currentColor; }
 }
 .composer-footer {
   display: flex;
+  gap: 7px;
   align-items: center;
   justify-content: space-between;
   padding: 7px 11px 10px 16px;
   font-size: 10px;
   color: var(--muted);
 }
+.composer-destination { flex: 1; min-width: 0; overflow-wrap: anywhere; }
+.dictation { display: flex; align-items: center; gap: 6px; color: var(--accent); }
+.dictation [role=status]:empty { display: none; }
+.dictation meter { width: 36px; height: 12px; }
+.dictation meter::-webkit-meter-optimum-value { background: var(--accent); }
+.dictate-button {
+  display: grid;
+  place-items: center;
+  width: 30px;
+  height: 30px;
+  flex: none;
+  border-radius: 8px;
+  background: transparent;
+  color: var(--muted);
+  border: 0;
+}
+.dictate-button svg { width: 18px; height: 18px; }
+.dictate-button:hover, .dictate-button:focus-visible { color: var(--accent); background: var(--accent-soft); }
+.dictate-button[aria-pressed="true"] { color: var(--on-accent); background: var(--accent); }
 .send-button {
+  flex: none;
   border: 0;
   width: 30px;
   height: 30px;

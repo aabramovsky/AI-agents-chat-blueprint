@@ -1,5 +1,19 @@
 # Validation and supported environments
 
+## 0.17.0
+
+[ZIP checksum](releases/0.17.0/artifact.json) · [Upgrade notes](releases/0.17.0/README.md)
+
+An isolated Windows x64 installation upgraded from 0.16.0 to 0.17.0.
+The Editor kept the data root ID. All 261 installed files matched the
+manifest. Firefox preparation preserved the signed 0.5.0 add-on.
+
+WebView2 tests with a simulated audio source covered manual edits, delayed
+results, cancellation, stopping and the shared model timeout. A separate
+end-to-end trial during development used a virtual microphone with synthetic
+Russian speech and a local GPU. The CPU worker was also tested with synthetic
+audio. These checks did not use a physical microphone.
+
 ## 0.16.0
 
 [ZIP checksum](releases/0.16.0/artifact.json) · [Upgrade notes](releases/0.16.0/README.md)

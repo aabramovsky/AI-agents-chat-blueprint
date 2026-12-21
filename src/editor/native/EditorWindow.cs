@@ -154,7 +154,17 @@ internal sealed class EditorWindow : Form
                     args.Cancel = true;
             };
             view.CoreWebView2.NewWindowRequested += (sender, args) => { args.Handled = true; };
-            view.CoreWebView2.PermissionRequested += (sender, args) => { args.State = CoreWebView2PermissionState.Deny; };
+            view.CoreWebView2.PermissionRequested += (sender, args) => {
+                Uri source;
+                args.State = CoreWebView2PermissionState.Deny;
+                if (args.PermissionKind == CoreWebView2PermissionKind.Microphone &&
+                    args.IsUserInitiated && Uri.TryCreate(args.Uri, UriKind.Absolute, out source) &&
+                    source.Scheme == entry.Scheme && source.Host == entry.Host && source.Port == entry.Port &&
+                    source.AbsolutePath == "/" && source.UserInfo.Length == 0) {
+                    args.SavesInProfile = false;
+                    args.State = CoreWebView2PermissionState.Allow;
+                }
+            };
             view.CoreWebView2.DownloadStarting += (sender, args) => { args.Cancel = true; };
             view.CoreWebView2.NavigationCompleted += (sender, args) => {
                 if (args.IsSuccess) File.WriteAllText(readyFile, "ready");
@@ -300,6 +310,8 @@ internal sealed class EditorWindow : Form
     [STAThread]
     private static int Main(string[] args)
     {
+        if (args.Length == 1 && args[0] == "--dictation")
+            return Dictation.Run();
         if (args.Length == 2 && args[0] == "--read-local-sound")
             return ReadLocalSound(args[1]) ? 0 : 1;
         if (args.Length == 2 && (args[0] == "--open-web" || args[0] == "--reveal"))

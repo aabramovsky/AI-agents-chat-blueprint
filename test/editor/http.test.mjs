@@ -8,6 +8,7 @@ import { tmpdir } from "node:os";
 import { open } from "node:fs/promises";
 import { readRegularFile } from "../../src/editor/sounds.mjs";
 import { startServer, findHost } from "../../src/editor/server.mjs";
+import { createDictation } from "../../src/editor/speech/dictation.mjs";
 import { describedError } from "../../src/editor/layout.mjs";
 import { AttachmentStore } from "../../src/editor/attachments.mjs";
 
@@ -710,6 +711,36 @@ test("HTTP: one SSE replays per-agent cursors, carries deltas and cleans listene
     (await x.api("/api/events?chat=chat-one&after=alien:5")).status,
     400,
   );
+});
+
+test('HTTP: the first state after replay includes a dictation expiry missed during history', { timeout: 10000 }, async t => {
+  let expire;
+  const dictation = createDictation('test', () => 15, {
+    load: () => ({}), start: async () => ({ close() {} }),
+    schedule(fn) { expire = fn; return fn; }, unschedule() {},
+    onIdle: id => x.manager.events.emit('state', { scope: 'dictation', unloaded: true, id }),
+  });
+  const x = await setup(t, { dictation });
+  const previous = await dictation.warm();
+  const replay = Promise.withResolvers(), resume = Promise.withResolvers();
+  x.manager.history = async () => {
+    replay.resolve();
+    await resume.promise;
+    return { events: [] };
+  };
+  const connection = fetch(x.host.origin + '/api/events?chat=chat-one', { headers: { cookie: x.cookie } });
+  await replay.promise;
+  expire();
+  resume.resolve();
+  const reader = (await connection).body.getReader();
+  try {
+    const text = await readUntil(reader, chunk => chunk.includes('event: state'));
+    const snapshot = JSON.parse(text.match(/event: state\ndata: (.+)/)[1]);
+    assert.ok(snapshot.dictationGeneration > previous.generation);
+    const fresh = await dictation.warm();
+    assert.equal(snapshot.dictationGeneration, fresh.generation);
+    assert.notEqual(previous.id, fresh.id);
+  } finally { await reader.cancel(); }
 });
 
 for (const phase of ['first page', 'continuation']) {

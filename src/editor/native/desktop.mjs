@@ -65,6 +65,7 @@ export async function prepareDesktop(home) {
   if (process.platform !== "win32" || process.arch !== "x64")
     throw failure(home, "launcher.desktop.platform");
   const source = join(HERE, "EditorWindow.cs");
+  const dictation = join(HERE, "Dictation.cs");
   const icon = join(HERE, "../ui/icon.ico");
   const libraries = [
     "Microsoft.Web.WebView2.Core.dll",
@@ -73,6 +74,7 @@ export async function prepareDesktop(home) {
   ];
   const hash = createHash("sha256")
     .update(readFileSync(source))
+    .update(readFileSync(dictation))
     .update(readFileSync(icon));
   const expected = JSON.parse(readFileSync(join(HERE, "vendor", "checksums.json"), "utf8"));
   for (const file of libraries) {
@@ -125,6 +127,7 @@ export async function prepareDesktop(home) {
         `/reference:${join(stage, libraries[0])}`,
         `/reference:${join(stage, libraries[1])}`,
         source,
+        dictation,
       ],
       {
         windowsHide: true,

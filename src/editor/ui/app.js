@@ -19,11 +19,13 @@ import { createComposerResize } from "./composer-resize.js";
 import { createHints } from "./hints.js";
 import { createToolRail } from "./tool-rail.js";
 import { createSounds } from "./sounds.js";
+import { createDictation } from "./dictation.js";
 import { t, tNodes, tStored, currentLanguage, setLanguage, loadCatalogs, localizeStatic, formatDateTime, formatCount } from "./i18n.js";
 
 applyTheme(document.documentElement, document.documentElement.dataset.theme);
 const $ = (selector) => document.querySelector(selector);
 const icons = {
+  microphone: '<rect x="9" y="2" width="6" height="13" rx="3"/><path d="M5 10v2a7 7 0 0 0 14 0v-2M12 19v3m-4 0h8"/>',
   hideDetails: '<path d="m3 3 18 18M9.7 5.3Q10.8 5 12 5c6 0 10 7 10 7a21 21 0 0 1-3.2 4M6.1 6.1C3.5 8.1 2 12 2 12s4 7 10 7c1.8 0 3.3-.5 4.7-1.3M9.9 9.9a3 3 0 0 0 4.2 4.2"/>',
   tasks: '<path d="m3 6 2 2 3-4m-5 9 2 2 3-4m3-5h10m-10 7h10M3 20h18"/>',
   compare: '<rect x="3" y="4" width="18" height="16" rx="2"/><path d="M12 4v16M6 9h3m6 0h3M6 13h2m7 0h3"/>',
@@ -163,6 +165,7 @@ const thinkingAgents = new Set();
 const chatRun = createChatRun();
 const sounds = createSounds({ el, button, api: (...args) => api(...args),
   filePaths: files => filePathsInDesktop(files), toast: showToast });
+const dictation = createDictation({ el, button, icon, field, api: (...args) => api(...args), toast: showToast });
 const { render: renderTools, updateButton: updateToolButton } = createToolRail({ rail: $("#tool-rail"), el, icon, hints });
 const sidebar = createSidebar({
   tools: $("#tool-rail"),
@@ -724,7 +727,7 @@ async function api(path, method = "GET", body, options = {}) {
     ...options,
     method,
     headers: { ...(body ? { "Content-Type": "application/json" } : {}), ...options.headers },
-    body: body ? JSON.stringify(body) : undefined,
+    body: ArrayBuffer.isView(body) ? body : body ? JSON.stringify(body) : undefined,
   });
   const data = await r.json().catch(() => ({ error: `HTTP ${r.status}` }));
   if (!r.ok)
@@ -1222,6 +1225,7 @@ function renderMain() {
   const key = current ? draftKey(selectedChat, currentAgent()) : '';
   if (!key || main.dataset.composerKey !== key || !retainComposer(main, next)) main.replaceChildren(...next.childNodes);
   main.dataset.composerKey = key;
+  dictation.mounted(key);
   mountAgentTabs(main, tabPosition, focus);
   hints.prune();
   chatRun.mounted(current, tabPosition?.chat !== selectedChat, focus);
@@ -1780,6 +1784,7 @@ function renderChat(main, c) {
   const marker = (a.taskGate || a.generation) && typeof taskControl === 'function' && taskControl({ el, button, api, toast: showToast, agent: a, chatId: c.id,
     key, input: () => textarea, enabled: canInput, files, refresh });
   async function send() {
+    if (dictation.active()) return showToast(t('ui.dictation.stopFirst'));
     if (!canInput || sending.has(key) || attachmentDrafts.pending(key)) return;
     const raw = textarea.value, attachments = files();
     if (!raw.trim() && !attachments.length) return;
@@ -1831,18 +1836,20 @@ function renderChat(main, c) {
         fileInput, attach,
         el(
           "span",
-          {},
+          { class: "composer-destination" },
           c.removing ? t("ui.remove.blocked") : ["busy", "running"].includes(s.status)
             ? t("ui.composer.steer")
             : sending.has(key) ? t("ui.composer.sending") : canInput
               ? t("ui.composer.onlyThisAgent")
               : c.storageFault ? t("ui.composer.checkStorage") : t("ui.composer.startToContinue"),
         ),
+        dictation.control(key, () => textarea, canInput && connected),
         el(
           "button",
           {
             type: "button",
             class: "send-button",
+            "data-available": canInput && !attachmentDrafts.pending(key),
             "aria-label": t("ui.composer.send"),
             title: t("ui.composer.sendTitle"),
             onclick: send,
@@ -2765,7 +2772,8 @@ function editChatSettings(c) {
     body.append(el('section', { class: 'appearance-section' }, el('h3', {}, t('ui.chatSettings.thisChat')), field(t('ui.chatSettings.name'), name), remove));
   }
   const soundForm = sounds.edit(state.sounds);
-  body.append(common, soundForm.section);
+  const voiceForm = dictation.edit(state.dictationMinutes);
+  body.append(common, voiceForm.section, soundForm.section);
   dialog(t('ui.chat.settings'), c.name, body, async () => {
     clampSize();
     const draft = readDraft();
@@ -2774,6 +2782,8 @@ function editChatSettings(c) {
     if (draft.textColor !== 'auto' && !/^#[0-9a-f]{6}$/i.test(draft.textColor)) throw Object.assign(new Error(t('ui.appearance.textColorFormat')), { field: textHex });
     const updatedSounds = await soundForm.save();
     if (updatedSounds) applySoundSettings(updatedSounds);
+    const savedMinutes = await voiceForm.save();
+    if (savedMinutes !== undefined) state.dictationMinutes = savedMinutes;
     if (!c.control && name.value.trim() !== savedName) {
       try {
         await api(`/api/chats/${c.id}`, 'PATCH', { name: name.value.trim() });
@@ -3723,6 +3733,7 @@ function connectEvents() {
   };
   source.onerror = (e) => {
     if (source !== e.currentTarget || target !== selectedChat) return;
+    dictation.cancel();
     sounds.listen(null);
     thinkingAgents.clear();
     if (connected) {
@@ -3775,11 +3786,17 @@ function connectEvents() {
     let update;
     try { update = JSON.parse(event.data); } catch { /* General state update. */ }
     const { scope, chatId, thinking, soundChannel } = update ?? {};
+    if (update?.dictationGeneration !== undefined) dictation.observeGeneration(update.dictationGeneration);
     if (soundChannel) sounds.listen(soundChannel);
     if (update?.appearance) applyAppearanceSettings(update);
     if (scope === 'appearance') return;
     if (update?.sounds) applySoundSettings(update);
     if (scope === 'sounds') return;
+    if (scope === 'dictation') {
+      if (update.unloaded) dictation.unloaded(update.id);
+      if (update.minutes !== undefined) state.dictationMinutes = update.minutes;
+      return;
+    }
     if (Array.isArray(thinking)) {
       thinkingAgents.clear();
       for (const id of thinking) thinkingAgents.add(id);
@@ -3849,6 +3866,7 @@ async function boot() {
     const windowKey = sessionStorage.getItem('attachment-key');
     setAttachmentKey(windowKey);
     sounds.setWindowKey(windowKey);
+    dictation.setWindowKey(windowKey);
     try {
       const selection = JSON.parse(sessionStorage.getItem("selection"));
       if (selection) {

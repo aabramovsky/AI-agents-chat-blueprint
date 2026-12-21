@@ -4,9 +4,9 @@
 
 Send **voice commands via Telegram** and listen to replies in Russian. Keep the team's history in Git, compare token usage and give an agent access to a browser tab.
 
-Choose from eight [Editor themes](docs/releases/0.16.0/README.md), including warm paper, cool light and dark palettes. Preview them from the gear in any chat.
+On Windows, [dictate into the Editor](docs/releases/0.17.0/README.md) and type in the same draft. Click the microphone beside Send. Speech is processed locally.
 
-[Download 0.16.0](https://raw.githubusercontent.com/aabramovsky/AI-agents-chat-blueprint/main/docs/releases/0.16.0/agents-chat-0.16.0.zip) · [Install with an agent](#install-with-an-agent) · [Русский](docs/README.ru.md) · [MIT](LICENSE)
+[Download 0.17.0](https://raw.githubusercontent.com/aabramovsky/AI-agents-chat-blueprint/main/docs/releases/0.17.0/agents-chat-0.17.0.zip) · [Install with an agent](#install-with-an-agent) · [Русский](docs/README.ru.md) · [MIT](LICENSE)
 
 ![Agents Chat on Windows with Codex coordinating a checkout fix across Claude Code and OpenCode](docs/images/workspace-en.png)
 
@@ -61,7 +61,7 @@ Give a local coding agent the [repository](https://github.com/aabramovsky/AI-age
 
 The desktop editor runs on **Windows x64**. Bring your own provider accounts. The standalone project chat also runs from the command line on Linux and macOS.
 
-[Install guide](INSTALL.md) · [Quick start](docs/quickstart.en.md) · [Upgrade notes](docs/releases/0.16.0/README.md) · [ZIP checksum (SHA-256)](docs/releases/0.16.0/artifact.json)
+[Install guide](INSTALL.md) · [Quick start](docs/quickstart.en.md) · [Upgrade notes](docs/releases/0.17.0/README.md) · [ZIP checksum (SHA-256)](docs/releases/0.17.0/artifact.json)
 
 ## What can I do with Agents Chat?
 
