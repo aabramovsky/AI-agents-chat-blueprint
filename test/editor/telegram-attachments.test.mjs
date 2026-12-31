@@ -15,9 +15,10 @@ import { startFakeTelegram, until, OWNER, STRANGER } from './telegram-fake-api.m
 
 const png = Buffer.from('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVQIHWP4z8DwHwAFgAI/ScLttAAAAABJRU5ErkJggg==', 'base64');
 const group = -1001;
-async function fixture(t) {
+// Most scenarios assert Russian bot replies regardless of the host's locale.
+async function fixture(t, language = 'ru') {
   const root = scratch('tg-files'), home = join(root, 'Editor'), dir = join(root, 'Attachments', 'Telegram');
-  const manager = await openManager({ home, drivers: { fake: fakeDriver({ step: 1 }) }, pollMs: 25 });
+  const manager = await openManager({ home, language, drivers: { fake: fakeDriver({ step: 1 }) }, pollMs: 25 });
   const fake = await startFakeTelegram();
   writeFileSync(join(home, 'config', 'telegram-control.json'), JSON.stringify({ v: 1, provider: 'fake', model: 'small', effort: null }));
   const service = createTelegramService({ home, manager, options: {
@@ -338,15 +339,18 @@ test('a refused partial album frees capacity for another address even behind a b
   assert.equal(readdirSync(f.dir).length, 7);
 });
 
-test('a preflight size failure names the item and never starts an album download', async t => {
-  const f = await fixture(t);
+for (const [language, limit, item, retry] of [
+  ['ru', '20 МиБ', 'Файл №2 «two.mp4»', /отправьте весь альбом/i],
+  ['en', '20 MiB', 'File #2 “two.mp4”', /resend the entire album/i],
+]) test(`a preflight size failure names the item and never starts an album download (${language})`, async t => {
+  const f = await fixture(t, language);
   const { chat,thread } = await f.map();
   for (const [name,size] of [['one.txt',2],['../../two.mp4',COPY_LIMIT+1],['three.pdf',9]])
     f.fake.message({chat,thread,media_group_id:'sizes',document:{file_id:name,file_size:size,file_name:name}});
   f.fake.message({chat,thread,text:'next'});
-  const refusal = await until(()=>f.fake.sent.find(m=>m.text.includes('20 МиБ')), 'size refusal');
-  assert.match(refusal.text,/Файл №2 «two\.mp4»/);
-  assert.match(refusal.text,/отправьте весь альбом/i);
+  const refusal = await until(()=>f.fake.sent.find(m=>m.text.includes(limit)), 'size refusal');
+  assert.ok(refusal.text.includes(item));
+  assert.match(refusal.text,retry);
   assert.ok(!refusal.text.includes('../'));
   assert.ok(!f.fake.calls.some(c=>c.method==='getFile'));
 });
