@@ -50,14 +50,15 @@ async function attachment(view,a,ref,signal) {
     const generation = Object.hasOwn(ref,'memberGeneration') ? ref.memberGeneration : a.generation;
     check(typeof generation === 'string' && generation);
     const store = new AttachmentStore(chat.dir,a.id,{paths:{files:at.attachmentFilesDir,records:at.attachmentRecordsDir},
-      chatId:chat.id,generation,guard:()=>obs.directory(chat.dir)});
+      editorHome:obs.storage.home,chatId:chat.id,generation,guard:()=>obs.directory(chat.dir)});
     obs.file(path.join(at.attachmentRecordsDir,'.key'));
     obs.file(path.join(at.attachmentRecordsDir,ref.id+'.json'));
     const record = store.get(ref.id);
     check(['mode','name','size','mime'].every(k=>record[k]===ref[k]));
     const info = {name:safeName(record.name),size:record.size,mode:record.mode};
     if (record.mode === 'reference') return fileEntry(view,{...info,status:'external'},{});
-    obs.file(record.path);
+    if (record.source === 'telegram') obs.telegramFile(record.path);
+    else obs.file(record.path);
     const observed = {};
     for await (const _ of copyChunks(store,ref,signal,observed)) { /* verified before preview */ }
     const image = record.mode === 'image';

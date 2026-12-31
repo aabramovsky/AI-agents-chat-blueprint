@@ -20,6 +20,7 @@ import { PERMISSIONS, providerEnv, sessionTitle } from './providers/contract.mjs
 import { questionAnswers } from './questions.mjs';
 import { canonicalPermission, permissionOptions, validPermission } from './permissions.mjs';
 import { AttachmentStore } from './attachments.mjs';
+import { attachmentText } from './providers/inputs.mjs';
 import { ChatLink, ChatWorker, SESSION } from './chat-bridge.mjs';
 import { claudeDriver } from './providers/claude.mjs';
 import { codexDriver } from './providers/codex.mjs';
@@ -135,11 +136,11 @@ class Manager {
   get catalog() { return this.storage.catalog; }
   get language() { return normalizeLanguage(this.catalog.settings.language); }
 
-  readTeamBody(chat,{id,sha}) {
+  readTeamBody(chat,{id,sha},signal) {
     const health = this.health(chat.id);
     if (health.fault) throw health.error();
     this.worker ??= new ChatWorker(this.installation);
-    return this.worker.call('teamBody',chat.store,{chatId:chat.id,id,sha});
+    return this.worker.call('teamBody',chat.store,{chatId:chat.id,id,sha},signal);
   }
 
   openLink(chat) {
@@ -539,7 +540,7 @@ class Manager {
     const chat = this.chat(chatId);
     const agent = agentId === null ? null : this.agent(chat, agentId);
     return new AttachmentStore(this.storage.chatDir(chatId), agentId, {
-      paths: this.storage.attachmentDirs(chatId), chatId, generation: agent?.generation ?? null,
+      paths: this.storage.attachmentDirs(chatId), editorHome: this.storage.home, chatId, generation: agent?.generation ?? null,
       guard: () => this.health(chatId).require(), ensureDirectory: (...segments) => this.storage.ensureChatDir(chatId, ...segments),
     });
   }
@@ -1548,7 +1549,9 @@ class Manager {
     this.health(chatId).require();
     if (live.session !== session || live.closing || !['running', 'starting'].includes(this.chatRuntime(chatId).state))
       failKey('not-running', 'errors.session.stoppedBeforeInput');
-    if (attachments.length) attachments = this.attachments(chatId, agentId).resolve(attachments.map(file => file.id));
+    // submitInput just resolved synchronous sends. Only a queue boundary
+    // (including a deferred provider resume) requires a fresh read and hash.
+    if (queuedAt && attachments.length) attachments = this.attachments(chatId, agentId).resolve(attachments.map(file => file.id));
     if (input.resume) {
       if (input.session !== session || live.turn || !session.isIdle()) failKey('conflict', 'errors.tasks.changed');
       live.state = 'busy';
@@ -1677,7 +1680,11 @@ class Manager {
             return true;
           };
         }
-        session.send(sentText, attachments, options);
+        // OpenCode only supports text. Keep the signed receipt and preview
+        // in Editor and give the agent the verified Telegram file path.
+        if (agent.provider === 'opencode' && attachments.length)
+          session.send(attachmentText(sentText, attachments, { images: false }), [], options);
+        else session.send(sentText, attachments, options);
         consume();
       }
     } catch (error) { trace.refused(); if (!live.turn) live.state = 'idle'; throw error; }
@@ -1695,6 +1702,7 @@ class Manager {
 
   enqueue(live, input) {
     input.queuedAt ??= now();
+    input.queueGuard?.enter();
     const index = live.queue.findIndex(other => other.order > input.order);
     live.queue.splice(index < 0 ? live.queue.length : index, 0, input);
     return { inputId: input.inputId, queued: true };
@@ -1726,14 +1734,19 @@ class Manager {
             return;
           }
           try {
-            this.dispatch(chatId, agentId, input);
+            // A previous part of this same group can have failed while we waited.
+            if (!input.queueGuard?.refused()) this.dispatch(chatId, agentId, input);
           } catch (error) {
             if (this.inputHeld(live) || this.health(chatId).fault) return;
+            input.queueGuard?.reject();
             this.taskInputs.release(live, input.ticket, 'refused');
             this.record(chatId, agentId, 'notice', { level: 'error', code: 'input-failed', ...programText('notices.input.failed', { detail: error.message, text: input.text }, { detail: error.i18n }), inputId: input.inputId,
               queuedAt: input.queuedAt, runId: live.runId });
           }
-          if (live.queue[0] === input) live.queue.shift();
+          if (live.queue[0] === input) {
+            live.queue.shift();
+            input.queueGuard?.leave();
+          }
           this.changed(chatId);
         } finally {
           live.draining = false;
@@ -2304,6 +2317,24 @@ class Manager {
     return {queued:true};
   }
 
+  // A long message is read only on an explicit action. Resolve the digest
+  // against this chat's displayed page, never a file name supplied by the UI.
+  async deliveryBody(chatId, sha, signal) {
+    const chat = this.chat(chatId), runtime = this.chatRuntime(chatId);
+    const id = runtime.deliveryExcerpts?.get(sha), revision = chat.teamRevision;
+    const check = () => {
+      signal?.throwIfAborted();
+      if (!id || this.closing || this.closed || this.chat(chatId) !== chat || this.chatRuntime(chatId) !== runtime ||
+          runtime.removing || runtime.membershipTask || chat.teamRevision !== revision || runtime.deliveryExcerpts?.get(sha) !== id)
+        failKey('conflict', 'errors.delivery.changed');
+      this.storage.inspectChat(this.project(chat.projectId), chat);
+    };
+    check();
+    const { body } = await this.readTeamBody(chat, { id, sha }, signal);
+    check();
+    return { body: body.replace(/\n+$/, '') };
+  }
+
   async delivery(chatId, { limit = 100 } = {}) {
     const chat = this.chat(chatId);
     const runtime = this.chatRuntime(chatId);
@@ -2338,7 +2369,9 @@ class Manager {
         for (const {id} of batch.note.batch.offered) byId.set(id,batch);
       pins.set(live,byId);
     }
+    let excerpts;
     for (const message of data.messages) {
+      if (message.bodySha) (excerpts ??= new Map()).set(message.bodySha, message.id);
       for (const recipient of message.recipients) {
         if (recipient.status !== 'pending' && !(pins.size && recipient.status === 'received')) continue;
         const local = data.participants?.find(p=>p.id===recipient.id)?.localAgentId ?? recipient.id;
@@ -2400,8 +2433,13 @@ class Manager {
     // A concurrent window may have retired a pin while this page was loading.
     if (data.messages.length > count) {
       const keep = new Set(pinnedIds());
-      data.messages = data.messages.filter((m,i)=>i>=data.messages.length-count || keep.has(m.id));
+      data.messages = data.messages.filter((m,i) => {
+        if (i >= data.messages.length-count || keep.has(m.id)) return true;
+        if (m.bodySha) excerpts.delete(m.bodySha);
+        return false;
+      });
     }
+    runtime.deliveryExcerpts = excerpts;
     return { chatId, ...data };
   }
 
@@ -2633,25 +2671,29 @@ class Manager {
   }
 
   /** Text from the owner. `whenBusy`: steer (into the current turn), queue (after it), interrupt (stop it, then send). */
-  sendInput(chatId, agentId, spec = {}) {
-    return spec.taskIntent !== undefined ? this.taskInputs.reserve(chatId, agentId, spec) : this.submitInput(chatId, agentId, spec);
+  sendInput(chatId, agentId, spec = {}, queueGuard = null) {
+    // The optional guard is internal to the in-memory queue, outside caller-supplied JSON and the journal.
+    return spec.taskIntent !== undefined ? this.taskInputs.reserve(chatId, agentId, spec)
+      : this.submitInput(chatId, agentId, spec, undefined, queueGuard);
   }
 
-  submitInput(chatId, agentId, { text = '', attachments: ids = [], whenBusy = 'steer', origin = null }, ticket) {
+  submitInput(chatId, agentId, { text = '', attachments: ids = [], whenBusy = 'steer', origin = null }, ticket, queueGuard) {
     if (this.chatRuntime(chatId).removing) failKey('conflict', 'errors.removal.changed');
     this.health(chatId).require();
     const agent = this.agent(this.chat(chatId), agentId);
     const live = this.agentRuntime(chatId, agentId);
     this.liveAgent(chatId, agentId);
     const attachments = this.attachments(chatId, agentId).resolve(ids);
-    if (agent.provider === 'opencode' && attachments.length) failKey('invalid', 'errors.opencode.attachments');
+    if (agent.provider === 'opencode' && attachments.some(file => file.source !== 'telegram'))
+      failKey('invalid', 'errors.opencode.attachments');
     if (typeof text !== 'string' || (!text.trim() && !attachments.length)) failAs('invalid', 'the input text is empty', 'errors.input.empty');
     if (!WHEN_BUSY.includes(whenBusy)) failAs('invalid', `whenBusy must be one of ${WHEN_BUSY.join(', ')}`, 'errors.input.whenBusy', { values: WHEN_BUSY.join(', ') });
     const provenance = origin && typeof origin === 'object' && !Array.isArray(origin)
       ? Object.fromEntries(['source', 'channel', 'place', 'chatId', 'agentId', 'telegramChatId', 'threadId', 'messageId', 'updateId', 'at', 'input', 'speechEngine', 'speechLanguage', 'speechSeconds'].filter(key => origin[key] != null)
         .map(key => [key, String(origin[key]).slice(0, 200)])) : null;
     const input = { inputId: ticket?.inputId ?? newId('in'), order: ticket?.order ?? ++this.taskInputs.order,
-      ticket, source: 'owner', text, attachments, whenBusy, ...(provenance ? { origin: provenance } : {}) };
+      ticket, source: 'owner', text, attachments, whenBusy, ...(provenance ? { origin: provenance } : {}),
+      ...(queueGuard && { queueGuard }) };
     if (ticket && ticket.mode !== 'continue') {
       if (ticket.defer) {
         ticket.status = 'queued';
@@ -2668,13 +2710,14 @@ class Manager {
       this.drainInput(chatId, agentId);
       return result;
     }
-    if (this.inputHeld(live) || live.permissionTask || (live.heldDelivery && live.queue.length)) { input.queuedAt = now(); live.queue.push(input); return { inputId: input.inputId, queued: true }; }
-    if (live.state === 'idle' || (whenBusy === 'steer' && agent.provider !== 'opencode')) {
+    const held = this.inputHeld(live) || live.permissionTask || (live.heldDelivery && live.queue.length);
+    if (!held && (live.state === 'idle' || (whenBusy === 'steer' && agent.provider !== 'opencode'))) {
       this.dispatch(chatId, agentId, input);
       return { inputId: input.inputId, queued: false };
     }
     input.queuedAt = now();
-    if (whenBusy === 'interrupt') { live.queue.unshift(input); this.interrupt(chatId, agentId).catch(() => {}); }
+    input.queueGuard?.enter();
+    if (!held && whenBusy === 'interrupt') { live.queue.unshift(input); this.interrupt(chatId, agentId).catch(() => {}); }
     else live.queue.push(input);
     return { inputId: input.inputId, queued: true };
   }

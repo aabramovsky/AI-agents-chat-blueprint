@@ -959,11 +959,11 @@ test('messages older than the limit are not run; the owner is told, five times a
 test('a voice message is answered, not lost; a service message is ignored', async t => {
   const { fake, bridge, manager, texts, topic } = await mapped(t);
   fake.message({ voice: { file_id: 'v', duration: 3 } });
-  fake.message({ chat: GROUP, thread: topic.coder, photo: [{ file_id: 'p' }], caption: 'смотри' });
+  fake.message({ chat: GROUP, thread: topic.coder, story: { id: 123 } });
   fake.message({ chat: GROUP, thread: topic.coder, forum_topic_edited: { name: 'x' } });
   await until(() => fake.sent.length === 2, 'two notices');
   assert.match(texts(OWNER)[0], /Голосовой ввод ещё не установлен/);
-  assert.match(texts(GROUP)[0], /пока принимается только текст/);
+  assert.match(texts(GROUP)[0], /Такое вложение не поддерживается/);
   assert.equal(manager.inputs.length, 0);
   assert.equal(bridge.status().counters.unsupported, 2);
 });

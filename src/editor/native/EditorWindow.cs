@@ -20,7 +20,7 @@ internal sealed class EditorWindow : Form
     private readonly NotifyIcon tray = new NotifyIcon();
     private readonly ContextMenuStrip trayMenu = new ContextMenuStrip();
     private readonly HashSet<string> clipboardFiles = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
-    private bool folderPickerOpen;
+    private bool pickerOpen;
 
     public EditorWindow(Uri url, string data, string ready, string clipboard)
     {
@@ -92,7 +92,7 @@ internal sealed class EditorWindow : Form
             settings.IsStatusBarEnabled = false;
             settings.AreBrowserAcceleratorKeysEnabled = false;
             settings.IsWebMessageEnabled = true;
-            await view.CoreWebView2.AddScriptToExecuteOnDocumentCreatedAsync("window.__agentsChatReveal = true; window.__agentsChatAttachments = true; window.__agentsChatFolders = true;");
+            await view.CoreWebView2.AddScriptToExecuteOnDocumentCreatedAsync("window.__agentsChatReveal = true; window.__agentsChatAttachments = true; window.__agentsChatFolders = true; window.__agentsChatSave = true;");
             view.CoreWebView2.WebMessageReceived += async (sender, args) => {
                 Uri source;
                 if (!Uri.TryCreate(args.Source, UriKind.Absolute, out source) ||
@@ -101,19 +101,30 @@ internal sealed class EditorWindow : Form
                 string id = null;
                 string responseType = "reveal-result";
                 try {
-                    var request = json.Deserialize<Dictionary<string, string>>(args.WebMessageAsJson);
+                    // A single formatted message can exceed the serializer's default 2 MiB.
+                    var raw = args.WebMessageAsJson;
+                    json.MaxJsonLength = Math.Max(json.MaxJsonLength, raw.Length);
+                    var request = json.Deserialize<Dictionary<string, string>>(raw);
                     if (request == null || !request.ContainsKey("type") ||
                         !request.TryGetValue("id", out id) || id == null || id.Length > 80) return;
-                    if (request["type"] == "pick-folder") {
-                        responseType = "folder-result";
-                        if (folderPickerOpen) throw new NativeError("picker-busy", "native.error.pickerBusy");
-                        string initial;
-                        request.TryGetValue("path", out initial);
-                        folderPickerOpen = true;
+                    if (request["type"] == "pick-folder" || request["type"] == "save-message") {
+                        var save = request["type"] == "save-message";
+                        responseType = save ? "save-result" : "folder-result";
+                        if (pickerOpen) throw new NativeError("picker-busy", "native.error.pickerBusy");
+                        pickerOpen = true;
                         // Leave WebMessageReceived before entering a modal Windows message loop.
                         // Keep it on this UI/STA thread and use the real editor as the owner.
-                        try { BeginInvoke(new Action(() => PickProjectFolder(id, initial))); }
-                        catch { folderPickerOpen = false; throw; }
+                        try {
+                            if (save) {
+                                var format = request["format"];
+                                var content = request["content"];
+                                BeginInvoke(new Action(() => SaveMessage(id, format, content)));
+                            } else {
+                                string initial;
+                                request.TryGetValue("path", out initial);
+                                BeginInvoke(new Action(() => PickProjectFolder(id, initial)));
+                            }
+                        } catch { pickerOpen = false; throw; }
                         return;
                     }
                     if (request["type"] == "clipboard-release" || request["type"] == "clipboard-keep") {
@@ -200,7 +211,75 @@ internal sealed class EditorWindow : Form
         } catch (Exception error) {
             if (!IsDisposed)
                 view.CoreWebView2.PostWebMessageAsJson(json.Serialize(new { type = "folder-result", id, ok = false, error = error.Message, code = NativeError.CodeOf(error) }));
-        } finally { folderPickerOpen = false; }
+        } finally { pickerOpen = false; }
+    }
+
+    private async void SaveMessage(string id, string format, string content)
+    {
+        bool saved = false, ok = false;
+        try {
+            if ((format != "txt" && format != "html") || content == null) return;
+            using (var dialog = new SaveFileDialog()) {
+                dialog.DefaultExt = format;
+                dialog.Filter = format.ToUpperInvariant() + " (*." + format + ")|*." + format;
+                dialog.FileName = "message-" + DateTime.Now.ToString("yyyyMMdd-HHmmss") + "." + format;
+                // Confirm the actual destination below. A file may have appeared
+                // after the dialog checked a previously unused name.
+                dialog.OverwritePrompt = false;
+                dialog.RestoreDirectory = true;
+                // The page supplies content only. The path always comes from the user.
+                if (dialog.ShowDialog(this) == DialogResult.OK) {
+                    var path = dialog.FileName;
+                    if (!String.Equals(Path.GetExtension(path), "." + format, StringComparison.OrdinalIgnoreCase) ||
+                        Path.GetFileName(path).Contains(":")) return;
+                    var target = await Task.Run(() => {
+                        var current = new FileInfo(path);
+                        return current.Exists ? current : null;
+                    });
+                    if (IsDisposed) return;
+                    if (target != null && MessageBox.Show(this, UiTexts.Get("native.message.replace") + "\n\n" + path,
+                        Text, MessageBoxButtons.YesNo, MessageBoxIcon.Warning, MessageBoxDefaultButton.Button2) != DialogResult.Yes) {
+                        ok = true;
+                        return;
+                    }
+                    await Task.Run(() => WriteMessage(path, content, target));
+                    saved = true;
+                }
+                ok = true;
+            }
+        } catch (Exception) {
+            // Report the failure without returning a local path to the page.
+            ok = false;
+        } finally {
+            pickerOpen = false;
+            if (!IsDisposed)
+                view.CoreWebView2.PostWebMessageAsJson(new JavaScriptSerializer().Serialize(new {
+                    type = "save-result", id, ok, saved
+                }));
+        }
+    }
+
+    // Do not truncate an existing document if the write runs out of space.
+    private static void WriteMessage(string path, string content, FileInfo confirmed)
+    {
+        var temporary = Path.Combine(Path.GetDirectoryName(path), Path.GetRandomFileName());
+        var stream = new FileStream(temporary, FileMode.CreateNew, FileAccess.Write, FileShare.None);
+        try {
+            using (stream)
+            using (var writer = new StreamWriter(stream, new System.Text.UTF8Encoding(false)))
+                writer.Write(content);
+            if (confirmed == null) File.Move(temporary, path);
+            else {
+                var current = new FileInfo(path);
+                if (!current.Exists || current.CreationTimeUtc != confirmed.CreationTimeUtc ||
+                    current.LastWriteTimeUtc != confirmed.LastWriteTimeUtc || current.Length != confirmed.Length)
+                    throw new IOException();
+                File.Replace(temporary, path, null);
+            }
+        } catch {
+            File.Delete(temporary);
+            throw;
+        }
     }
 
     public static string InitialProjectFolder(string value)

@@ -68,7 +68,7 @@ const active = () => document.activeElement?.id || document.activeElement?.tagNa
     const oldTranscript = main.querySelector('.transcript');
     const initialMaximum = divider.getAttribute('aria-valuemax');
     out.retained = reconcile('auto', '', false);
-    out.transcriptReplaced = !oldTranscript.isConnected && main.querySelector('.transcript') !== oldTranscript;
+    out.transcriptRetained = oldTranscript.isConnected && main.querySelector('.transcript') === oldTranscript;
     out.sameMaximum = divider.getAttribute('aria-valuemax') === initialMaximum;
     divider.dispatchEvent(new KeyboardEvent('keydown', { key: 'End' }));
     out.maximumFits = main.scrollHeight === main.clientHeight

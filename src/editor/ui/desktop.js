@@ -15,26 +15,36 @@ function nativeError(data, fallbackKey) {
   }
 }
 
-// Send the user action to the foreground native window, not the background host.
-export function pickFolderInDesktop(path = "", { bridge = window.chrome.webview, timeoutMs = 0 } = {}) {
+// Only the foreground native window can ask the user for a destination.
+function picker(request, responseType, { bridge = window.chrome.webview, timeoutMs = 0 } = {}) {
   const id = crypto.randomUUID();
   return new Promise((resolve, reject) => {
     let timer;
     const finish = (error, value) => {
       clearTimeout(timer);
       bridge.removeEventListener("message", receive);
-      error ? reject(new Error(error)) : resolve({ path: value ?? null });
+      error ? reject(Object.assign(new Error(error), { code: value?.code })) : resolve(value);
     };
     const receive = ({ data }) => {
-      if (data?.type === "folder-result" && data.id === id)
-        finish(data.ok ? null : nativeError(data, "ui.desktop.pickFailed"), data.path);
+      if (data?.type === responseType && data.id === id)
+        finish(data.ok ? null : nativeError(data, "ui.desktop.pickFailed"), data);
     };
     // A person may keep the dialog open as long as needed. Tests can bound the wait.
     if (timeoutMs > 0) timer = setTimeout(() => finish(t("ui.desktop.pickTimeout")), timeoutMs);
     bridge.addEventListener("message", receive);
-    try { bridge.postMessage({ type: "pick-folder", id, path }); }
+    try { bridge.postMessage({ ...request, id }); }
     catch (error) { finish(error.message); }
   });
+}
+
+export async function pickFolderInDesktop(path = "", options) {
+  const result = await picker({ type: "pick-folder", path }, "folder-result", options);
+  return { path: result.path ?? null };
+}
+
+export async function saveMessageInDesktop(format, content, options) {
+  const result = await picker({ type: "save-message", format, content }, "save-result", options);
+  return result.saved === true;
 }
 
 export function revealInDesktop(path, { bridge = window.chrome.webview, timeoutMs = 12000 } = {}) {

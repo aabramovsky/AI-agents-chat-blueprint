@@ -43,6 +43,7 @@ const assets = new Map([
   ["/i18n/locales/en.json", ["../../i18n/locales/en.json", "application/json; charset=utf-8"]],
   ["/links.js", ["links.js", "text/javascript; charset=utf-8"]],
   ["/markdown.js", ["markdown.js", "text/javascript; charset=utf-8"]],
+  ["/message-actions.js", ["message-actions.js", "text/javascript; charset=utf-8"]],
   ["/desktop.js", ["desktop.js", "text/javascript; charset=utf-8"]],
   ["/permission-modes.js", ["../permissions.mjs", "text/javascript; charset=utf-8"]],
   ["/attachments.js", ["attachments.js", "text/javascript; charset=utf-8"]],
@@ -89,7 +90,7 @@ function fail(message, code = "invalid", i18n = undefined) {
 }
 /** A failure of the program for a person: canonical Russian message and its catalog descriptor. */
 const failKey = (key, code = "invalid", params = {}) => editorError(code, key, params);
-async function dictationResponse(res, run) {
+async function abortableResponse(res, run) {
   if (res.destroyed) return;
   const controller = new AbortController();
   const cancel = () => controller.abort();
@@ -503,7 +504,7 @@ export async function startServer({
       if (url.pathname === '/api/dictation' && req.method === 'POST') {
         requireWindowKey(req, signingKey);
         const { action, id } = await body(req);
-        if (action === 'start') return await dictationResponse(res, signal => dictation.warm(signal));
+        if (action === 'start') return await abortableResponse(res, signal => dictation.warm(signal));
         if (action === 'finish') dictation.finish(id);
         else if (action === 'unload') {
           await dictation.unload();
@@ -520,7 +521,7 @@ export async function startServer({
           throw failKey('errors.speech.audioUnreadable', 'too-large');
         const chunks = [];
         for await (const chunk of req) chunks.push(chunk);
-        return await dictationResponse(res, signal =>
+        return await abortableResponse(res, signal =>
           dictation.recognize(req.headers['x-dictation-id'], Buffer.concat(chunks), signal));
       }
       if (url.pathname === '/api/settings/sounds' && req.method === 'PATCH') {
@@ -657,6 +658,9 @@ export async function startServer({
           before, scope === 'all', filter === '1', revision));
       }
       const deliveryPath = url.pathname.match(/^\/api\/chats\/([^/]+)\/delivery$/);
+    if (deliveryPath && req.method === "GET" && url.searchParams.has("body"))
+      return await abortableResponse(res, signal =>
+        manager.deliveryBody(decodeURIComponent(deliveryPath[1]), url.searchParams.get("body"), signal));
       if (deliveryPath && req.method === "GET")
         return json(res, 200, await manager.delivery(decodeURIComponent(deliveryPath[1]), { limit: 100 }));
       if (deliveryPath && req.method === "POST")

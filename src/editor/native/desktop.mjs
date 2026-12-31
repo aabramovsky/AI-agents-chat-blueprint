@@ -20,6 +20,7 @@ const HERE = dirname(fileURLToPath(import.meta.url));
 export const NATIVE_KEYS = Object.freeze([
   "native.window.title", "native.window.navigationFailed", "native.window.webview2Missing",
   "native.tray.show", "native.tray.close", "native.folder.description", "native.clipboard.screenshot",
+  "native.message.replace",
   "native.error.pickerBusy", "native.error.tooManyFiles", "native.error.textTooLarge", "native.error.imageUnreadable",
   "native.error.imageTooLarge", "native.error.invalidPath", "native.error.notFound", "native.error.foreground",
 ]);

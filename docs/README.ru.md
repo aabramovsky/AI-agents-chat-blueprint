@@ -4,9 +4,9 @@
 
 Управляйте командой **голосом через Telegram** и слушайте ответы на русском. Сохраняйте историю в Git, сравнивайте расход токенов и открывайте агенту доступ к вкладке браузера.
 
-В Windows можно [диктовать текст в Editor](releases/0.17.1/README.md) и отправлять несколько сообщений подряд, оставляя микрофон включённым. Отправляется видимый текст. Язык можно выбрать в разделе **Среда и модели → Распознавание речи**.
+[Отправляйте файлы и альбомы из Telegram](releases/0.18.0/README.md) прямо агенту. В Editor можно скопировать сообщение с таблицами и ссылками или сохранить в TXT и HTML.
 
-[Скачать 0.17.1](https://raw.githubusercontent.com/aabramovsky/AI-agents-chat-blueprint/main/docs/releases/0.17.1/agents-chat-0.17.1.zip) · [Установка с агентом](#установка-с-агентом) · [English](../README.md) · [MIT](../LICENSE)
+[Скачать 0.18.0](https://raw.githubusercontent.com/aabramovsky/AI-agents-chat-blueprint/main/docs/releases/0.18.0/agents-chat-0.18.0.zip) · [Установка с агентом](#установка-с-агентом) · [English](../README.md) · [MIT](../LICENSE)
 
 ![Codex координирует работу Claude Code и OpenCode над оплатой заказа в Agents Chat](images/workspace-ru.png)
 
@@ -63,7 +63,7 @@
 
 Дальше отвечайте на вопросы агента. Редактор работает на **Windows x64** с вашими учётными записями провайдеров. Отдельный чат через командную строку доступен также на Linux и macOS.
 
-[Установка](../INSTALL.md) · [Быстрый старт](quickstart.ru.md) · [Обновление](releases/0.17.1/README.md) · [Контрольная сумма ZIP](releases/0.17.1/artifact.json)
+[Установка](../INSTALL.md) · [Быстрый старт](quickstart.ru.md) · [Обновление](releases/0.18.0/README.md) · [Контрольная сумма ZIP](releases/0.18.0/artifact.json)
 
 ## Что можно делать с Agents Chat?
 

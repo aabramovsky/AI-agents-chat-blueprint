@@ -7,6 +7,7 @@ import { join } from 'node:path';
 import { scratch, cleanup } from '../core/helpers.mjs';
 import { prepareDesktop } from '../../src/editor/native/desktop.mjs';
 import { i18nSupport, editorStyles } from './fixtures/ui-i18n.mjs';
+import { checkMessageActions } from './fixtures/message-actions.mjs';
 
 test('language switch: English window without Russian labels; draft, attachments, selection, scroll and open forms survive', {
   skip: process.platform !== 'win32' || process.arch !== 'x64', timeout: 90000,
@@ -21,7 +22,7 @@ test('language switch: English window without Russian labels; draft, attachments
     + moduleSource('ui/turn-view.js', 'showTurn,turnSections,metrics')
     + moduleSource('ui/turn-selection.js', 'turnSelection,details')
     + moduleSource('ui/tasks.js', 'showTasks,tasksChanged,watchTasks')
-    + moduleSource('permissions.mjs', 'canonicalPermission,permissionOptions') + moduleSource('ui/links.js', 'parseLinks');
+    + moduleSource('permissions.mjs', 'canonicalPermission,permissionOptions') + moduleSource('ui/links.js', 'parseLinks,classifyLink');
   const app = read('src/editor/ui/app.js').replace(/^import .*;\r?\n/gm, '').replace(/boot\(\);\s*$/, '');
   const checks = `
 (async()=>{
@@ -97,21 +98,55 @@ test('language switch: English window without Russian labels; draft, attachments
  finishLogin();
  check((await retrying).attachmentKey==='ready','retry keeps the successful exchange');
  boot=originalBoot;
- const requests=[],saved=[];let failLanguage=false,delivery=null;
+ const requests=[],saved=[];let failLanguage=false,delivery=null,readOriginal;
  const teamPaths=['/api/chats','/api/chats/c2','/api/chats/c2/agents','/api/chats/cc'];
  api=async(path,method,body)=>{requests.push({path,method,body});
   if(path.endsWith('/question')){delete currentAgent().questions;return {ok:true};}
   if(path==='/api/settings/language'){await sleep(30);if(failLanguage)throw new Error('disk is read-only');state.language=body.language;return {language:state.language};}
   if(path==='/api/command'&&body.operation==='machine.status')return JSON.parse(JSON.stringify(machineStatus));
   if(path==='/api/chats/cc/delivery'&&method==='GET'&&delivery)return JSON.parse(JSON.stringify(delivery));
+  if(path==='/api/chats/cc/delivery?body=sample'&&method==='GET')return readOriginal();
   // A saved team form; the answer names an existing chat for the window to select.
   if(teamPaths.includes(path)&&(method==='POST'||method==='PATCH')){saved.push(JSON.parse(JSON.stringify({path,method,body})));return {chat:{id:path.split('/')[3]||'c2'}};}
   throw new Error('unexpected '+path);};
+ const connectTestStream=connectEvents;
  refresh=async()=>{renderSidebar();renderMain();}; connectEvents=()=>{};
  remember=()=>{}; // about:blank has no session storage for the selection a saved form remembers
  selectedProject='p1';selectedChat='c1';selectedAgent='lead';connected=true;localizeChrome();renderSidebar();renderMain();
  check(switchButton('ru').getAttribute('aria-pressed')==='true'&&switchButton('en').getAttribute('aria-pressed')==='false','Russian is marked as the current language');
  check(switchButton('ru').closest('.sidebar-bottom'),'the switch is at the bottom of the sidebar');
+ await (${checkMessageActions})(check, member);
+ {
+   const realSource=window.EventSource,previous=events,team=chat().agents;
+   window.EventSource=class extends EventTarget {close(){}};
+   try{
+     events=[];
+     team.push({...member,id:'other',name:'Other',coordinator:false});
+     member.error='sample error';
+     member.approvals=[{id:'sample',title:'Approval',description:'Synthetic'}];
+     renderMain();
+     connectTestStream();
+     const delta=(agentId,seq,text)=>source.dispatchEvent(new MessageEvent('agent',{data:JSON.stringify({
+       chatId:'c1',agentId,seq,type:'text',data:{itemId:'answer',delta:text}
+     })}));
+     const copy=document.querySelector('#transcript .message.error .message-actions button');
+     const allow=document.querySelector('#transcript .approval-actions button');
+     delta('other',1,'A');
+     await sleep(130);
+     check(copy.isConnected&&allow.isConnected,'another agent streaming leaves error and approval buttons mounted');
+     document.querySelectorAll('.agent-tab')[1].click();
+     const reply=()=>document.querySelector('#transcript .assistant .message-text')?.textContent;
+     check(reply()==='A'&&!copy.isConnected,'switching to the other tab shows its buffered reply and discards old actions');
+     delta('other',2,'B');
+     await sleep(130);
+     check(reply()==='AB','streaming the selected reply still refreshes the transcript');
+   }finally{
+     window.EventSource=realSource;source=null;streamChat=null;
+     events=previous;selectedAgent=member.id;team.pop();
+     delete member.error;delete member.approvals;
+     renderMain();
+   }
+ }
  {
  const interactive={id:'sample',fields:[
   {header:'One',prompt:'Color?',options:[{label:'Blue',description:'Ocean'},{label:'Red'}],other:true},
@@ -156,6 +191,7 @@ test('language switch: English window without Russian labels; draft, attachments
  await settle();
  check(requests.filter(r=>r.path==='/api/settings/language').length===1&&requests[0].method==='PATCH'&&requests[0].body.language==='en','one PATCH with the chosen language');
  check(document.documentElement.lang==='en'&&document.title===t('ui.app.title')&&!russian.test(document.title),'page language and title follow the saved setting');
+ check(document.querySelector('.message-actions button').title==='Copy as text','message actions follow the language switch');
  check(collapse.title==='Collapse all'&&expand.title==='Expand all'&&!visibleChats().length,'language redraw keeps collapsed groups and translates actions');
  ownerRow().dispatchEvent(new KeyboardEvent('keydown',{key:'ArrowRight'}));
  check(visibleChats().length===3,'right arrow expands one project');
@@ -312,8 +348,26 @@ test('language switch: English window without Russian labels; draft, attachments
  const deliveryNames=async count=>{for(let n=0;n<300&&(box()?.querySelectorAll('.delivery-message').length??0)<count;n++)await sleep(10);
   return {from:[...box().querySelectorAll('.delivery-message-heading strong')].map(n=>n.textContent),to:[...box().querySelectorAll('.delivery-recipient')].map(n=>n.textContent.split(' · ')[0])};};
  delivery={participants:[{id:'controller',name:'Управляющий агент'},{id:'guest-1',name:'Внешний гость'}],total:1,
-  messages:[{id:'m1',from:'controller',type:'status',at:'2026-12-05T08:00:00Z',thread:'t1',text:'Ready.',recipients:[{id:'guest-1',status:'received',reason:'read'}]}]};
+  messages:[{id:'m1',from:'controller',type:'status',at:'2026-12-05T08:00:00Z',thread:'t1',text:'Ready.',truncated:true,bodySha:'sample',recipients:[{id:'guest-1',status:'received',reason:'read'}]}]};
  showController();openDelivery(cc);let names=await deliveryNames(1);
+ check(box().querySelectorAll('.delivery-message .message-actions button').length===4,'four actions on an agent-to-agent message');
+ {
+   let reads=0,finish; const files=[];
+   readOriginal=()=>{reads++;return new Promise(resolve=>{finish=resolve;});};
+   window.__agentsChatSave=true;
+   window.saveMessageInDesktop=async(format,data)=>{files.push({format,data});return true;};
+   try{
+     const bar=box().querySelector('.delivery-message .message-actions');
+     bar.children[2].click();bar.children[3].click();
+     check(reads===1,'both file actions share one original while it loads');
+     finish({body:'Ready. **Full**'});
+     await sleep(10);
+     check(files.length===2&&files[0].data==='Ready. Full'&&files[1].data.includes('<strong>Full</strong>'),'both actions use the full message');
+     bar.children[2].click();
+     check(reads===2,'a later request validates the original again');
+     finish({body:'Ready. **Full**'});await sleep(10);
+   }finally{delete window.__agentsChatSave;delete window.saveMessageInDesktop;}
+ }
  check(same(names,{from:['Control agent'],to:['Внешний гость']}),'the delivery window names the control agent in English and keeps a guest name: '+ascii(names));
  delivery.messages.unshift({id:'m2',from:'guest-1',type:'answer',at:'2026-12-05T08:05:00Z',thread:'t1',text:'Ok.',recipients:[{id:'controller',status:'pending',reason:'due'}]});delivery.total=2;
  box().querySelector('.dialog-footer button').click();names=await deliveryNames(2);
@@ -343,7 +397,8 @@ test('language switch: English window without Russian labels; draft, attachments
  editChat(null,'p1',{...state.chats[0],agents:[{...member,defaultName:true}]});check(nameField().value==='Координатор','a copied team shows the stored name');
  sent=await save();check(sent.method==='POST'&&sent.path==='/api/chats'&&sent.body.agents[0].defaultName===undefined,'a copy carries no mark');
  const savedBefore=saved.length;await changeLanguage('ru');await changeLanguage('en');check(saved.length===savedBefore,'a language switch saves no team');
- check(requests.every(r=>r.path==='/api/settings/language'||r.path==='/api/command'||teamPaths.includes(r.path)||r.path==='/api/chats/cc/delivery'&&r.method==='GET'),'the window sent only the language, the machine status, the saved forms and delivery reads');
+ check(requests.every(r=>r.path==='/api/settings/language'||r.path==='/api/command'||teamPaths.includes(r.path)||
+   (r.path==='/api/chats/cc/delivery'||r.path==='/api/chats/cc/delivery?body=sample')&&r.method==='GET'),'the window sent only the language, the machine status, the saved forms and delivery reads');
  const previousApi=api, resumes=[];
  api=async(path,method,body)=>{
   if(path==='/api/chats/cc/delivery'&&method==='POST'){

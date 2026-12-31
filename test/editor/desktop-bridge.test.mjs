@@ -1,6 +1,6 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import { revealInDesktop, readClipboardInDesktop, filePathsInDesktop, pickFolderInDesktop } from "../../src/editor/ui/desktop.js";
+import { revealInDesktop, readClipboardInDesktop, filePathsInDesktop, pickFolderInDesktop, saveMessageInDesktop } from "../../src/editor/ui/desktop.js";
 import { useCatalogs, setLanguage } from "../../src/editor/ui/i18n.js";
 import { catalogs } from "../../src/i18n/node.mjs";
 
@@ -18,6 +18,26 @@ function bridge() {
     reply: data => { for (const listener of listeners) listener({ data }); },
   };
 }
+
+test('save a message: content without a destination, correlated success, cancel and failure', async () => {
+  const b = bridge();
+  const first = saveMessageInDesktop('html', '<strong>Пример</strong>', { bridge: b });
+  const { id } = b.sent[0];
+  assert.deepEqual(b.sent[0], { type: 'save-message', id, format: 'html', content: '<strong>Пример</strong>' });
+  b.reply({ type: 'folder-result', id, ok: true });
+  b.reply({ type: 'save-result', id: 'unrelated', ok: true, saved: false });
+  assert.equal(b.listeners.size, 1);
+  b.reply({ type: 'save-result', id, ok: true, saved: true });
+  assert.equal(await first, true);
+  const second = saveMessageInDesktop('txt', 'Ж', { bridge: b });
+  b.reply({ type: 'save-result', id: b.sent[1].id, ok: true, saved: false });
+  assert.equal(await second, false);
+  const failed = saveMessageInDesktop('txt', 'Ж', { bridge: b });
+  b.reply({ type: 'save-result', id: b.sent[2].id, ok: false, code: 'picker-busy' });
+  await assert.rejects(failed, { code: 'picker-busy' });
+  assert.equal(b.listeners.size, 0);
+  assert.equal(b.sent.length, 3);
+});
 
 test('desktop folder picker: selected path and cancellation resolve only their own request', async () => {
   const b = bridge();

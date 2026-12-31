@@ -28,6 +28,7 @@ async function fixture(t, mode) {
         async close() {}, stopInput() {}, canSendInline: () => true,
         send(text, files, { messageId, trace }) {
           state.owner = text;
+          state.files = files;
           if (state.mode === 'owner-unknown') {
             assert.match(messageId, /^msg_/);
             state.posts.push(messageId);
@@ -87,6 +88,19 @@ async function fixture(t, mode) {
   };
   return { state, check, post, mark, live, restart, manager, id, index: () => manager.storage.journal(id, 'a').dialogue };
 }
+
+test('OpenCode receives a verified Telegram path as text, without enabling native uploads', async t => {
+  const { manager, id, state } = await fixture(t);
+  const store = manager.attachments(id, 'a');
+  const data = { name: 'report.csv', bytes: Buffer.from('line') };
+  const plain = await store.add(data);
+  assert.throws(() => manager.sendInput(id, 'a', { text: 'read', attachments: [plain.id] }), {code:'invalid'});
+  const file = await store.addTelegram({ ...data, date: new Date() });
+  manager.sendInput(id, 'a', { text: '[Telegram · document]', attachments: [file.id], origin: { source:'telegram' } });
+  assert.deepEqual(state.files, []);
+  assert.ok(state.owner.includes(JSON.stringify(file.path)));
+  assert.match(state.owner,/Telegram · document/);
+});
 
 test('Stop failure retains the exact OpenCode session, fences input and lets the owner retry', async t => {
   const { manager, id, state, live } = await fixture(t);

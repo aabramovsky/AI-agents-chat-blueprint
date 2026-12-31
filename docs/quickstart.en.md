@@ -77,6 +77,18 @@ chats from your phone.
 5. Voice recognition and Russian spoken answers are separate optional
    downloads and settings. Try a short voice note in the paired chat.
 
+Send attachments to the paired bot or a participant's topic. Each file (up to
+20 MiB) is saved once in `Attachments/Telegram` next to `Editor`. The agent
+receives the Telegram source, caption, name and local path. Files stay there
+until you remove them. Microphone voice notes still go through transcription.
+The bot sends an album as one message with ordered attachments and captions.
+It waits up to one second for the next item. After successful delivery, late
+items can start a new message.
+Use `/stop` to cancel pending transfers. If a download fails, the bot reports
+the failure and skips the incomplete album. The bot ignores late items from
+the last 1,024 rejected or cancelled albums until the bot connection restarts.
+To retry, send the entire album again.
+
 Bot messages are stored by Telegram without end-to-end encryption.
 [Detailed setup and voice options](editor.md#telegram-управление-и-выбранные-чаты)
 

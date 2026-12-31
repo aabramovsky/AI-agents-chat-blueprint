@@ -3,6 +3,7 @@ import { copyFileSync, existsSync, mkdirSync, readFileSync, writeFileSync } from
 import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { hostname } from 'node:os';
+import { sendTelegramInput } from './attachments.mjs';
 import { createTelegramBridge } from './bridge.mjs';
 import { onlyForwarding } from './store.mjs';
 import { provisionTelegramGroup } from './provisioner.mjs';
@@ -50,7 +51,7 @@ export function createTelegramService({ home, manager, bridgeFactory = createTel
     catch { settingsError = programText('errors.telegram.settingsDamaged'); }
   }
   let controlTask = null, sourceStopTask = null, modelTask = null, sourceRevision = 0;
-  let controlIssue = null, controlConnected = false, closing = false;
+  let controlIssue = null, controlConnected = false, closing = false, recoveringChat = null;
   const save = () => writeJsonFile(settingsFile, settings);
   const speech = createSpeechRecognizer({ home });
   const personal = createPersonalConnector({ home, settings, save, client: connectorClient, bridge: () => bridge, changed: () => { refreshInstructions(); manager.changed(); } });
@@ -78,6 +79,7 @@ export function createTelegramService({ home, manager, bridgeFactory = createTel
   }
   const bridge = bridgeFactory({
     home, manager, options, transcriber: speech, peerHandler: machines.peerHandler,
+    isControlRecovery: chatId => recoveringChat === chatId,
     onStatus: status => {
       const connected = Boolean(status.enabled && status.control?.telegramBound);
       const newlyConnected = connected && !controlConnected;
@@ -94,19 +96,28 @@ export function createTelegramService({ home, manager, bridgeFactory = createTel
         const controller = manager.snapshot().chats.find(chat => chat.id === settings.chatId)
           ?.agents.find(agent => agent.id === settings.agentId);
         const stopping = !modelTask || controller?.modelSettings?.blocking ? stopExisting() : null;
-        sourceStopTask = (async () => {
+        const task = sourceStopTask = (async () => {
           await Promise.allSettled([stopping, ...pending]);
           await stopExisting();
         })().catch(error => { controlIssue = textOf(error); manager.changed(); });
+        void task.finally(() => { if (sourceStopTask === task) sourceStopTask = null; });
       }
       manager.changed();
     },
-    onControl: async (text, origin, { isCurrent = () => true } = {}) => {
-      const current = () => isCurrent() && bridge.status().enabled && bridge.status().control?.telegramBound;
+    onControl: async (text, origin, { isCurrent = () => true, file, control: bound } = {}) => {
+      const current = () => {
+        if (closing || !isCurrent()) return false;
+        if (bound) return controlConnected;
+        const status = bridge.status();
+        return status.enabled && status.control?.telegramBound;
+      };
       if (!current()) return;
-      const control = await ensureControl(true, current);
+      const control = liveControl(bound) ?? await ensureControl(true, current);
       if (!current()) return;
-      return manager.sendInput(control.chatId, control.agentId, { text, origin, whenBusy: 'queue' });
+      // Wait for controller startup under the handler deadline. Each file
+      // download then runs under its own Bot API deadline and cancellation.
+      const send = () => sendTelegramInput(manager, control, { text, origin, whenBusy: 'queue' }, file, current);
+      return file ? { sendFiles: send } : send();
     },
     onCommand: directCommand,
     provisionGroup: request => personal.active() ? personal.provision(request) : provision({ ...request, connectorRoot: settings.connectorRoot, account: settings.account, scratchDir: paths.cacheDir }),
@@ -170,6 +181,20 @@ export function createTelegramService({ home, manager, bridgeFactory = createTel
   }
   // i18n-exempt-end
 
+  // An album can contain ten consecutive inputs. A controller already started
+  // and bound by this service needs neither provisioning nor new instructions.
+  function liveControl(bound) {
+    if (!bound?.chatId || bound.chatId !== settings.chatId || bound.agentId !== settings.agentId ||
+        settingsError || controlIssue || controlTask || modelTask || sourceStopTask) return null;
+    const runtime = manager.runtime?.get(bound.chatId);
+    if (runtime?.state !== 'running' || runtime.removing || runtime.unsettled || runtime.membershipTask) return null;
+    const live = runtime.agents.get(bound.agentId);
+    if (!live?.session || live.closing || !['idle', 'busy', 'waiting-approval'].includes(live.state)) return null;
+    const chat = manager.chat(bound.chatId);
+    return chat.control?.source === 'telegram' && chat.control.agentId === bound.agentId &&
+      chat.projectId === settings.projectId && chat.agents.length === 1 ? bound : null;
+  }
+
   async function ensureControl(start = false, isCurrent = () => true) {
     if (settingsError) failWith(settingsError);
     await sourceStopTask;
@@ -187,8 +212,6 @@ export function createTelegramService({ home, manager, bridgeFactory = createTel
           prompt: 'Ты управляющий агент программы Agents Chat. Прочитай AGENTS.md в рабочей папке. Выполняй поручения владельца прикладными командами control-cli. Новые чаты не публикуй в Telegram без отдельного запроса. Сейчас подготовься и кратко сообщи о готовности.',
           // i18n-exempt-end
         } });
-      mkdirSync(cwd, { recursive: true });
-      writeFileSync(join(cwd, 'AGENTS.md'), instructions(cwd) + '\n', 'utf8');
       const controller = chat.agents.find(a => a.id === agentId);
       const replaced = settings.chatId && settings.chatId !== chat.id;
       Object.assign(settings, { projectId: chat.projectId, chatId: chat.id, agentId, provider: controller.provider, model: controller.model, effort: controller.effort });
@@ -206,8 +229,13 @@ export function createTelegramService({ home, manager, bridgeFactory = createTel
   async function startControl(binding, isCurrent = () => true) {
     try {
       const before = manager.viewChat(manager.chat(binding.chatId));
-      if (before.state === 'running' && ['failed', 'stopped'].includes(before.agents.find(a => a.id === binding.agentId)?.state))
-        await manager.stopChat(binding.chatId); // One resume attempt for this new owner input, never a retry loop.
+      if (before.state === 'running' && ['failed', 'stopped'].includes(before.agents.find(a => a.id === binding.agentId)?.state)) {
+        // The input requesting a resume must survive the internal stop.
+        // Explicit /stop, disconnect and unbinding still cancel it at the bridge.
+        recoveringChat = binding.chatId;
+        try { await manager.stopChat(binding.chatId); }
+        finally { recoveringChat = null; }
+      }
       if (!isCurrent()) return;
       const chat = await manager.startChat(binding.chatId);
       const agent = chat.agents.find(a => a.id === binding.agentId);

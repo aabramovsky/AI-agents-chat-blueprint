@@ -319,6 +319,7 @@ test("HTTP: links require local authentication, resolve against the chat, and re
   assert.equal(opened.length, 2);
   assert.equal((await x.request("/links.js")).status, 200);
   assert.equal((await x.request("/markdown.js")).status, 200);
+  assert.equal((await x.request("/message-actions.js")).status, 200);
 });
 
 test('HTTP: question answers use the authenticated participant endpoint, separate from approvals',async t=>{
@@ -498,6 +499,28 @@ test("HTTP: local sounds require a window key, supported format and bounded regu
     writeFileSync(path, bad);
     assert.equal((await x.api(audio, 'POST', { path })).status, 400);
   }
+});
+
+test("HTTP: closing a delivery body request signals only its own pending read", { timeout: 10000 }, async t => {
+  const x = await setup(t);
+  const ready = Promise.withResolvers(), done = Promise.withResolvers();
+  x.manager.deliveryBody = async (id, sha, signal) => {
+    if (sha === "second") return { body: id };
+    signal.addEventListener("abort", () => done.resolve(), { once: true });
+    ready.resolve();
+    await done.promise;
+    signal.throwIfAborted();
+  };
+  const stop = new AbortController();
+  const path = "/api/chats/chat-one/delivery?body=";
+  const first = fetch(x.host.origin + path + "first", { signal: stop.signal, headers: { cookie: x.cookie } });
+  try {
+    await ready.promise;
+    stop.abort();
+    await assert.rejects(first, { name: "AbortError" });
+    await done.promise;
+    assert.deepEqual(await (await x.api(path + "second")).json(), { body: "chat-one" });
+  } finally { done.resolve(); }
 });
 
 test("HTTP: closing a sound response cancels just its own reader", { timeout: 10000 }, async t => {
@@ -870,4 +893,7 @@ test("HTTP: bounded delivery view and explicit retry both require authentication
   assert.equal(response.status, 202);
   assert.deepEqual(await response.json(), { checking: true });
   assert.deepEqual(x.manager.calls.slice(1), [["retryDelivery", "chat-one", retry]]);
+  x.manager.deliveryBody = async (id, sha) => ({ body: id + "/" + sha });
+  assert.equal((await x.request("/api/chats/chat-one/delivery?body=digest")).status, 401);
+  assert.deepEqual(await (await x.api("/api/chats/chat-one/delivery?body=digest")).json(), { body: "chat-one/digest" });
 });

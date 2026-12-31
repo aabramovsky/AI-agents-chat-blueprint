@@ -55,6 +55,15 @@ export class Observation {
     check(s?.isFile() && s.nlink === 1n);
     return s;
   }
+  // Only a verified attachment receipt can cross the Editor directory boundary.
+  telegramFile(file) {
+    const parent = path.join(path.dirname(this.root),'Attachments');
+    const dir = path.join(parent,'Telegram');
+    check(path.dirname(file) === dir);
+    for (const folder of [parent,dir]) check(this.observe(folder,stat(folder))?.isDirectory());
+    const s = this.observe(file,stat(file));
+    check(s?.isFile() && s.nlink === 1n);
+  }
   bytes(file, optional = false, max = 32*1024**2) {
     const s = this.file(file,optional);
     if (!s) return null;

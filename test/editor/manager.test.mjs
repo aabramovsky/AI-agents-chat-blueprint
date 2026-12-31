@@ -882,6 +882,12 @@ test('the conversation panel: every message with its recipients, what reached th
   assert.deepEqual(view.messages[0].recipients.map(r => [r.id, r.status, r.reason]), [['worker', 'received', 'read'], ['tester', 'skipped', 'superseded']]);
   assert.deepEqual(view.messages[1].recipients.map(r => [r.id, r.status, r.reason]), [['worker', 'pending', 'stopped'], ['tester', 'pending', 'stopped']]);
   assert.deepEqual([view.messages[1].text.length, view.messages[1].truncated], [6000, true]);
+  const { bodySha } = view.messages[1];
+  assert.match(bodySha, /^[0-9a-f]{64}$/);
+  assert.equal(view.messages[0].bodySha, undefined);
+  assert.deepEqual(await s.manager.deliveryBody(chat.id, bodySha), { body: 'Вопрос в окончательном виде. ' + 'я'.repeat(7000) });
+  await assert.rejects(s.manager.deliveryBody(chat.id, 'unlisted'), error => error.code === 'conflict');
+  assert.equal(openChat(chat.store).state.participant('tester').read[view.messages[1].id], undefined, 'export does not acknowledge a message');
   assert.equal(openChat(chat.store).state.participant('tester').read[first.id], undefined, 'looking at the panel marks nothing as read');
   await assert.rejects(s.manager.delivery('c-none'), error => error.code === 'not-found');
 });

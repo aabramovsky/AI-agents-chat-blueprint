@@ -48,8 +48,11 @@ import { VOICE_LIMITS } from '../speech/recognizer.mjs';
 import { createReplySpeech } from '../speech/replies.mjs';
 import { telegramQuestions } from './questions.mjs';
 import { createVoiceReplies } from './voice-replies.mjs';
+import { ATTACHMENT_LIMIT, COPY_LIMIT, safeName } from '../attachments.mjs';
+import { incomingAttachment, attachmentInput, sendTelegramInput } from './attachments.mjs';
 
-const UNSUPPORTED = ['voice', 'audio', 'photo', 'document', 'video', 'video_note', 'sticker', 'animation', 'location', 'contact', 'poll'];
+const UNSUPPORTED = ['story', 'paid_media', 'widget', 'checklist', 'game', 'dice'];
+const REFUSED_ALBUM_LIMIT = 1024;
 const COMMAND = /^\/([A-Za-z0-9_]{1,32})(?:@([A-Za-z0-9_]+))?(?:\s+([\s\S]*))?$/;
 const cut = (text, max) => { const s = String(text ?? ''); return s.length > max ? `${s.slice(0, max - 1)}…` : s; };
 const sleep = (ms, signal) => new Promise(resolve => {
@@ -59,7 +62,8 @@ const sleep = (ms, signal) => new Promise(resolve => {
   signal.addEventListener('abort', done, { once: true });
 });
 
-export function createTelegramBridge({ home, manager, onCommand = null, onControl = null, transcriber = null, provisionGroup = null, onStatus = () => {}, peerHandler = null, options = {} } = {}) {
+export function createTelegramBridge({ home, manager, onCommand = null, onControl = null, transcriber = null, provisionGroup = null,
+  onStatus = () => {}, isControlRecovery = () => false, peerHandler = null, options = {} } = {}) {
   if (!manager?.events || typeof manager.snapshot !== 'function' || typeof manager.sendInput !== 'function') throw new Error('the bridge needs a manager');
   const files = {
     config: options.configFile ?? path.join(home, 'config', 'telegram.json'),
@@ -95,7 +99,11 @@ export function createTelegramBridge({ home, manager, onCommand = null, onContro
   const counters = { received: 0, accepted: 0, ignored: 0, stale: 0, unsupported: 0, transcribed: 0, peer: 0 };
   let peerOn = null;                   // bot-to-bot: null not started, true enabled, false refused by Telegram or the handler
   let peerBot = null;                  // this bot after getMe of the running connection; refreshPeer needs it
-  const voices = new Set();          // only live recordings, including those waiting behind text
+  const mediaJobs = new Set();          // active and queued voice and file messages
+  const albums = new Map();            // at most one open album per input chain
+  const refusedAlbums = new Set();     // recent identities only, scoped to this bot connection
+  let queuedAlbums = new Map();        // shared outcome while parts wait in Manager
+  const chainKey = place => place.kind === 'control' ? 'control' : `${place.chatId}/${place.agentId}`;
   const chains = new Map();            // place key → the promise its free text waits behind
   const inflight = new Set();          // handlers that have not finished
   const mapping = new Map();           // chatId → mapChat in progress
@@ -217,7 +225,9 @@ export function createTelegramBridge({ home, manager, onCommand = null, onContro
 
   async function halt() {
     generation += 1;
-    cancelVoices(() => true);
+    cancelMedia(() => true);
+    refusedAlbums.clear();
+    queuedAlbums = new Map();
     manager.events.off('question', questions.open);
     manager.events.off('question-closed', questions.close);
     questionsReady = false;
@@ -365,6 +375,9 @@ export function createTelegramBridge({ home, manager, onCommand = null, onContro
     if (!message || !message.from || message.from.is_bot || message.sender_chat || message.from.id !== config.ownerId) { counters.ignored += 1; return; }
     const place = locate(message, state);
     if (!place) { counters.ignored += 1; return; }
+    // A late part must not even close a newer album being collected in this topic.
+    const albumId = message.media_group_id && JSON.stringify([place.telegramChatId, place.threadId, message.media_group_id]);
+    if (albumId && (refusedAlbums.has(albumId) || queuedAlbums.get(albumId)?.refused)) { counters.ignored++; return; }
     // What goes into the journal says where a message came from, not who the owner is: only the owner is
     // let in, so the sender's id and the id of the private dialog (the same number) are left out.
     const origin = {
@@ -387,19 +400,21 @@ export function createTelegramBridge({ home, manager, onCommand = null, onContro
       const rejection = await formReply;
       if (rejection) say(place, rejection, answer);
     });
-    if (message.voice) {
+    const file = !message.voice && !message.text && incomingAttachment(message);
+    const album = albums.get(chainKey(place));
+    if (album && (!file || album.id !== albumId || !album.current())) album.flush();
+    if (message.voice || file) {
       if (place.kind === 'control' && state.control?.telegramChatId !== message.chat.id) {
         say(place, tr('bot.sendStart'), answer); return;
       }
+      if (file) return takeFile(file, message, place, origin, answer, albumId);
       return takeVoice(message, place, origin, answer);
     }
     if (typeof message.text !== 'string') {
       const kind = UNSUPPORTED.find(key => message[key] !== undefined);
       if (!kind) { counters.ignored += 1; return; }                // a service message of Telegram
       counters.unsupported += 1;
-      say(place, kind === 'voice' || kind === 'audio' || kind === 'video_note'
-        ? tr('bot.audioUnsupported')
-        : tr('bot.textOnly'), answer);
+      say(place, tr('bot.unsupportedAttachment'), answer);
       return;
     }
     const forwarded = Boolean(message.forward_origin || message.via_bot);
@@ -437,11 +452,61 @@ export function createTelegramBridge({ home, manager, onCommand = null, onContro
     });
   }
 
-  function cancelVoices(predicate) {
-    for (const job of voices) if (predicate(job)) job.controller.abort();
+  function rememberRefusal(id) {
+    const queued = queuedAlbums.get(id);
+    if (queued) queued.refused = true;
+    refusedAlbums.add(id);
+    if (refusedAlbums.size > REFUSED_ALBUM_LIMIT) refusedAlbums.delete(refusedAlbums.values().next().value);
   }
 
-  // Text and voice waiting in the same input chain share the same connection/binding boundary.
+  function rejectAlbum(id) {
+    rememberRefusal(id);
+    // A later part can already be queued while an earlier download fails.
+    cancelMedia(job => job.file?.id === id);
+  }
+
+  // Manager's queue survives a reconnect. Share the outcome with its siblings
+  // until the last part leaves, without retaining files or the recent-refusal set.
+  function albumQueueGuard(id) {
+    const connection = queuedAlbums;
+    let group;
+    return {
+      enter() {
+        group = connection.get(id) ?? { pending: 0, refused: connection === queuedAlbums && refusedAlbums.has(id) };
+        if (++group.pending === 1) connection.set(id, group);
+      },
+      leave() {
+        if (--group.pending === 0) connection.delete(id);
+      },
+      refused: () => group.refused,
+      reject() {
+        if (group.refused) return;
+        group.refused = true;
+        if (connection === queuedAlbums) rejectAlbum(id);
+      },
+    };
+  }
+
+  function cancelMedia(predicate) {
+    let cancelled = 0;
+    for (const job of mediaJobs) {
+      if (job.controller.signal.aborted || !predicate(job) || job.file?.submitted) continue;
+      if (job.file) {
+        cancelled += job.file.items.length;
+        if (job.file.id) {
+          rememberRefusal(job.file.id);
+          // Release queued parts now. An active download owns its list until rollback.
+          if (!job.file.files) job.file.items.length = 0;
+          mediaJobs.delete(job);
+        }
+        job.file.flush?.();
+      }
+      job.controller.abort();
+    }
+    return cancelled;
+  }
+
+  // All messages waiting in the same input chain share the same connection/binding boundary.
   function deliveryGuard(place) {
     const stamp = generation, revision = unmaps.get(place.chatId) ?? 0;
     return () => stamp === generation && (
@@ -451,10 +516,130 @@ export function createTelegramBridge({ home, manager, onCommand = null, onContro
   }
 
   function onManagerState({ chatId } = {}) {
-    if (!chatId || !voices.size) return;
-    const chat = manager.snapshot().chats.find(item => item.id === chatId);
-    cancelVoices(job => job.chatId === chatId && (chat?.state === 'stopping' ||
-      (job.place.kind !== 'control' && (!chat || chat.state === 'stopped'))));
+    if (!chatId || !mediaJobs.size || ![...mediaJobs].some(job => job.chatId === chatId)) return;
+    const chat = manager.runtime ? manager.runtime.get(chatId) : manager.snapshot().chats.find(item => item.id === chatId);
+    cancelMedia(job => job.chatId === chatId && (job.place.kind === 'control'
+      ? chat?.state === 'stopping' && !isControlRecovery(chatId)
+      : !chat || chat.state === 'stopping' || chat.state === 'stopped'));
+  }
+
+  function runMedia(place, file, work) {
+    const control = store.state.control;
+    const job = { place, file, chatId: place.chatId ?? control?.chatId, agentId: place.agentId ?? control?.agentId,
+      controller: new AbortController(), client: api };
+    const { signal } = job.controller;
+    const guard = deliveryGuard(place);
+    const current = () => !signal.aborted && job.client === api && guard();
+    mediaJobs.add(job); counters.accepted++;
+    void inOrder(chainKey(place), async () => {
+      try {
+        if (current()) await work(job, signal, current);
+        else file?.flush?.(); // The route may have changed before collection finished.
+      } finally { mediaJobs.delete(job); }
+    });
+  }
+
+  // A full album fits in the per-bridge backlog. Only three different
+  // destinations may hold downloaded file buffers simultaneously.
+  const fileWaiters = new Set();
+  let activeFiles = 0;
+  function waitForSlot(signal) {
+    return new Promise(resolve => {
+      const take = () => {
+        signal.removeEventListener('abort', cancel);
+        fileWaiters.delete(take);
+        resolve(true);
+      };
+      const cancel = () => { fileWaiters.delete(take); resolve(false); };
+      fileWaiters.add(take);
+      signal.addEventListener('abort', cancel, { once: true });
+    });
+  }
+
+  // Collection ends after a quiet second. Refusals outlive this timer.
+  function collectAlbum(key, id, place) {
+    const { promise, resolve } = Promise.withResolvers();
+    const batch = { id, items: [], ready: promise, current: deliveryGuard(place), queueGuard: albumQueueGuard(id) };
+    batch.flush = () => {
+      clearTimeout(batch.timer);
+      if (albums.get(key) === batch) albums.delete(key);
+      resolve();
+    };
+    batch.timer = setTimeout(batch.flush, 1000);
+    albums.set(key, batch);
+    return batch;
+  }
+
+  function takeFile(file, message, place, origin, answer, id) {
+    const key = chainKey(place);
+    const open = albums.get(key);
+    let pending = 0;
+    for (const job of mediaJobs) if (job.file && !job.controller.signal.aborted) pending += job.file.items.length;
+    if (pending >= 12) {
+      if (!id) return say(place, tr('bot.attachmentBusy'), answer);
+      rejectAlbum(id);
+      return say(place, tr('bot.albumFailed', { detail: tr('bot.albumBusy') }), answer);
+    }
+    const item = { ...file, caption: message.caption, forwarded: Boolean(message.forward_origin || message.via_bot),
+      date: new Date(origin.at) };
+    if (open) {
+      open.items.push(item);
+      counters.accepted++;
+      if (open.items.length === ATTACHMENT_LIMIT) open.flush();
+      else open.timer.refresh();
+      return;
+    }
+    const batch = id ? collectAlbum(key, id, place) : { items: [] };
+    batch.items.push(item);
+    runMedia(place, batch, async (job, signal, current) => {
+      if (batch.ready) await batch.ready;
+      if (!current()) return;
+      let itemIndex = batch.items.findIndex(item => item.size > COPY_LIMIT);
+      const refused = detail => {
+        if (!id) return say(place, detail, answer);
+        if (itemIndex >= 0) detail = tr('bot.albumItemFailed', {
+          position: itemIndex + 1, name: safeName(batch.items[itemIndex].name), detail,
+        });
+        rejectAlbum(id);
+        say(place, tr('bot.albumFailed', { detail }), answer);
+      };
+      const tooLarge = () => refused(id ? tr('bot.albumItemLarge') : tr('bot.attachmentLarge'));
+      if (itemIndex >= 0) return tooLarge();
+      if (activeFiles < 3) activeFiles++;
+      else if (!await waitForSlot(signal)) return;
+      try {
+        if (!current()) return;
+        batch.files = async function* (ready) {
+          for (const [index, item] of batch.items.entries()) {
+            if (!ready()) return;
+            itemIndex = index;
+            const bytes = item.bytes ?? await job.client.downloadFile(item.id, { signal, maxBytes: COPY_LIMIT });
+            if (!ready()) return;
+            yield { bytes, name: item.name, date: item.date };
+            itemIndex = -1;
+          }
+        };
+        const { input, text } = attachmentInput(batch.items);
+        const source = { ...origin, input };
+        if (place.kind === 'control') await controlText(place, text, source, current, batch);
+        else {
+          const sent = await sendTelegramInput(manager, place, { text, origin: source }, batch, current);
+          if (current() && sent?.queued) say(place, tr('bot.inputQueued'), answer);
+        }
+      } catch (error) {
+        if (!current()) return;
+        if (error.kind === 'size') return tooLarge();
+        const detail = error.i18n && !error.method ? reasonOf(error, 250)
+          : id && !batch.submitted ? tr('bot.albumDownloadFailed') : tr('bot.attachmentFailed');
+        if (batch.submitted) {
+          if (id) rejectAlbum(id);
+          say(place, tr('bot.notDelivered', { detail }) + ' ' + tr('bot.attachmentSaved'), answer);
+        } else refused(tr('bot.notDelivered', { detail }));
+      } finally {
+        if (fileWaiters.size) fileWaiters.values().next().value();
+        else activeFiles--;
+      }
+    });
   }
 
   function takeVoice(message, place, origin, answer) {
@@ -468,16 +653,9 @@ export function createTelegramBridge({ home, manager, onCommand = null, onContro
     if (voice.file_size > VOICE_LIMITS.bytes || voice.duration > VOICE_LIMITS.seconds) {
       say(place, tr('bot.voiceTooLarge'), answer); return;
     }
-    if (voices.size >= VOICE_LIMITS.pending) { say(place, tr('bot.voiceBusy'), answer); return; }
-    const control = store.state.control;
-    const job = { place, chatId: place.chatId ?? control?.chatId, agentId: place.agentId ?? control?.agentId, controller: new AbortController(), client: api };
-    const signal = job.controller.signal;
-    const guard = deliveryGuard(place);
-    const current = () => !signal.aborted && job.client === api && guard();
-    voices.add(job); counters.accepted += 1;
+    if ([...mediaJobs].filter(job => !job.file).length >= VOICE_LIMITS.pending) { say(place, tr('bot.voiceBusy'), answer); return; }
     say(place, tr('bot.voiceRecognizing'), answer);
-    const key = place.kind === 'control' ? 'control' : `${place.chatId}/${place.agentId}`;
-    void inOrder(key, async () => {
+    runMedia(place, false, async (job, signal, current) => {
       try {
         if (!current()) return;
         const bytes = await job.client.downloadFile(voice.file_id, { signal, maxBytes: VOICE_LIMITS.bytes });
@@ -507,7 +685,7 @@ export function createTelegramBridge({ home, manager, onCommand = null, onContro
         }
       } catch (error) {
         if (current()) say(place, tr('bot.voiceNotDelivered', { detail: reasonOf(error, 300) }), answer);
-      } finally { voices.delete(job); }
+      }
     });
   }
 
@@ -556,30 +734,36 @@ export function createTelegramBridge({ home, manager, onCommand = null, onContro
   const replyText = result => typeof result === 'string' ? result : typeof result?.text === 'string' ? result.text : '';
 
   async function runCommand(place, command, origin) {
+    let cancelled = 0;
     if (command.name === 'stop') {
       const chatId = command.args.trim();
-      cancelVoices(job => chatId ? job.chatId === chatId : job.place.kind === place.kind && job.place.telegramChatId === place.telegramChatId && job.place.agentId === place.agentId);
+      cancelled = cancelMedia(job => chatId ? job.chatId === chatId : job.place.kind === place.kind && job.place.telegramChatId === place.telegramChatId && job.place.agentId === place.agentId);
     }
-    if (!onCommand) return say(place, tr('bot.noCommands'));
-    try { say(place, replyText(await bounded(onCommand(command, { ...origin, directCommand: true })))); }
-    catch (error) { say(place, tr('bot.failed', { detail: reasonOf(error, 300) })); }
+    const report = text => say(place, cancelled ? [text, tr('bot.attachmentsCancelled', { count: cancelled })].filter(Boolean).join('\n') : text);
+    if (!onCommand) return report(tr('bot.noCommands'));
+    try { report(replyText(await bounded(onCommand(command, { ...origin, directCommand: true })))); }
+    catch (error) { report(tr('bot.failed', { detail: reasonOf(error, 300) })); }
   }
 
-  async function controlText(place, text, origin, current = () => true) {
+  async function controlText(place, text, origin, current = () => true, file = null) {
     const control = store.state.control;
     let active = true;
     const isCurrent = () => active && current();
     try {
       if (onControl) {
-        const result = await bounded(onControl(text, origin, { isCurrent }));
+        let result = await bounded(onControl(text, origin, { isCurrent, file, control }));
+        if (file && result?.sendFiles && isCurrent()) result = await result.sendFiles();
         if (isCurrent()) say(place, result?.queued ? tr('bot.inputQueued') : replyText(result));
       }
       else if (control?.chatId && control.agentId) {
-        const result = await manager.sendInput(control.chatId, control.agentId, { text, origin });
+        const result = await sendTelegramInput(manager, control, { text, origin }, file, isCurrent);
         if (result?.queued && isCurrent()) say(place, tr('bot.inputQueued'));
       }
       else say(place, tr('bot.noControlAgent'));
-    } catch (error) { if (isCurrent()) say(place, tr('bot.failed', { detail: reasonOf(error, 300) })); }
+    } catch (error) {
+      if (file) throw error;
+      if (isCurrent()) say(place, tr('bot.failed', { detail: reasonOf(error, 300) }));
+    }
     finally { active = false; }
   }
 
@@ -735,7 +919,7 @@ export function createTelegramBridge({ home, manager, onCommand = null, onContro
     }
     // Private input addresses this machine's controller, including one recreated
     // after deletion. An explicit stop still cancels jobs for the active chat.
-    for (const job of voices) if (job.place.kind === 'control') Object.assign(job, { chatId, agentId });
+    for (const job of mediaJobs) if (job.place.kind === 'control') Object.assign(job, { chatId, agentId });
     store.saveState(s => { s.control = { telegramChatId: s.control?.telegramChatId ?? null, chatId, agentId }; });
     questions.restore(chatId);
     emit();
@@ -744,6 +928,7 @@ export function createTelegramBridge({ home, manager, onCommand = null, onContro
   function unbindControl() {
     load();
     controlRevision++;
+    cancelMedia(job => job.place.kind === 'control');
     questions.clear(form => form.target.private);
     voiceReplies?.cancel(job => job.target.private);
     store.saveState(s => { if (s.control) { s.control.chatId = null; s.control.agentId = null; } });
@@ -841,7 +1026,7 @@ export function createTelegramBridge({ home, manager, onCommand = null, onContro
   function unmapChat(chatId) {
     load();
     voiceReplies?.cancel(job => !job.target.private && job.chatId === chatId);
-    cancelVoices(job => job.chatId === chatId);
+    cancelMedia(job => job.chatId === chatId);
     unmaps.set(chatId, (unmaps.get(chatId) ?? 0) + 1);
     questions.clear(form => !form.target.private && form.chatId === chatId);
     if (store.state.chats[chatId]) store.saveState(s => { delete s.chats[chatId]; });

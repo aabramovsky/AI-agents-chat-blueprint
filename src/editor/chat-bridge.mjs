@@ -482,7 +482,10 @@ export const core = {
       const blobs = ctx.store.readBlobs(fresh.map(m => blobOf.get(m.id)).filter(Boolean));
       for (const m of fresh) {
         const bytes = blobs.get(blobOf.get(m.id));
-        if (bytes) bodies.set(`${ctx.root}|${m.blob}`, parseMessage(bytes).body.replace(/\n+$/, ''));
+        if (bytes) {
+          const body = parseMessage(bytes).body.replace(/\n+$/, '');
+          bodies.set(`${ctx.root}|${m.blob}`, { text: body.slice(0, TEXT_LIMIT), truncated: body.length > TEXT_LIMIT });
+        }
       }
     }
     // Pin member data and the actual (recipient, message) pairs together.
@@ -510,7 +513,7 @@ export const core = {
       for (const box of known.values()) box.state = ctx.state.withListActivity(box.local,box.state);
     } else collect();
     const messages = rows.map(({m,pairs}) => {
-      const body = bodies.get(`${ctx.root}|${m.blob}`) ?? '';
+      const preview = bodies.get(`${ctx.root}|${m.blob}`) ?? { text: '', truncated: false };
       const recipients = pairs.map(({id,box,mark,damaged}) => {
         if (!box) return { id, status: 'remote', reason: 'remote-read-unknown', at: null };
         if (damaged) return { id, status:'pending', reason:'mailboxDamaged', at:null };
@@ -538,7 +541,7 @@ export const core = {
       });
       return { id: m.id, from: m.fields.from, to: m.fields.to, thread: m.fields.thread, type: m.fields.type, needsReply: Boolean(m.fields.needsReply),
         urgent: Boolean(m.fields.urgent), at: m.fields.createdAt ?? null, inReplyTo: m.fields.inReplyTo ?? null,
-        text: body.slice(0, TEXT_LIMIT), truncated: body.length > TEXT_LIMIT, recipients };
+        ...preview, ...(preview.truncated ? { bodySha: m.sha256 } : {}), recipients };
     });
     return { total: snap.total ?? all.length, messages, participants: who(ctx,snap,local=>mailbox(local).state) };
   },
@@ -620,23 +623,37 @@ export class ChatWorker {
     this.pool = [];
     this.closed = false;
   }
-  call(op,root,args={}) {
+  call(op,root,args={},signal) {
     if (this.closed) return Promise.reject(new Error('Chat worker closed'));
     if (!this.pages && ['delivery','teamPage','teamBody','historySources'].includes(op)) {
       // A slow report cannot occupy either delivery slot.
       this.reader ??= new ChatWorker(this.installation,true);
-      return this.reader.call(op,root,args);
+      return this.reader.call(op,root,args,signal);
     }
+    if (signal?.aborted) return Promise.reject(signal.reason);
     if (this.pages && this.waiting.size >= 32)
       return Promise.reject(refuse('busy','Too many conversation pages pending'));
-    return new Promise((resolve,reject)=>{
+    let cancel;
+    const result = new Promise((resolve,reject)=>{
       const entry = {op,root,args,resolve,reject,queued:Date.now()};
       this.waiting.add(entry);
       let queue = this.queues.get(root);
       if (!queue) this.queues.set(root,queue=[]);
       queue.push(entry);
+      if (signal) {
+        cancel = () => {
+          const index = queue.indexOf(entry);
+          if (index < 0) return; // Already dispatched. Never interrupt the shared worker.
+          queue.splice(index,1);
+          if (!queue.length) this.queues.delete(root);
+          this.waiting.delete(entry);
+          reject(signal.reason);
+        };
+        signal.addEventListener('abort',cancel,{once:true});
+      }
       if (queue.length===1) queueMicrotask(()=>this.drain());
     });
+    return signal ? result.finally(()=>signal.removeEventListener('abort',cancel)) : result;
   }
   drain() {
     if (this.closed) return;

@@ -295,7 +295,7 @@ function attachmentStore(view) {
   const { chatId, agentId } = view.ref;
   const { storage } = view.manager;
   return new AttachmentStore(storage.chatDir(chatId), agentId, {
-    paths: storage.attachmentDirs(chatId), chatId, generation: view.member,
+    paths: storage.attachmentDirs(chatId), editorHome: storage.home, chatId, generation: view.member,
     guard: () => storage.inspectHistory(chatId, agentId),
   });
 }

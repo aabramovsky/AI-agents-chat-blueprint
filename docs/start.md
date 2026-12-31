@@ -27,6 +27,13 @@ that member. **Team messages** shows the handoff and delivery status. A receipt
 means the input was received. Wait for the reviewer's findings before treating
 the change as verified.
 
+## Copy or save one message
+
+Use the icons beside the author to copy plain or formatted text or to save
+a TXT or HTML file. Formatted copy includes a plain text fallback. The app
+where you paste controls how tables and links appear. Attachments are listed
+by name.
+
 ## Save and resume
 
 **Stop** stops the team. Closing the window alone leaves the Manager running.
@@ -50,7 +57,10 @@ saving opens a one-time link. Press **Start** in the private bot chat within
 ten minutes. If you need a fresh link, choose **Link Telegram without looking
 up the ID**. This replaces the previous link. Keep the computer and
 Manager running. Only the paired owner can give commands. Use text or a Telegram
-voice note. Photos, documents, audio files and video messages are unsupported.
+voice note, or send files to the bot or a participant topic. Each file can be
+up to 20 MiB. The bot groups up to ten items from an album in one message.
+Files stay in `Attachments/Telegram` beside `Editor` until you remove them.
+Include that folder in backups.
 
 1. Send `/status` for projects and chat IDs. The program answers this command
    and `/help` directly, even when a model is unavailable.

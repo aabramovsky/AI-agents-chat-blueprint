@@ -189,7 +189,11 @@ export class TaskInputs {
   discard(live) {
     live.taskWait?.abort();
     live.taskWait = null;
-    for (const input of live.queue) this.release(live, input.ticket, 'cancelled');
+    for (const input of live.queue) {
+      input.queueGuard?.reject();
+      input.queueGuard?.leave();
+      this.release(live, input.ticket, 'cancelled');
+    }
     if (live.transition) this.release(live, live.transition, live.transition.status === 'checking' ? 'refused' : 'unknown');
     live.queue = [];
   }

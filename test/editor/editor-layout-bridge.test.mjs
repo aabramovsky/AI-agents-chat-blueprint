@@ -13,6 +13,32 @@ import { git, identity } from '../../src/core/git.mjs';
 import { scratch, cleanup } from '../core/helpers.mjs';
 
 const ID_A = 'chat-00000000000000aa', ID_B = 'chat-00000000000000bb';
+test('a cancelled teamBody leaves the page queue before Git work, without disturbing a running job', async t => {
+  const worker = new ChatWorker();
+  t.after(() => worker.close());
+  const running = Promise.withResolvers(), finish = Promise.withResolvers(), seen = [];
+  worker.reader = new ChatWorker(null, true);
+  worker.reader.pool.push({
+    call(op, root, args) {
+      seen.push([op,root,args.id]);
+      if (args.id === 'first') { running.resolve(); return finish.promise; }
+      return Promise.resolve('next');
+    },
+    close() {},
+  });
+  const first = worker.call('teamBody', 'one', { id: 'first' });
+  await running.promise;
+  const stop = new AbortController();
+  const pending = worker.call('teamBody', 'two', { id: 'cancelled' }, stop.signal);
+  const next = worker.call('teamBody', 'two', { id: 'next' });
+  stop.abort();
+  await assert.rejects(pending, { name: 'AbortError' });
+  await assert.rejects(worker.call('teamBody', 'two', {}, stop.signal), { name: 'AbortError' });
+  assert.equal(worker.reader.waiting.size, 2);
+  finish.resolve('first');
+  assert.deepEqual(await Promise.all([first,next]), ['first','next']);
+  assert.deepEqual(seen, [['teamBody','one','first'],['teamBody','two','next']]);
+});
 const kind = expected => error => error.kind === expected;
 const list = dir => readdirSync(dir).sort();
 const team = (...ids) => ids.map(id => ({ id, name: id, provider: 'fake', model: 'standard', generation: `g-${id}`, session: null }));

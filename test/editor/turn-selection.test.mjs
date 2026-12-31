@@ -340,7 +340,7 @@ test('portable export: real Codex approval handler, both modes and languages, li
   const f = await setup(t), { record, manager, chat, home } = f;
   const store = manager.attachments(chat.id, 'a');
   const add = () => store.add({ name: 'скриншот (2).png', bytes: png });
-  const file = await add(), another = await add(), missing = await add();
+  const file = await add(), another = await store.addTelegram({ name: file.name, bytes: png, date: new Date() }), missing = await add();
   const foreign = await manager.attachments(chat.id, 'b').add({ name: 'foreign.txt', bytes: png });
   unlinkSync(missing.path);
   const reference = { mode: 'reference', name: 'external.bin', size: 123, mime: null, id: randomUUID(), path: 'HIDDEN-REF' };
@@ -378,6 +378,7 @@ test('portable export: real Codex approval handler, both modes and languages, li
     assert.equal(summary.costs[0].amount, '0.035');
     const img = url + '/turn/1/image?inputSeq=1&attachmentId=';
     assert.equal((await f.api(img + file.id)).status, 200);
+    assert.equal((await f.api(img + another.id)).status, 200);
     assert.notEqual((await f.api(img + foreign.id)).status, 200);
     assert.notEqual((await f.api(img + randomUUID())).status, 200);
     for (const full of [false,true]) {

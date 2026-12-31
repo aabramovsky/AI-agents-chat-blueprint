@@ -240,7 +240,9 @@ test('HTTP snapshot, file scopes, portable copy, lost reply, independent cookie 
   const {manager:m,chat:c}=f;
   const file=await m.attachments(c.id,'a').add({name:'hello.txt',bytes:Buffer.from('local contents')});
   const {id,name,mode,size,mime}=file;
-  f.record('input',{source:'owner',text:'hello',attachments:[{id,name,mode,size,mime}]});
+  const telegram=await m.attachments(c.id,'a').addTelegram({name:'plan.txt',bytes:Buffer.from('Telegram file'),date:new Date()});
+  f.record('input',{source:'owner',text:'hello',attachments:[{id,name,mode,size,mime},
+    {id:telegram.id,name:telegram.name,mode:telegram.mode,size:telegram.size,mime:telegram.mime}]});
   f.record('input',{source:'system',systemKind:'recovery',text:'HIDDEN_RECOVERY'});
   f.record('tool',{name:'tool',output:'SECRET_PATH'});
   record(m,c,'a','first');
@@ -267,6 +269,7 @@ test('HTTP snapshot, file scopes, portable copy, lost reply, independent cookie 
   const detail=await poll('opening');
   assert.ok(detail.copyable,JSON.stringify(detail));
   assert.equal(detail.plan.files[0].status,'available');
+  assert.equal(detail.plan.files[1].status,'available');
   const tab=detail.tabs[0].key;
   await call('page',{...v,tab,cursor:'bogus'},409);
   const first=await call('page',{...v,tab});
@@ -281,6 +284,7 @@ test('HTTP snapshot, file scopes, portable copy, lost reply, independent cookie 
   const root=result.folder;
   const all=readdirSync(root,{recursive:true}).filter(x=>x!=='files').map(x=>readFileSync(path.join(root,x),'utf8')).join('\n');
   assert.match(all,/local contents/);
+  assert.match(all,/Telegram file/);
   assert.doesNotMatch(all,/SECRET_PATH|HIDDEN_RECOVERY|OTHER_AGENT_ONLY|memberGeneration/);
   assert.equal(JSON.parse(readFileSync(path.join(root,'history.json'))).tabs.length,1);
   appendFileSync(path.join(root,'history.json'),' ');

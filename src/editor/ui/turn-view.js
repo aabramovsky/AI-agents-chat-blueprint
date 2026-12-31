@@ -1,5 +1,6 @@
 import { t, formatDateTime, formatCount } from "./i18n.js";
 import { displayCost } from "./limits.js";
+import { messageActions } from "./message-actions.js";
 
 const labels = {
   input: "ui.turn.input", system: "ui.turn.system", owner: "ui.turn.owner", chat: "ui.turn.chat",
@@ -124,7 +125,10 @@ export function turnSections({ el, button, api, messageText, options, url, failu
         const body = el("div", { class: "message-text" },
           e.type === "text" && e.channel !== "reasoning" ? messageText(e.text, context, true) : e.text);
         target.append(el("article", { class: "turn-event" + (input ? " turn-input" : e.channel === "reasoning" ? " turn-reasoning" : ""), "data-seq": e.seq },
-          el("strong", {}, heading), e.name && el("p", {}, e.name),
+          el("div", { class: "turn-event-heading" }, el("strong", {}, heading),
+            (input || (e.type === "text" && e.channel !== "reasoning"))
+              ? messageActions(e.text, { markdown: !input, attachments: e.attachments }) : null),
+          e.name && el("p", {}, e.name),
           e.channel === "reasoning" ? el("details", {}, el("summary", {}, t("ui.transcript.reasoning")), body) : body,
           (e.attachments || []).map(f => attachment(e, f, preview)), details));
       }

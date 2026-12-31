@@ -1,10 +1,47 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import { existsSync, readFileSync, writeFileSync, renameSync } from "node:fs";
+import { existsSync, readFileSync, writeFileSync, renameSync, readdirSync, mkdirSync } from "node:fs";
 import { spawnSync } from "node:child_process";
 import { join } from "node:path";
 import { prepareDesktop, nativeTexts, NATIVE_KEYS, windowsSoundReader, windowEnvironment } from "../../src/editor/native/desktop.mjs";
 import { scratch, cleanup } from "../core/helpers.mjs";
+
+test("desktop message files: refuse new collisions and changed targets, replace only a confirmed file", {
+  skip: process.platform !== "win32" || process.arch !== "x64",
+}, async t => {
+  const home = scratch("achat-save-message");
+  t.after(() => cleanup(home));
+  const executable = await prepareDesktop(home);
+  const dir = join(home, "files");
+  mkdirSync(dir);
+  const probe = spawnSync("powershell.exe", ["-NoProfile", "-Command", `
+    $ErrorActionPreference = 'Stop'
+    $write = [Reflection.Assembly]::LoadFrom($env:TEST_EXE).GetType('EditorWindow').GetMethod('WriteMessage', [Reflection.BindingFlags]'Static,NonPublic')
+    $file = [IO.Path]::Combine($env:TEST_DIR, 'message.txt')
+    $html = [IO.Path]::Combine($env:TEST_DIR, 'message.html')
+    $write.Invoke($null, @($html, '<p>hello</p>', $null))
+    [IO.File]::WriteAllText($file, 'other')
+    try { $write.Invoke($null, @($file, 'unexpected', $null)) } catch [IO.IOException] {}
+    if ([IO.File]::ReadAllText($file) -ne 'other') { throw 'collision' }
+    $seen = [IO.FileInfo]::new($file)
+    [void]$seen.Exists
+    [IO.File]::WriteAllText($file, 'updated by another application')
+    try { $write.Invoke($null, @($file, 'unexpected', $seen)) } catch [IO.IOException] {}
+    if ([IO.File]::ReadAllText($file) -ne 'updated by another application') { throw 'changed target' }
+    $seen = [IO.FileInfo]::new($file)
+    [void]$seen.Exists
+    $hold = [IO.File]::OpenRead($file)
+    try {
+      try { $write.Invoke($null, @($file, 'locked', $seen)) } catch [IO.IOException] {}
+    } finally { $hold.Dispose() }
+    if ([IO.File]::ReadAllText($file) -ne 'updated by another application') { throw 'locked file' }
+    $write.Invoke($null, @($file, 'confirmed', $seen))
+  `], { windowsHide: true, encoding: "utf8", timeout: 20000, env: { ...process.env, TEST_EXE: executable, TEST_DIR: dir } });
+  assert.equal(probe.status, 0, probe.stderr || String(probe.error));
+  assert.deepEqual(readdirSync(dir).sort(), ["message.html", "message.txt"]);
+  assert.equal(readFileSync(join(dir, "message.txt"), "utf8"), "confirmed");
+  assert.equal(readFileSync(join(dir, "message.html"), "utf8"), "<p>hello</p>");
+});
 
 test("desktop: read a local sound through the verified handle and recover a missing cached EXE", {
   skip: process.platform !== "win32" || process.arch !== "x64",

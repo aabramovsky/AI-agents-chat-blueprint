@@ -29,7 +29,7 @@ test('composer: actual WebView2 keeps permission button focus, input undo and pe
   });
   assert.equal(out.sameInputNode, true);
   assert.equal(out.sameDividerNode, true);
-  assert.equal(out.transcriptReplaced, true);
+  assert.equal(out.transcriptRetained, true);
   assert.equal(out.sameMaximum, true);
   assert.equal(out.maximumFits, true);
   assert.equal(out.insertText, true);

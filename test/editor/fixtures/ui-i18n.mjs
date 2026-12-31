@@ -24,5 +24,6 @@ export function i18nSupport(language = 'ru') {
     + inline('src/editor/ui/sounds.js', 'createSounds')
     + inline('src/editor/ui/dictation.js', 'createDictation')
     + inline('src/editor/ui/markdown.js', 'renderMarkdown')
+    + inline('src/editor/ui/message-actions.js', 'messageActions')
     + `useCatalogs({ru:${read('src/i18n/locales/ru.json')},en:${read('src/i18n/locales/en.json')}});setLanguage(${JSON.stringify(language)});\n`;
 }

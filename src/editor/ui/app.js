@@ -8,6 +8,7 @@ import { turnSelection } from "./turn-selection.js";
 import { showTurn } from "./turn-view.js";
 import { parseLinks } from "./links.js";
 import { renderMarkdown } from "./markdown.js";
+import { messageActions } from "./message-actions.js";
 import { revealInDesktop, readClipboardInDesktop, filePathsInDesktop, pickFolderInDesktop } from "./desktop.js";
 import { AttachmentDrafts, attachmentCaption, previewUrl, setAttachmentKey } from "./attachments.js";
 import { canonicalPermission, permissionOptions } from "./permission-modes.js";
@@ -1195,8 +1196,17 @@ function retainComposer(main, next) {
   oldArea.querySelector('.composer-hint').replaceWith(newArea.querySelector('.composer-hint'));
   newSession.bindSession(oldSession);
   for (const event of ['ondrop', 'ondragover', 'ondragleave']) oldSession[event] = newSession[event];
-  for (const child of [...oldSession.children]) if (child !== oldArea) child.remove();
-  for (const child of [...newSession.children]) if (child !== newArea) oldSession.insertBefore(child, oldArea);
+  // Reuse the transcript in place for the same composer key. Detaching it,
+  // even briefly, loses focus and cancels clicks between pointerdown and up.
+  const oldLog = oldSession.querySelector("#transcript"), newLog = newSession.querySelector("#transcript");
+  oldLog.className = newLog.className;
+  copyAttribute(newLog, oldLog, "aria-label");
+  for (const child of [...oldSession.children]) if (child !== oldArea && child !== oldLog) child.remove();
+  let before = oldLog;
+  for (const child of [...newSession.children]) {
+    if (child === newLog) before = oldArea;
+    else if (child !== newArea) oldSession.insertBefore(child, before);
+  }
   for (const child of [...main.children]) if (child !== oldSession) child.remove();
   for (const child of [...next.children]) if (child !== newSession) main.insertBefore(child, oldSession);
   return true;
@@ -1226,8 +1236,7 @@ function renderMain() {
   const scroll = oldLog
     ? {
         top: oldLog.scrollTop,
-        bottom:
-          oldLog.scrollHeight - oldLog.clientHeight - oldLog.scrollTop < 90,
+        bottom: followTranscript(oldLog),
       }
     : null;
   const next = el('div');
@@ -1250,6 +1259,8 @@ function renderMain() {
   const key = current ? draftKey(selectedChat, currentAgent()) : '';
   if (!key || main.dataset.composerKey !== key || !retainComposer(main, next)) main.replaceChildren(...next.childNodes);
   main.dataset.composerKey = key;
+  const log = $("#transcript");
+  if (log) fillTranscript(log, current, currentAgent());
   dictation.mounted(key);
   mountAgentTabs(main, tabPosition, focus);
   hints.prune();
@@ -1262,7 +1273,6 @@ function renderMain() {
     $("#message-input").focus();
     $("#message-input").setSelectionRange(...selection);
   }
-  const log = $("#transcript");
   if (log)
     log.scrollTop = scroll && !scroll.bottom ? scroll.top : log.scrollHeight;
 }
@@ -1747,7 +1757,6 @@ function renderChat(main, c) {
     id: "transcript",
     "aria-label": t("ui.session.output", { name: agentName(a) }),
   }, el("div", { class: "transcript-events" }));
-  fillTranscript(transcript, c, a);
   session.append(transcript);
   const key = draftKey(c.id, a),
     canInput = !c.removing && !c.storageFault && ["idle", "busy", "waiting-approval"].includes(s.status) && !sending.has(key);
@@ -1935,6 +1944,15 @@ function openDelivery(c) {
   const list = el("div", { class: "dialog-body delivery-list" }, t("ui.delivery.loading"));
   const status = el("p", { class: "delivery-update", role: "status" });
   const controller = new AbortController();
+  const originals = new Map();
+  function original(sha) {
+    if (!originals.has(sha)) {
+      const path = `/api/chats/${encodeURIComponent(c.id)}/delivery?body=${encodeURIComponent(sha)}`;
+      originals.set(sha, api(path, "GET", undefined, { signal: controller.signal })
+        .then(result => result.body).finally(() => originals.delete(sha)));
+    }
+    return originals.get(sha);
+  }
   let timer, busy = false, previous = null;
   const reasons = {
     due: t("ui.delivery.due"), busy: t("ui.delivery.busy"), offered: t("ui.delivery.offered"),
@@ -2014,6 +2032,7 @@ function openDelivery(c) {
               el("strong", {}, nameOf(message.from)),
               el("span", { class: "badge" }, types[message.type] || message.type),
               el("time", {}, t("ui.delivery.published", { at: formatDateTime(message.at) })),
+              messageActions(message.text, { markdown: true, fullText: message.truncated ? () => original(message.bodySha) : null }),
             ),
             el("div", { class: "delivery-recipients" },
               message.recipients.map((recipient) => el("span", {
@@ -2060,6 +2079,11 @@ function clearTurnFocus() {
   turnFocus?.controller.abort();
   turnFocus = null;
 }
+function followTranscript(log) {
+  // A growing answer must not scroll a pressed action away from the pointer.
+  return log.scrollHeight - log.clientHeight - log.scrollTop < 90 &&
+    !document.activeElement?.matches(".message-actions button:active");
+}
 function updateThinking(log = $("#transcript"), follow = true) {
   if (!log) return;
   const row = log.lastElementChild;
@@ -2071,26 +2095,57 @@ function updateThinking(log = $("#transcript"), follow = true) {
     return;
   }
   if (visible) return;
-  const bottom = follow && log.scrollHeight - log.clientHeight - log.scrollTop < 90;
+  const bottom = follow && followTranscript(log);
   const dots = el("span", { "aria-hidden": "true" }, "...");
   log.append(el("div", { class: "model-thinking", role: "status" }, t("ui.transcript.thinking"), dots));
   if (bottom) log.scrollTop = log.scrollHeight;
 }
+function renderMessages(entries, log, c, a) {
+  // History appends events. Match the first immutable event of a message
+  // by identity so a replay or a different agent cannot reuse stale actions.
+  const language = currentLanguage(), author = agentName(a);
+  let cursor = entries.firstElementChild;
+  for (const event of groupEvents(log)) {
+    const row = cursor;
+    cursor = row?.nextElementSibling;
+    const old = row?.messageState;
+    if (old && old.first === event.first && old.language === language && old.author === author &&
+        old.provider === a.provider && old.type === event.type) {
+      if (old.text === event.text) continue;
+      if (event.type === "assistant" && old.text && event.text) {
+        row.querySelector(".message-text").replaceChildren(messageText(event.text, { chatId: c.id, agentId: a.id }, true));
+        row.querySelector(".message-actions").updateText(event.text);
+        old.text = event.text;
+        continue;
+      }
+    }
+    const rendered = renderEvent(event, a);
+    if (event.first && rendered.matches("article.message"))
+      rendered.messageState = { first: event.first, type: event.type, text: event.text, author, provider: a.provider, language };
+    if (row) row.replaceWith(rendered);
+    else entries.append(rendered);
+  }
+  // Discard stale rows and the previous questions/approvals after the messages.
+  while (cursor) {
+    const row = cursor;
+    cursor = row.nextElementSibling;
+    row.remove();
+  }
+}
 function fillTranscript(transcript, c, a) {
-  // Replace just the event list. The sibling status and its animation stay mounted.
   const entries = transcript.firstElementChild;
-  entries.replaceChildren();
   if (turnFocus) {
     if (turnFocus.chatId === c.id && turnFocus.agentId === a.id && turnFocus.generation === a.generation) {
       updateThinking(transcript, false);
-      return entries.append(turnFocus.node);
+      if (entries.firstElementChild !== turnFocus.node) entries.replaceChildren(turnFocus.node);
+      return;
     }
     clearTurnFocus();
   }
   const s = agentState(a, c);
   const log = events.filter((e) => e.agentId === a.id && e.chatId === c.id);
   if (!log.length)
-    entries.append(
+    entries.replaceChildren(
       el(
         "div",
         { class: "session-empty" },
@@ -2111,7 +2166,7 @@ function fillTranscript(transcript, c, a) {
         historyReady === c.id && c.state === "stopped" && !c.removing ? chatRun.emptyStart() : null,
       ),
     );
-  else for (const e of groupEvents(log)) entries.append(renderEvent(e, a));
+  else renderMessages(entries, log, c, a);
   if (s.historyProblem)
     entries.append(renderEvent({ type: "error", text: s.historyProblem }, a));
   if (s.error)
@@ -2133,9 +2188,7 @@ function renderTranscript() {
     a = currentAgent();
   if (!transcript || !c || !a) return;
   if (turnFocus && transcript.contains(turnFocus.node)) return;
-  const bottom =
-    transcript.scrollHeight - transcript.clientHeight - transcript.scrollTop <
-    90;
+  const bottom = followTranscript(transcript);
   const top = transcript.scrollTop;
   const expanded = new Set(
     [...transcript.querySelectorAll("details[open][data-item]")].map(
@@ -2165,6 +2218,7 @@ function groupEvents(log) {
         item = {
           ...e,
           ...d,
+          first: e,
           key,
           type:
             e.type === "text"
@@ -2184,13 +2238,14 @@ function groupEvents(log) {
         } else if (!item.done) item.text += d.delta || "";
       } else Object.assign(item, d, { text: tStored(d.outputI18n, d.output || "") });
     } else if (e.type === "input") {
-      out.push({ ...e, ...d, type: "input" });
+      out.push({ ...e, ...d, type: "input", first: e });
     } else if (e.type === "notice") {
-      out.push({ ...e, ...d, type: d.level === "error" ? "error" : "system", text: tStored(d.i18n, d.text) });
+      out.push({ ...e, ...d, type: d.level === "error" ? "error" : "system", text: tStored(d.i18n, d.text), first: e });
     } else if (e.type === "turn-completed" && d.outcome !== "ok") {
       out.push({
         ...e,
         type: d.outcome === "failed" ? "error" : "system",
+        first: e,
         text: tStored(d.errorI18n, d.error) || t("ui.transcript.turnInterrupted"),
       });
     }
@@ -2258,6 +2313,7 @@ function renderEvent(e, a) {
               }),
             )
           : null,
+        messageActions(text, { markdown: e.type === "assistant", attachments: e.attachments }),
       ),
       text || !e.attachments?.length ? el("div", { class: "message-text" },
         messageText(text, { chatId: chat()?.id, agentId: a.id }, e.type === "assistant")) : null,
@@ -3810,6 +3866,8 @@ function connectEvents() {
           )
         )
           events.push(event);
+        // Other tabs render their accumulated events when selected.
+        if (event.agentId !== selectedAgent) return;
         if (event.data?.code === 'question-result') return; // state follows and rebuilds the transcript
         if (!renderTimer)
           renderTimer = setTimeout(() => {

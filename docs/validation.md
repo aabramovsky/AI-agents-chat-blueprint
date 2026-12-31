@@ -1,5 +1,14 @@
 # Validation and supported environments
 
+## 0.18.0
+
+[ZIP checksum](releases/0.18.0/artifact.json) · [Upgrade notes](releases/0.18.0/README.md)
+
+An isolated Windows x64 installation upgraded from 0.17.1 to 0.18.0
+with the same Editor data root ID. All 263 installed files matched the
+manifest. The standalone CLI installed and initialized from both an
+extracted ZIP and a repository layout using the verified offline runtime.
+
 ## 0.17.1
 
 [ZIP checksum](releases/0.17.1/artifact.json) · [Upgrade notes](releases/0.17.1/README.md)
